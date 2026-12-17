@@ -1,7 +1,31 @@
+import { useEffect } from "react";
 import { useDatabaseChangeEffect } from "./useDatabaseChangeEffect";
-import useChatSessionStore, { MAIN_CHAT_BUCKET } from "@/stores/useChatSessionStore";
+import { on } from "@/electron";
+import useChatSessionStore, {
+  MAIN_CHAT_BUCKET,
+  type ChatBucketRef,
+} from "@/stores/useChatSessionStore";
 import useSettingStore from "@/stores/useSettingStore";
-import { setChatDatabase } from "@/services/chatDatabase";
+import { getChatDatabase, setChatDatabase } from "@/services/chatDatabase";
+import { getWindowReadConnection } from "@/services/command-context";
+import type { DatabaseReplicaNotice } from "../../shared/database-reads";
+
+export function subscribeChatCatalog(bucket: ChatBucketRef) {
+  return on("database:replica-committed", (_event, notice: DatabaseReplicaNotice) => {
+    if (
+      notice.origin === "local" ||
+      notice.databaseName.replace(/\.db$/, "") !== getChatDatabase() ||
+      getWindowReadConnection(notice.databaseName)?.connectionId !== notice.connectionId
+    )
+      return;
+
+    // 同步只重读目录，切库用的 reloadAll 会释放当前会话和草稿。
+    const store = useChatSessionStore.getState();
+    if (notice.tables.includes("chat_session")) void store.loadBucket(bucket);
+    if (bucket.scope === "main-chat" && notice.tables.includes("chat_group"))
+      void store.loadGroups();
+  });
+}
 
 /**
  * 全局初始化聊天数据的 Hook
@@ -18,4 +42,5 @@ export const useInitChatData = () => {
     void store.reloadAll().then(() => store.loadBucket(MAIN_CHAT_BUCKET));
     void store.loadGroups();
   });
+  useEffect(() => subscribeChatCatalog(MAIN_CHAT_BUCKET), []);
 };

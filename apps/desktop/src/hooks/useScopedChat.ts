@@ -10,6 +10,7 @@
  */
 import { useEffect, useMemo, useState } from "react";
 import { useMemoizedFn } from "ahooks";
+import { subscribeChatCatalog } from "./useInitChatData";
 import { on } from "@/electron";
 import { getDatabaseConnection } from "@/services/command-context";
 import { getChatDatabase } from "@/services/chatDatabase";
@@ -76,7 +77,9 @@ export function useScopedChat(bucket: ChatBucketRef, options: UseScopedChatOptio
   const opened = useChatSessionStore(state => state.opened[openedId]);
 
   useEffect(() => {
-    if (autoLoad) void useChatSessionStore.getState().loadBucket(bucket);
+    if (!autoLoad) return;
+    void useChatSessionStore.getState().loadBucket(bucket);
+    return subscribeChatCatalog(bucket);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, autoLoad]);
 

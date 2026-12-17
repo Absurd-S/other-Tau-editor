@@ -7,6 +7,8 @@ import { getQueryClient } from "../router/query/PageQueryProvider";
 import { publishReminderChange } from "../features/reminders/changes";
 import { assertContentWriteContext, type ContentWriteContext } from "./content-write-context";
 
+const chatTables = ["chat_session", "chat_session_records"];
+
 export async function subscribeReplicaCaptured(
   context: ContentWriteContext,
   committed: () => void
@@ -132,6 +134,16 @@ export async function subscribeReplicaNotices(
           pendingTables = new Set();
           const started = Date.now();
           recordReplicaDiagnostic(trace, "apply", "invalidate");
+          // cancelRefetch: false 会复用页面在提交前发起的读取，它返回的目录可能还没有新会话。
+          const loadingChatLists =
+            __TAU_MOBILE_AI_ENABLED__ && (!tables || chatTables.some(table => tables.has(table)))
+              ? client.getQueryCache().findAll({
+                  queryKey: ["aiChat"],
+                  type: "active",
+                  fetchStatus: "fetching",
+                  predicate: query => query.queryKey[2] === context.database,
+                })
+              : [];
           await client.invalidateQueries(
             {
               refetchType: "active",
@@ -148,6 +160,12 @@ export async function subscribeReplicaNotices(
             },
             { cancelRefetch: false }
           );
+          // 若期间又收到提交，下一轮刷新会一并读到最新目录。
+          if (loadingChatLists.length && !dirty && active())
+            await client.invalidateQueries(
+              { predicate: query => loadingChatLists.includes(query) },
+              { cancelRefetch: false }
+            );
           if (active() && Date.now() - started >= 500)
             recordReplicaDiagnostic(trace, "apply", "summary", {
               durationMs: Date.now() - started,
@@ -182,8 +200,7 @@ export async function subscribeReplicaNotices(
     for (const table of tables) pendingTables?.add(table);
     if (pendingTables && (pendingTables.size > 256 || pendingTables.has("*")))
       pendingTables = undefined;
-    if (tables.some(table => table === "chat_session" || table === "chat_session_records"))
-      chatsDirty = true;
+    if (chatTables.some(table => tables.includes(table))) chatsDirty = true;
     refresh();
   });
   const stopLifecycle = observeMobileLifecycle(foreground => {

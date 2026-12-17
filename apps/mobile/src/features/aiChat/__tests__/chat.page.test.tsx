@@ -10,7 +10,7 @@ import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { Role } from "@tau/shared/chat-core";
 import { QueryClient } from "@tanstack/react-query";
 import { PageHost, RouterProvider, getNavigator } from "../../../router";
-import { PageQueryProvider } from "../../../router/query/PageQueryProvider";
+import { getQueryClient, PageQueryProvider } from "../../../router/query/PageQueryProvider";
 import { AppContext, type AppContextValue } from "../../../app/AppContext";
 import { useChatStore, type ChatState } from "../../../services/aiChat/chatController";
 import type { SettingCompat } from "../../../types";
@@ -245,6 +245,58 @@ it("未给对话分配模型：显示引导并可去设置", async () => {
   await waitFor(() => text().includes("先接一个 AI 服务"));
   expect(text()).toContain("选择对话模型");
 });
+
+it.each(["aiChat", "aiChatHistory"])(
+  "%s 首次加载列表期间只收到一次同步通知，旧查询完成后仍可打开新增会话",
+  async page => {
+    setting = makeSetting(true);
+    const context = { database: "data.db", generation: "generation", version: 0 };
+    setActiveDatabase(context.database);
+    const client = getQueryClient();
+    const lists = { queryKey: ["aiChat"] };
+    client.removeQueries(lists);
+    const stop = await subscribeReplicaNotices(context, client);
+    // 首次读取拿到的是提交前的空目录，通知不能被这次在途读取吞掉。
+    let finish: () => void = () => undefined;
+    const pending = new Promise<void>(resolve => {
+      finish = resolve;
+    });
+    const incoming = row("remote", "异地读书笔记");
+    service.sessions.list
+      .mockImplementationOnce(async () => {
+        await pending;
+        return { items: [], hasMore: false, nextOffset: 0 };
+      })
+      .mockResolvedValue({ items: [incoming], hasMore: false, nextOffset: 1 });
+    service.sessions.get.mockResolvedValue(session(incoming.id, [], incoming.title));
+    try {
+      mount();
+      await open(page, page === "aiChat" ? { sessionId: "draft", isNew: "1" } : {});
+      await vi.waitFor(() => expect(client.isFetching(lists)).toBeGreaterThan(0));
+      await act(async () => {
+        replica.deliver?.({ payload: { ...context, tables: ["chat_session"] } });
+      });
+      await act(async () => {
+        finish();
+        await vi.waitFor(() => expect(client.isFetching(lists)).toBe(0));
+      });
+      const item = pressable(incoming.title);
+      if (!item) throw new Error("同步的会话没有出现在列表中");
+      await act(async () => {
+        item.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+        item.dispatchEvent(new MouseEvent("pointerup", { bubbles: true }));
+        item.click();
+      });
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().chats[incoming.id]?.revision).toBe("r1")
+      );
+    } finally {
+      stop();
+      finish();
+      client.removeQueries(lists);
+    }
+  }
+);
 
 it("文件接收通知原位刷新PDF对话，保留输入框、草稿、选区和本机模型", async () => {
   setting = makeSetting(true);

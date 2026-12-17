@@ -34,6 +34,7 @@ import {
 } from "@/commands/chat-message";
 import { piSessionEdit, piSessionTranscript, type PiSessionEdit } from "@/commands/piSession";
 import { chatIdentity, getChatDatabase } from "@/services/chatDatabase";
+import { getWindowReadConnection } from "@/services/command-context";
 import useSettingStore from "@/stores/useSettingStore";
 
 const deletedChats = new Set<string>();
@@ -180,6 +181,7 @@ const sortRows = (rows: ChatSessionRow[]) =>
   });
 
 let loadSequence = 0;
+let groupSequence = 0;
 const bucketSequences = new Map<string, number>();
 
 const useChatSessionStore = create<ChatSessionState & ChatSessionActions>()(
@@ -250,18 +252,22 @@ const useChatSessionStore = create<ChatSessionState & ChatSessionActions>()(
 
         loadBucket: async bucket => {
           const databaseName = getChatDatabase();
+          const connection = getWindowReadConnection(databaseName);
           const key = bucketKeyOf(bucket);
           const sequence = ++loadSequence;
           bucketSequences.set(key, sequence);
-          set(state => ({
-            buckets: {
-              ...state.buckets,
-              [key]: {
-                rows: state.buckets[key]?.rows ?? [],
-                status: ChatBucketStatus.LOADING,
+          const isCurrent = () =>
+            databaseName === getChatDatabase() &&
+            connection === getWindowReadConnection(databaseName) &&
+            bucketSequences.get(key) === sequence;
+          // 后台刷新期间保留已加载的列表，避免面板切回加载态。
+          if (!get().buckets[key])
+            set(state => ({
+              buckets: {
+                ...state.buckets,
+                [key]: { rows: [], status: ChatBucketStatus.LOADING },
               },
-            },
-          }));
+            }));
           try {
             // 归档由 UI 自己分组
             const rows = await listChatSessions({
@@ -269,7 +275,7 @@ const useChatSessionStore = create<ChatSessionState & ChatSessionActions>()(
               domainRef: bucket.domainRef,
               includeArchived: true,
             });
-            if (databaseName !== getChatDatabase() || bucketSequences.get(key) !== sequence) return;
+            if (!isCurrent()) return;
             set(state => ({
               buckets: {
                 ...state.buckets,
@@ -280,12 +286,12 @@ const useChatSessionStore = create<ChatSessionState & ChatSessionActions>()(
               },
             }));
           } catch (error) {
+            if (!isCurrent()) return;
             console.error("[chatSession] 加载对话列表失败:", error);
-            if (bucketSequences.get(key) !== sequence) return;
             set(state => ({
               buckets: {
                 ...state.buckets,
-                [key]: { rows: [], status: ChatBucketStatus.FAIL },
+                [key]: { ...state.buckets[key], status: ChatBucketStatus.FAIL },
               },
             }));
           }
@@ -293,8 +299,19 @@ const useChatSessionStore = create<ChatSessionState & ChatSessionActions>()(
 
         loadGroups: async () => {
           const databaseName = getChatDatabase();
-          const groups = await getAllChatGroups();
-          if (databaseName === getChatDatabase()) set({ groups });
+          const connection = getWindowReadConnection(databaseName);
+          const sequence = ++groupSequence;
+          try {
+            const groups = await getAllChatGroups();
+            if (
+              databaseName === getChatDatabase() &&
+              connection === getWindowReadConnection(databaseName) &&
+              sequence === groupSequence
+            )
+              set({ groups });
+          } catch (error) {
+            console.error("[chatSession] 加载对话分组失败:", error);
+          }
         },
 
         reloadAll: async () => {
@@ -346,6 +363,7 @@ const useChatSessionStore = create<ChatSessionState & ChatSessionActions>()(
             piChatRuntime.disposeConversation(chatSessionKey(bucket.scope, row.id))
           );
           const ids = new Set(rows.map(row => row.id));
+          bucketSequences.delete(key);
           set(state => {
             const buckets = { ...state.buckets };
             delete buckets[key];

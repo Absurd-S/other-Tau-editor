@@ -2,10 +2,17 @@
  * 统一会话 store（M4）：草稿首发登记、改会话树、五个场景的分桶互不串。
  * 目录命令与 pi 会话命令都 mock，只测 store 的编排与状态。
  */
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Role } from "@/constants";
+import * as electron from "@/electron";
+import { useInitChatData } from "@/hooks/useInitChatData";
+import { rememberDatabaseConnection } from "@/services/command-context";
+import type { DatabaseReplicaNotice } from "../../../shared/database-reads";
 import type { ChatSessionInsert, ChatSessionRow } from "@/types/chat-session";
 import useChatSessionStore, {
+  bucketKeyOf,
   bucketOfChatScope,
   draftFor,
   isDraftChat,
@@ -14,6 +21,7 @@ import useChatSessionStore, {
   type ChatBucketRef,
 } from "../useChatSessionStore";
 import useSettingStore from "../useSettingStore";
+import { getAllChatGroups } from "@/commands/chat-message";
 import { createChatSession, listChatSessions, updateChatSession } from "@/commands/chat-session";
 import { piSessionEdit, piSessionTranscript } from "@/commands/piSession";
 import { setChatDatabase } from "@/services/chatDatabase";
@@ -104,6 +112,63 @@ beforeEach(() => {
   });
   vi.mocked(createChatSession).mockImplementation(echoInsert);
   seedCatalog([]);
+});
+
+it("远端新增会话和分组后自动更新列表，保留当前对话及未发送的草稿", async ({ onTestFinished }) => {
+  // 远端目录已入库，但主对话面板和停靠栏共用的列表曾一直停留在启动时。
+  const connection = {
+    databaseName: useSettingStore.getState().setting.database.active,
+    connectionId: "current",
+  };
+  rememberDatabaseConnection(connection);
+  let deliver: ((notice: DatabaseReplicaNotice) => void) | undefined;
+  const subscription = vi.spyOn(electron, "on").mockImplementation((channel, listener) => {
+    if (channel !== "database:replica-committed") return;
+    deliver = notice => listener(undefined, notice);
+    return () => {
+      deliver = undefined;
+    };
+  });
+  const root = createRoot(document.createElement("div"));
+  onTestFinished(async () => {
+    await act(async () => root.unmount());
+    subscription.mockRestore();
+  });
+  const catalog = [row({ id: "current" })];
+  seedCatalog(catalog);
+  const Harness = () => {
+    useInitChatData();
+    return null;
+  };
+  await act(async () => root.render(createElement(Harness)));
+  await vi.waitFor(() => expect(ids(MAIN)).toEqual(["current"]));
+  const store = useChatSessionStore.getState();
+  store.setCurrent(MAIN, "current");
+  vi.mocked(piSessionTranscript).mockResolvedValueOnce({
+    ok: true,
+    messages: [{ clientId: "answer", role: Role.Assistant, content: "本机回答" }],
+  });
+  await store.openChat("current");
+  const draft = draftFor("dock|main-chat|", MAIN);
+  catalog.push(row({ id: "remote", updateTime: 2, groupId: 7 }));
+  vi.mocked(getAllChatGroups).mockResolvedValueOnce([
+    { id: 7, name: "同步分组", parentId: null, orderIndex: 0, createTime: 1, updateTime: 1 },
+  ]);
+  const notice: DatabaseReplicaNotice = {
+    ...connection,
+    origin: "remote",
+    tables: ["chat_session", "chat_group"],
+    revision: "2",
+  };
+  await act(async () => deliver?.({ ...notice, connectionId: "old" }));
+  expect(ids(MAIN)).toEqual(["current"]);
+  await act(async () => deliver?.(notice));
+  expect(ids(MAIN)).toEqual(["remote", "current"]);
+  const refreshed = useChatSessionStore.getState();
+  expect(refreshed.groups.map(group => group.id)).toEqual([7]);
+  expect(refreshed.currentIds[bucketKeyOf(MAIN)]).toBe("current");
+  expect(refreshed.opened.current.messages[0].content).toBe("本机回答");
+  expect(draftFor("dock|main-chat|", MAIN).id).toBe(draft.id);
 });
 
 describe("新对话首发登记", () => {
