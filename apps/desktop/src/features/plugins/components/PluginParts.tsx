@@ -53,7 +53,7 @@ export function StagedChip({ version }: { version?: string }) {
 type InstallConfirm = { kind: "plain" } | { kind: "backend"; backend: PluginBackendManifest };
 
 /**
- * 从插件中心安装即启用；只有需要更新启动快照的变更显示重启提示。
+ * 从插件中心安装即启用，已暂存的更新显示重启提示。
  * 安装前先读发布记录判定是否含后台：含后台每次提示，普通插件可勾选不再提示。
  */
 export function InstallButton({

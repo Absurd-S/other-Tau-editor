@@ -35,8 +35,8 @@ export class PluginSyncSessions {
   get busy() {
     return this.sessions.size > 0;
   }
-  async hasTasks() {
-    return this.busy;
+  hasSession(pluginId: string) {
+    return [...this.sessions.values()].some(session => session.pluginId === pluginId);
   }
   async openReplica(
     owner: number,
@@ -200,10 +200,7 @@ export class PluginSyncSessions {
       if (session.owner === owner) this.sessions.delete(id);
   }
   async protect<T>(pluginId: string, action: () => Promise<T>): Promise<T> {
-    if (
-      this.changing.has(pluginId) ||
-      [...this.sessions.values()].some(session => session.pluginId === pluginId)
-    )
+    if (this.changing.has(pluginId) || this.hasSession(pluginId))
       throw new Error("插件有正在进行的同步任务，请结束后再修改");
     this.changing.add(pluginId);
     try {

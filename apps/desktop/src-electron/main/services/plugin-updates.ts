@@ -241,7 +241,11 @@ export class PluginUpdates {
     id: string,
     canApply: (artifact: DistributionPackage, replacing: boolean) => Promise<boolean>
   ) {
-    return this.serial(() => pluginSyncSessions.protect(id, () => this.applyPending(id, canApply)));
+    return this.serial(async () => {
+      // 实时同步会话可持续到退出，保留暂存包供下次启动时切换。
+      if (pluginSyncSessions.hasSession(id)) return false;
+      return pluginSyncSessions.protect(id, () => this.applyPending(id, canApply));
+    });
   }
   private async applyPending(
     id: string,

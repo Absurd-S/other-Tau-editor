@@ -19,6 +19,9 @@ const mock = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
   openPath: vi.fn(async () => ""),
   download: vi.fn(),
+  fromId: vi.fn(),
+  relaunch: vi.fn(),
+  exit: vi.fn(),
   catalog: vi.fn(),
   validationResult: { editor: false, whiteboard: false, metrics: [] },
   validateContent: vi.fn(async (...args: any[]) => {
@@ -31,7 +34,11 @@ const mock = vi.hoisted(() => ({
 vi.mock("../../services/content-execution", () => ({
   contentExecutor: { execute: mock.validateContent },
 }));
+vi.mock("../../app-quit-controller", () => ({
+  requestAppQuit: async (afterSave: () => void) => afterSave(),
+}));
 vi.mock("electron", () => ({
+  webContents: { fromId: mock.fromId },
   BrowserWindow: { getAllWindows: () => mock.windows },
   app: {
     get isPackaged() {
@@ -40,6 +47,8 @@ vi.mock("electron", () => ({
     getPath: () => path.join(mock.root, "profile"),
     getAppPath: () => path.join(mock.root, "app"),
     getVersion: () => "0.59.0",
+    relaunch: mock.relaunch,
+    exit: mock.exit,
   },
   ipcMain: {
     handle: (name: string, handler: (...args: unknown[]) => unknown) =>
@@ -81,6 +90,9 @@ beforeEach(async () => {
   });
   mock.validationResult = { editor: false, whiteboard: false, metrics: [] };
   mock.download.mockReset();
+  mock.fromId.mockReset();
+  mock.relaunch.mockClear();
+  mock.exit.mockClear();
   const module = await import("../plugin-local");
   await module.default.init();
 });
@@ -256,10 +268,8 @@ it("保留原工作区映射的稳定身份，不按扫描创建新身份", asyn
   expect(await invoke("plugin-local:workspace", "A")).toBe(first);
   expect(await invoke("plugin-local:workspace", "B")).not.toBe(first);
 });
-it.each([false, true])("中心版本安装即启用，更新保留意图，内容快照=%s", async editor => {
-  mock.validationResult = { editor, whiteboard: false, metrics: [] };
-  const id = "test.center";
-  const download = (version: string) => {
+function centerDownload(id: string, editor = false) {
+  return (version: string) => {
     const code = `module.exports.default=require('@tau/plugins').definePlugin({id:'${id}',name:'中心插件',version:'${version}',${editor ? "editorExtensions:[{id:'test.center',apiVersion:1,elements:[{type:'test.center.node',kind:'block',render:()=>null}]}]," : ""}create:()=>({activate(){}})});`;
     const archive = new AdmZip();
     archive.addFile(
@@ -296,6 +306,48 @@ it.each([false, true])("中心版本安装即启用，更新保留意图，内�
     mock.download.mockReturnValueOnce(downloaded);
     return { source, downloaded };
   };
+}
+
+it("使用中的同步插件保留旧会话，允许重启并在启动时切换到新版", async () => {
+  const id = "test.sync";
+  const download = centerDownload(id);
+  download("1.0.0");
+  await invoke("plugin-local:stage-release", "r1");
+  const { pluginSyncSessions, acceptSyncRendererReply } =
+    await import("../../services/plugin-sync");
+  const owner = 42;
+  const renderer = Object.assign(new EventEmitter(), {
+    isDestroyed: () => false,
+    send: (_channel: string, { requestId }: { requestId: string }) =>
+      acceptSyncRendererReply(owner, { requestId, result: true }),
+  });
+  mock.fromId.mockReturnValue(renderer);
+  const session = await pluginSyncSessions.begin(owner, id, {});
+  download("1.1.0");
+  await invoke("plugin-local:stage-release", "r2");
+  expect(await invoke("plugin-local:scan")).toMatchObject({
+    entries: [{ id, enabled: true, manifest: { version: "1.0.0" } }],
+    updates: [{ id, pending: true, pendingVersion: "1.1.0" }],
+  });
+  await expect(pluginSyncSessions.call(owner, session, "fileExists", ["file"])).resolves.toBe(true);
+  await expect(invoke("plugin-local:set-enabled", id, false)).rejects.toThrow("同步任务");
+  await invoke("plugin-local:relaunch");
+  expect(mock.relaunch).toHaveBeenCalledOnce();
+  expect(mock.exit).toHaveBeenCalledWith(0);
+
+  pluginSyncSessions.releaseOwner(owner);
+  mock.handlers.clear();
+  await (await import("../plugin-local")).default.init();
+  expect(await invoke("plugin-local:scan")).toMatchObject({
+    entries: [{ id, enabled: true, manifest: { version: "1.1.0" } }],
+    updates: [{ id, previousVersion: "1.0.0" }],
+  });
+});
+
+it.each([false, true])("中心版本安装即启用，更新保留意图，内容快照=%s", async editor => {
+  mock.validationResult = { editor, whiteboard: false, metrics: [] };
+  const id = "test.center";
+  const download = centerDownload(id, editor);
   const { source } = download("1.0.0");
   expect(await invoke("plugin-local:stage-release", "r1")).toEqual({ id, version: "1.0.0" });
   expect(mock.download).toHaveBeenCalledWith("r1", "0.59.0");

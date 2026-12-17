@@ -13,6 +13,7 @@ import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import PathUtil from "../utils/PathUtil";
+import { requestAppQuit } from "../app-quit-controller";
 import { discoverPlugins } from "../services/plugin-discovery";
 import { getPluginRegistry } from "../services/plugin-workspaces";
 import {
@@ -696,12 +697,13 @@ export default {
         applyInstalled(await updates.stageRelease(bytes, source), true, initiator)
       );
     });
-    // 走正常退出流程，窗口的关闭守卫仍生效；用户取消退出时重启在下次退出后执行。
     ipcMain.handle("plugin-local:relaunch", async () => {
-      if (await pluginSyncSessions.hasTasks()) throw new Error("同步任务正在进行，请完成后重启");
       if (pluginPublishSessions.busy) throw new Error("发布任务正在进行，请完成后重启");
-      app.relaunch();
-      app.quit();
+      // 长连接随受控退出释放，确认文档保存后再安排重启。
+      await requestAppQuit(() => {
+        app.relaunch();
+        app.exit(0);
+      });
     });
     ipcMain.handle("plugin-local:uninstall", async (_event, id: string) => {
       if (await contentStartup.uses(id)) throw new Error("请先停用内容插件并重启应用，再卸载");
