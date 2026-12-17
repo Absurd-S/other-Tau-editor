@@ -199,6 +199,9 @@ const VideoElementComponent = memo((props: VideoElementProps) => {
               <LocalVideo
                 ref={setVideoRef}
                 src={isRemote ? (remote.src as string) : src}
+                resolveLibraryReference={
+                  board.tryGetService(IResourceService)?.resolveLibraryReference
+                }
                 resolveResource={board.tryGetService(IResourceService)?.remoteResourceToLocal}
                 className="h-full"
                 onClick={(e: React.MouseEvent) => {

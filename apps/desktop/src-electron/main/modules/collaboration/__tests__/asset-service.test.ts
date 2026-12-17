@@ -21,6 +21,14 @@ import { must } from "../../../test-support";
 const SERVER = "https://collab.example";
 const DOCUMENT = "doc-1";
 
+const readUploadText = (uploaded: File) =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsText(uploaded);
+  });
+
 const cleanup: (() => void)[] = [];
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -197,6 +205,49 @@ describe("发起共享时的资源处理", () => {
     const path = await assets.resolveReference("", "target", copied);
     expect(readFileSync(path).equals(bytes)).toBe(true);
     await expect(assets.resolveReference("", "other", copied)).rejects.toThrow();
+  });
+  it("白板共享上传和跨板复制都沿用原件信息，不能把缓存名当成文件名", async () => {
+    const { assets, file } = setup();
+    const path = file("cache.bin", "BYTES");
+    const metadata = { name: "会议纪要.pdf", mime: "application/pdf" };
+    const uploaded = await assets.prepareReference(SERVER, DOCUMENT, path, false, metadata);
+    const copied = await assets.copyReference(
+      "",
+      "source",
+      SERVER,
+      "target",
+      "tau-collab-local:" + crypto.randomUUID(),
+      async () => ({ path, ...metadata })
+    );
+    for (const [documentId, reference] of [
+      [DOCUMENT, uploaded],
+      ["target", copied],
+    ]) {
+      expect(reference).toMatch(/^tau-collab-asset:/);
+      expect(await assets.inspectTransferFile(SERVER, documentId, reference)).toMatchObject({
+        ...metadata,
+        size: 5,
+      });
+    }
+    for (const reference of [uploaded, copied]) {
+      const request = vi
+        .mocked(fetch)
+        .mock.calls.find(
+          ([, options]) =>
+            new Headers(options?.headers).get("X-Asset-Id") === reference.slice(ASSET_PREFIX.length)
+        )?.[1];
+      const body = must(request, "缺少共享上传").body as FormData;
+      const part = body.get("file") as File;
+      expect(part.name).toBe(metadata.name);
+      expect(part.type).toBe(metadata.mime);
+      expect(await readUploadText(part)).toBe("BYTES");
+    }
+    const video = await assets.prepareReference(SERVER, DOCUMENT, path, false, {
+      name: "课程.mp4",
+      mime: "video/mp4",
+    });
+    expect(video).toMatch(/^tau-collab-local:/);
+    expect((await assets.inspectTransferFile(SERVER, DOCUMENT, video)).name).toBe("课程.mp4");
   });
   it("协作附件上传失败仍保留用户已保存的资源，不留下待上传引用", async () => {
     const { assets, file } = setup();
@@ -414,14 +465,7 @@ describe("发起共享时的资源处理", () => {
       .body as FormData;
     const uploaded = body.get("file") as File;
     expect(uploaded.type).toBe("image/webp");
-    expect(
-      await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = () => reject(reader.error);
-        reader.readAsText(uploaded);
-      })
-    ).toBe("COMPRESSED");
+    expect(await readUploadText(uploaded)).toBe("COMPRESSED");
     await expect(
       assets.shareReference(SERVER, DOCUMENT, join(root, "missing.png"), "", true)
     ).rejects.toThrow("无法读取");

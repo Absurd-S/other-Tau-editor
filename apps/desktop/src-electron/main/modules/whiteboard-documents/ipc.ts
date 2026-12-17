@@ -1,21 +1,27 @@
 import { prepareReplicaContentInput } from "../content-runtime/resource-input";
 import {
   prepareWhiteboardResources,
+  stageWhiteboardResource,
   whiteboardResourceFile,
   whiteboardResourceAlias,
 } from "./resources";
 import { alternateWhiteboardDatabaseName } from "@/types/whiteboard-document";
-import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
+import { copyFile } from "node:fs/promises";
+import { basename } from "node:path";
+import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent } from "electron";
 import { randomUUID } from "node:crypto";
 import * as Y from "yjs";
 import {
+  isVideoResource,
   normalizeServerUrl,
   WhiteboardModel,
   readWhiteboardPresence,
   exportWhiteboardTransfer,
   mapContractDocumentResources,
   type DocumentSyncSession,
+  type WhiteboardResourceFile,
 } from "@tau/collaboration";
+import { RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
 import ContentTable from "../tables/content";
 import {
   isContentEntityReference,
@@ -26,7 +32,9 @@ import collaborationModule from "../collaboration";
 import databaseModule from "../database";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { CollaborationLocalStore } from "../collaboration/local-store";
-import { stateHash } from "./journal";
+import { whiteboardResourceReferences } from "./resource-references";
+import { assetMetadata } from "../collaboration/asset-service";
+import { journalKey, stateHash } from "./journal";
 import { WhiteboardDocumentRepository } from "@tau/database-replication/main/whiteboard-repository";
 import { recoverOfflineBoard, readPredecessor } from "./shared-checkpoint";
 import { WhiteboardRealtime } from "./realtime";
@@ -354,41 +362,54 @@ export function registerWhiteboardDocumentIpc(
     projected(databaseName, documentId);
     void collaborationModule.refreshShared?.().catch(() => undefined);
   });
+  const boardResourcePattern =
+    /^(?:tau-collab-(?:asset|local):[a-f0-9-]{36}|tau-resource:[a-f0-9]{64})$/;
   const resourceContext = (event: IpcMainInvokeEvent, leaseId: string) => {
     const owner = module().leaseOwner(event, leaseId),
-      local = module().sessions.snapshot(leaseId, owner);
-    module().assertOpenAllowed(owner, local.identity.databaseName, local.identity.documentId);
+      identity = module().sessions.resourceIdentity(leaseId, owner);
+    module().assertOpenAllowed(owner, identity.databaseName, identity.documentId);
     const key = module().remoteViews.get(leaseId)?.key;
     const binding = store().get<{ serverUrl: string; documentId: string } | null>(
-      `whiteboard-binding:${local.identity.databaseName}:${local.identity.documentId}`,
+      `whiteboard-binding:${identity.databaseName}:${identity.documentId}`,
       null
     );
     const [url, , remoteId] = key
       ? (JSON.parse(key) as string[])
       : [binding?.serverUrl, undefined, binding?.documentId];
-    const db = databaseModule.getDatabase(local.identity.databaseName);
+    const db = databaseModule.getDatabase(identity.databaseName);
     if (!db) throw new Error("白板资源所属资料库未连接");
     const check = () => {
-      module().assertOpenAllowed(owner, local.identity.databaseName, local.identity.documentId);
-      const current = module().sessions.snapshot(leaseId, owner);
+      module().assertOpenAllowed(owner, identity.databaseName, identity.documentId);
+      const current = module().sessions.resourceIdentity(leaseId, owner);
       if (
-        databaseModule.getDatabase(local.identity.databaseName) !== db ||
-        current.identity.epoch !== local.identity.epoch ||
-        current.identity.documentId !== local.identity.documentId
+        databaseModule.getDatabase(identity.databaseName) !== db ||
+        module().leaseOwner(event, leaseId) !== owner ||
+        module().remoteViews.get(leaseId)?.key !== key ||
+        journalKey(current) !== scope
       )
         throw new Error("白板资源所属会话已变化");
     };
+    const journal = module().sessions.journal;
+    const scope = journalKey(identity);
+    const pending = (reference: string) => journal.pendingResource(scope, reference);
     return {
       owner,
-      documentId: remoteId ?? local.identity.documentId,
+      scope,
+      documentId: remoteId ?? identity.documentId,
       url: url ?? "",
       key,
       db,
-      localDocumentId: local.identity.documentId,
-      state: local.state,
+      localDocumentId: identity.documentId,
       check,
+      hasReference: (reference: string) =>
+        whiteboardResourceReferences(
+          identity.documentId,
+          module().sessions.snapshot(leaseId, owner).state
+        ).references.includes(reference),
+      alias: (reference: string) =>
+        pending(reference) ?? whiteboardResourceAlias(db, identity.documentId, reference),
       resolve: (_id: string, reference: string) =>
-        whiteboardResourceFile(db, local.identity.documentId, reference, check),
+        whiteboardResourceFile(db, identity.documentId, reference, check, pending(reference)),
     };
   };
   const resourceAccess = async (key?: string) => {
@@ -396,6 +417,22 @@ export function registerWhiteboardDocumentIpc(
     const session = await module().remote.get(key);
     if (!session || session.snapshot().blocked)
       throw new Error("文档权限或同步状态不可用，不能读取或上传资源");
+  };
+  const registerResource = (
+    context: ReturnType<typeof resourceContext>,
+    reference: string,
+    file?: Pick<WhiteboardResourceFile, "name" | "mime">
+  ) => {
+    context.check();
+    if (!reference.startsWith(RESOURCE_REFERENCE_PREFIX)) return reference;
+    return stageWhiteboardResource(
+      context.db,
+      context.localDocumentId,
+      module().sessions.journal,
+      context.scope,
+      reference,
+      file
+    );
   };
   handle("copy-content", async (event, leaseId: string, elementId: string) => {
     const context = resourceContext(event, leaseId);
@@ -416,7 +453,7 @@ export function registerWhiteboardDocumentIpc(
         { title: "", bannerBg: "", bannerPosition: "center", content: [...node.body] },
         contracts,
         async reference =>
-          whiteboardResourceAlias(context.db, context.localDocumentId, reference)?.reference ??
+          context.alias(reference)?.reference ??
           (await assets.localizeReference(context.url, context.documentId, reference))
       );
       resourceContext(event, leaseId);
@@ -480,58 +517,97 @@ export function registerWhiteboardDocumentIpc(
         .sessions.holders({ owner: target.owner })
         .find(
           view =>
-            module().sessions.snapshot(view.leaseId, target.owner).identity.documentId ===
+            module().sessions.resourceIdentity(view.leaseId, target.owner).documentId ===
             sourceDocumentId
         );
       if (!source) throw new Error("请先打开有权访问的源白板，资源尚未导入");
       const origin = resourceContext(event, source.leaseId);
       await resourceAccess(origin.key);
       await resourceAccess(target.key);
-      const assets = module().assets;
-      const copied = await assets.copyReference(
-        origin.url,
-        origin.documentId,
-        target.url,
-        target.documentId,
-        reference,
-        origin.resolve
-      );
+      if (reference.startsWith(RESOURCE_REFERENCE_PREFIX) && !origin.hasReference(reference))
+        throw new Error("附件不属于源白板");
+      // 同库复制沿用原件和文件名。共享目标仍走协作上传，本机视频除外。
+      const stored = origin.db === target.db ? origin.alias(reference) : undefined;
+      const alias =
+        stored && (!target.url || isVideoResource(stored.name, stored.mime)) ? stored : undefined;
+      if (alias) await origin.resolve(origin.documentId, reference);
+      const copied =
+        alias?.reference ??
+        (await module().assets.copyReference(
+          origin.url,
+          origin.documentId,
+          target.url,
+          target.documentId,
+          reference,
+          origin.resolve
+        ));
       resourceContext(event, source.leaseId);
       resourceContext(event, leaseId);
       await resourceAccess(origin.key);
       await resourceAccess(target.key);
-      await prepareWhiteboardResources(target.db, target.localDocumentId, target.state, assets, {
-        url: target.url,
-        extraReferences: [copied],
-        check: target.check,
-      });
-      return copied;
+      return registerResource(target, copied, alias);
     }
   );
-  handle("resource-prepare", async (event, leaseId: string, reference: string) => {
+  handle(
+    "resource-prepare",
+    async (
+      event,
+      leaseId: string,
+      reference: string,
+      file?: Pick<WhiteboardResourceFile, "name" | "mime">
+    ) => {
+      const context = resourceContext(event, leaseId);
+      if (typeof reference !== "string" || !reference) throw new Error("上传未返回资源地址");
+      await resourceAccess(context.key);
+      const stored = reference.startsWith(RESOURCE_REFERENCE_PREFIX)
+        ? reference
+        : await module().assets.prepareReference(
+            context.url,
+            context.documentId,
+            reference,
+            false,
+            file && assetMetadata(file)
+          );
+      const prepared = registerResource(context, stored, file);
+      const current = resourceContext(event, leaseId);
+      if (current.key !== context.key || current.documentId !== context.documentId)
+        throw new Error("资源所属会话已变化，已保留存储结果");
+      await resourceAccess(current.key);
+      return prepared;
+    }
+  );
+  handle("resource-library-reference", async (event, leaseId: string, reference: string) => {
     const context = resourceContext(event, leaseId);
-    if (typeof reference !== "string" || !reference) throw new Error("上传未返回资源地址");
     await resourceAccess(context.key);
-    const prepared = reference.startsWith("tau-resource:")
-      ? reference
-      : await module().assets.prepareReference(context.url, context.documentId, reference);
-    await prepareWhiteboardResources(
-      context.db,
-      context.localDocumentId,
-      context.state,
-      module().assets,
-      { url: context.url, extraReferences: [prepared], check: context.check }
+    context.check();
+    return context.alias(reference)?.reference;
+  });
+  handle("resource-download", async (event, leaseId: string, reference: string) => {
+    const context = resourceContext(event, leaseId);
+    await resourceAccess(context.key);
+    if (typeof reference !== "string" || !boardResourcePattern.test(reference))
+      throw new Error("只允许下载白板资源");
+    if (reference.startsWith(RESOURCE_REFERENCE_PREFIX) && !context.hasReference(reference))
+      throw new Error("附件不属于当前白板");
+    const alias = await context.resolve(context.documentId, reference);
+    const assets = module().assets;
+    const path =
+      alias?.path ?? (await assets.resolveReference(context.url, context.documentId, reference));
+    const { name } = assetMetadata(
+      alias ?? assets.resourceMetadata(context.documentId, reference),
+      basename(path)
     );
-    const current = resourceContext(event, leaseId);
-    if (current.key !== context.key || current.documentId !== context.documentId)
-      throw new Error("资源所属会话已变化，已保留存储结果");
-    await resourceAccess(current.key);
-    return prepared;
+    context.check();
+    const result = await dialog.showSaveDialog({ defaultPath: name });
+    if (result.canceled || !result.filePath) return false;
+    await resourceAccess(context.key);
+    context.check();
+    await copyFile(path, result.filePath);
+    return true;
   });
   handle("resource-resolve", async (event, leaseId: string, reference: string) => {
     const context = resourceContext(event, leaseId);
-    if (!/^(?:tau-collab-(?:asset|local):[a-f0-9-]{36}|tau-resource:[a-f0-9]{64})$/.test(reference))
-      throw new Error("只允许解析此文档的资源标识");
+    if (!boardResourcePattern.test(reference)) throw new Error("只允许解析此文档的资源标识");
     await resourceAccess(context.key);
     const alias = await context.resolve(context.documentId, reference);
     const value =

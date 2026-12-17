@@ -110,8 +110,15 @@ export const resolveWhiteboardEntity = (
   reference: import("@tau/db-schema/content-identities").ContentEntityReference
 ) => call<number | null>("resolve-entity", databaseName, reference);
 
-export const prepareWhiteboardDocumentResource = (leaseId: string, reference: string) =>
-  call<string>("resource-prepare", leaseId, reference);
+export const prepareWhiteboardDocumentResource = (
+  leaseId: string,
+  reference: string,
+  file: Pick<import("@tau/collaboration").WhiteboardResourceFile, "name" | "mime">
+) => call<string>("resource-prepare", leaseId, reference, file);
+export const whiteboardLibraryReference = (leaseId: string, reference: string) =>
+  call<string | undefined>("resource-library-reference", leaseId, reference);
+export const downloadWhiteboardDocumentResource = (leaseId: string, reference: string) =>
+  call<boolean>("resource-download", leaseId, reference);
 export const resolveWhiteboardDocumentResource = (leaseId: string, reference: string) =>
   call<string>("resource-resolve", leaseId, reference);
 

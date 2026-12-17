@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Check, Paperclip, Upload } from "lucide-react";
 import { Button, Dialog, DialogBody, Spinner, cn, toast } from "@tau/ui";
 import { formatAttachmentFileSize } from "@tau/shared/file-attachment";
+import type { ResourceService } from "@tau/shared/host-services";
 import { selectFile, readBinaryFile, getFileBaseName } from "@/commands";
 import useSettingStore, { EImageBed } from "@/stores/useSettingStore";
 import { uploadFileAttachment } from "../../utils";
@@ -11,11 +12,12 @@ import { fileAttachmentTranslator, useFileAttachmentI18n } from "../../i18n";
 interface SelectFileModalProps {
   open: boolean;
   signal: AbortSignal;
+  upload?: ResourceService["uploadAttachment"];
   onOk: (attachment: FileAttachmentElement) => void;
   onCancel: () => void;
 }
 
-const SelectFileModal = ({ open, signal, onOk, onCancel }: SelectFileModalProps) => {
+const SelectFileModal = ({ open, signal, upload, onOk, onCancel }: SelectFileModalProps) => {
   const { t } = useFileAttachmentI18n();
   const local = useSettingStore(state => state.setting.imageBed.active === EImageBed.Local);
   const [selection, setSelection] = useState<{ path: string; file: File }>();
@@ -43,7 +45,7 @@ const SelectFileModal = ({ open, signal, onOk, onCancel }: SelectFileModalProps)
     if (!file || reading || submitting || signal.aborted) return;
     setSubmitting(true);
     try {
-      const attachment = await uploadFileAttachment(file, signal);
+      const attachment = await uploadFileAttachment(file, signal, upload);
       if (!signal.aborted) onOk(attachment);
     } catch {
       if (!signal.aborted)

@@ -1,4 +1,5 @@
 import { captureInsertionSubmission, notifierOf, type IngestContext } from "@tau/editor/api";
+import { IResourceService } from "@tau/shared/host-services";
 import type { FileAttachmentElement } from "./types";
 import { fileAttachmentTranslator } from "./i18n";
 import { insertFileAttachments, uploadFileAttachment } from "./utils";
@@ -8,13 +9,14 @@ export const fileAttachmentIngestSpec = {
   files: {
     accept: "*",
     run: async (ctx: IngestContext) => {
+      const upload = ctx.editor.tryGetService(IResourceService)?.uploadAttachment;
       const batch = captureInsertionSubmission(ctx.editor);
       const attachments: FileAttachmentElement[] = [];
       try {
         for (const file of ctx.files ?? []) {
           if (batch.check()) return;
           try {
-            attachments.push(await uploadFileAttachment(file, batch.signal));
+            attachments.push(await uploadFileAttachment(file, batch.signal, upload));
           } catch {
             if (batch.check()) return;
             notifierOf(ctx.editor).error(

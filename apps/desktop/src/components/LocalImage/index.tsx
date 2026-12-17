@@ -1,4 +1,4 @@
-import { IResourceService } from "@tau/shared/host-services";
+import { IResourceService, type ResourceService } from "@tau/shared/host-services";
 import React, { forwardRef, useEffect, useState } from "react";
 import { RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
 import { useMemoizedFn } from "ahooks";
@@ -19,6 +19,7 @@ import {
 
 interface ILocalImageProps {
   url: string;
+  resolveLibraryReference?: ResourceService["resolveLibraryReference"];
   resolveResource?: (url: string) => Promise<string>;
   alt?: string;
   className?: string;
@@ -31,7 +32,17 @@ interface ILocalImageProps {
 }
 
 const LocalImage = forwardRef<HTMLImageElement, ILocalImageProps>((props, ref) => {
-  const { url, alt, className, style, onClick, onLoadError, resolveResource, ...restProps } = props;
+  const {
+    url,
+    alt,
+    className,
+    style,
+    onClick,
+    onLoadError,
+    resolveResource,
+    resolveLibraryReference,
+    ...restProps
+  } = props;
   // 本组件既在编辑器内当图片插槽，也被大量宿主界面直接使用。
   // 编辑器内要尊重注册表的覆盖（共享模式下资源经 binding 解析），编辑器外回落默认实现。
   const resourceService = useOptionalService(IResourceService);
@@ -54,6 +65,7 @@ const LocalImage = forwardRef<HTMLImageElement, ILocalImageProps>((props, ref) =
   const [reloadNonce, setReloadNonce] = useState(0);
 
   const missing = useMissingSyncedResource(url, {
+    resolveLibraryReference: resolveLibraryReference ?? resourceService?.resolveLibraryReference,
     onDownloaded: () => {
       previewCache.delete(cacheKey);
       setReloadNonce(n => n + 1);
@@ -62,7 +74,7 @@ const LocalImage = forwardRef<HTMLImageElement, ILocalImageProps>((props, ref) =
   const { inspect } = missing;
 
   const reportMissing = useMemoizedFn(() => {
-    if (missing.fileName) {
+    if (missing.canInspect) {
       void inspect().then(found => {
         if (!found) onLoadError?.();
       });

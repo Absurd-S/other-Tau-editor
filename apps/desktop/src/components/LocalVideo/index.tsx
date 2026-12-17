@@ -1,3 +1,4 @@
+import type { ResourceService } from "@tau/shared/host-services";
 import React, { useEffect, useRef, useState, memo, forwardRef, useCallback } from "react";
 import { useMemoizedFn } from "ahooks";
 import { isManagedResource } from "@tau/collaboration";
@@ -19,14 +20,23 @@ import {
 type LocalVideoProps = VideoPlayerProps & {
   src: string;
   autoCacheRemote?: boolean;
+  resolveLibraryReference?: ResourceService["resolveLibraryReference"];
   resolveResource?: (url: string) => Promise<string>;
   onLoadError?: (error: unknown) => void;
 };
 
 const LocalVideo = memo(
   forwardRef<HTMLVideoElement, LocalVideoProps>((props, ref) => {
-    const { src, children, autoCacheRemote, resolveResource, onError, onLoadError, ...rest } =
-      props;
+    const {
+      src,
+      children,
+      autoCacheRemote,
+      resolveResource,
+      resolveLibraryReference,
+      onError,
+      onLoadError,
+      ...rest
+    } = props;
     const autoCacheSetting = useSettingStore(state => state.setting.misc.video.autoCacheRemote);
     const autoCacheRemoteVideo = autoCacheRemote ?? autoCacheSetting;
     const loadError = useRef(onLoadError);
@@ -49,8 +59,10 @@ const LocalVideo = memo(
       if (stream.error) loadError.current?.(new Error(stream.error));
     }, [stream.error]);
     const missing = useMissingSyncedResource(src, {
+      resolveLibraryReference,
       onDownloaded: () => setReloadNonce(n => n + 1),
     });
+    const { inspect } = missing;
     const videoTitle = typeof rest?.title === "string" ? (rest.title as string) : undefined;
     // 标题只写进缓存条目，变化时不重新解析
     const videoTitleRef = useRef(videoTitle);
@@ -118,8 +130,8 @@ const LocalVideo = memo(
           if (version !== sourceVersion.current) return;
           console.error("[video] 视频取源失败", error);
           setPreviewUrl("");
-          const found = await missing.inspect();
-          if (!found) loadError.current?.(error);
+          const found = await inspect();
+          if (!found && version === sourceVersion.current) loadError.current?.(error);
         }
       })();
       return cancelSource;
@@ -130,7 +142,7 @@ const LocalVideo = memo(
       getVideoElement,
       cancelSource,
       reloadNonce,
-      missing.inspect,
+      inspect,
     ]);
 
     useEffect(() => {
@@ -181,13 +193,13 @@ const LocalVideo = memo(
               return;
             }
           }
-          const found = await missing.inspect();
+          const found = await inspect();
           if (!found && version === sourceVersion.current) onError?.(e);
         } catch (error) {
           if (version !== sourceVersion.current) return;
           console.error("[video] 视频备用取源失败", error);
-          const found = await missing.inspect();
-          if (!found) loadError.current?.(error);
+          const found = await inspect();
+          if (!found && version === sourceVersion.current) loadError.current?.(error);
         }
       }
     );

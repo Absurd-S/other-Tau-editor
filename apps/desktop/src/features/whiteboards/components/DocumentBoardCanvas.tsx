@@ -10,6 +10,8 @@ import {
   referenceWhiteboardEntity,
   resolveWhiteboardEntity,
   resolveWhiteboardDocumentResource,
+  whiteboardLibraryReference,
+  downloadWhiteboardDocumentResource,
   importWhiteboardDocumentResource,
   readWhiteboardDocumentResource,
   copyWhiteboardDocumentContent,
@@ -222,6 +224,7 @@ function BoundDocumentCanvas({
         if (!client.leaseId) throw new Error("白板会话已关闭");
         return importWhiteboardDocumentResource(client.leaseId, source, reference);
       },
+      flushFragmentWrites: () => client.flush(),
       referenceEntity: (kind, id) => referenceWhiteboardEntity(identity.databaseName, kind, id),
       resolveEntity: reference => resolveWhiteboardEntity(identity.databaseName, reference),
       types: builtins.types,
@@ -325,8 +328,26 @@ function BoundDocumentCanvas({
           document={binding}
           presence={remoteSync ? { pageId, channel: remoteSync } : undefined}
           documentResources={{
-            upload: file =>
-              uploadWhiteboardResource(client, file, { collaboration: hasSharedResources(client) }),
+            upload: (file, options) =>
+              uploadWhiteboardResource(client, file, {
+                collaboration: hasSharedResources(client),
+                signal: options?.signal,
+              }),
+            uploadAttachment: (file, signal) =>
+              uploadWhiteboardResource(client, file, {
+                collaboration: hasSharedResources(client),
+                preserveOriginal: true,
+                signal,
+              }),
+            download: async reference => {
+              if (!client.leaseId) throw new Error("白板会话已关闭");
+              if (!(await downloadWhiteboardDocumentResource(client.leaseId, reference)))
+                throw new Error("用户取消了下载");
+            },
+            resolveLibraryReference: async reference => {
+              if (!client.leaseId) throw new Error("白板会话已关闭");
+              return whiteboardLibraryReference(client.leaseId, reference);
+            },
             remoteResourceToLocal: async reference => {
               if (!client.leaseId) throw new Error("白板会话已关闭");
               return resolveWhiteboardDocumentResource(client.leaseId, reference);

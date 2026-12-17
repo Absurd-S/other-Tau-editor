@@ -1,3 +1,4 @@
+import { MissingMediaFallback } from "@/components/MissingSyncedResourceCard";
 import { getWhiteboardBodyKit } from "./editorKit";
 import { useWhiteboardChromeI18n } from "../../whiteboards/i18n-chrome";
 import { IEditorSlots } from "@tau/editor/extensions/media/services";
@@ -11,7 +12,7 @@ import { toLocalMediaPreviewUrl } from "@/utils/localMediaPath";
 import { promptAppUpgrade } from "@/app/upgradePromptStore";
 import { desktopContentMetrics } from "../../../../shared/content-metrics";
 import { createWhiteboardSearchText } from "./searchText";
-import { readNodeDocument } from "@tau/collaboration";
+import { isManagedResource, readNodeDocument } from "@tau/collaboration";
 import {
   createArrowExtension,
   createGeometryExtension,
@@ -126,7 +127,10 @@ function withBoardResources(resource: ResourceService, base: EditorKit): EditorK
         register(IResourceService, resource);
         const slots = base.registry.tryGet(IEditorSlots);
         if (slots && resource.remoteResourceToLocal) {
-          const binding = { resolveResource: resource.remoteResourceToLocal };
+          const binding = {
+            resolveResource: resource.remoteResourceToLocal,
+            resolveLibraryReference: resource.resolveLibraryReference,
+          };
           register(IEditorSlots, {
             ...slots,
             Video: createAssetMedia(slots.Video, binding, "video"),
@@ -172,7 +176,7 @@ const NO_EXTENSIONS: readonly WhiteboardExtension[] = [];
 export type DesktopWhiteboardProps = Omit<WhiteboardProps, "extensions" | "services"> & {
   extensions?: readonly WhiteboardExtension[];
   onDockWidthChange?(width: number): void;
-  documentResources?: import("@tau/shared/host-services").ResourceService;
+  documentResources?: ResourceService & import("@tau/shared/media-services").DownloadService;
   /** 独立白板页面开启 ⌘F 画布内查找；嵌入正文的小白板不接管全局查找 */
   enableFind?: boolean;
 };
@@ -335,17 +339,30 @@ export const DesktopWhiteboard = forwardRef<WhiteboardRef, DesktopWhiteboardProp
       // uploadResource 失败返回 null，按 shared 契约归一为空串
       register =>
         register(IResourceService, {
-          upload: async file =>
+          upload: async (file, options) =>
             resourceRef.current
-              ? resourceRef.current.upload(file)
-              : ((await uploadResource(file)) ?? ""),
+              ? resourceRef.current.upload(file, options)
+              : ((await uploadResource(file, options?.signal)) ?? ""),
+          uploadAttachment: (file, signal) => {
+            if (!resourceRef.current?.uploadAttachment) throw new Error("此白板没有资源会话");
+            return resourceRef.current.uploadAttachment(file, signal);
+          },
+          resolveLibraryReference: async reference =>
+            resourceRef.current?.resolveLibraryReference?.(reference),
           remoteResourceToLocal: async reference => {
             if (!resourceRef.current?.remoteResourceToLocal) throw new Error("此白板没有资源会话");
             return resourceRef.current.remoteResourceToLocal(reference);
           },
         }),
       register => register(IMediaInfoService, desktopMedia),
-      register => register(IDownloadService, { download: url => downloadFile(url) })
+      register =>
+        register(IDownloadService, {
+          download: async url => {
+            if (!isManagedResource(url)) return downloadFile(url);
+            if (!resourceRef.current) throw new Error("此白板没有资源会话");
+            return resourceRef.current.download(url);
+          },
+        })
     );
   }, [databaseName, isCurrent, isConnectionValid, props.document, searchText]);
   const extensionServices = useMemo(
@@ -412,6 +429,14 @@ export const DesktopWhiteboard = forwardRef<WhiteboardRef, DesktopWhiteboardProp
         layers: [selectorLayer("video", VideoSelectorModal)],
       }),
       createAudioExtension({
+        AudioFallback: ({ src, retry }) => (
+          <MissingMediaFallback
+            source={src}
+            retry={retry}
+            kind="audio"
+            resolveLibraryReference={services.get(IResourceService).resolveLibraryReference}
+          />
+        ),
         resolveUrl: async url => {
           const resolve = services.get(IResourceService).remoteResourceToLocal;
           if (!resolve) throw new Error("资源服务缺少本地化能力");

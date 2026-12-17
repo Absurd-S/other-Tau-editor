@@ -102,8 +102,9 @@ const AudioElementComponent = memo((props: AudioElementProps) => {
   const { isDark } = useTheme();
   const accentColor = "var(--tau-accent)";
   const board = useBoard();
-  const { resolveUrl, resolveOnlineAudio } = useMediaExtension();
-  const [playbackUrl, setPlaybackUrl] = useState<string>();
+  const { resolveUrl, resolveOnlineAudio, AudioFallback } = useMediaExtension();
+  const [playbackUrl, setPlaybackUrl] = useState<string | null>();
+  const [attempt, retry] = useState(0);
   // 元素更新可能换新对象，按内容判断插件音频是否变化，避免重复取源
   const metaKey = metaInfo ? JSON.stringify(metaInfo) : "";
   useEffect(() => {
@@ -125,14 +126,16 @@ const AudioElementComponent = memo((props: AudioElementProps) => {
         if (active) setPlaybackUrl(url);
       })
       .catch(error => {
-        if (active && !controller.signal.aborted) console.warn("音频播放源读取失败", error);
+        if (!active || controller.signal.aborted) return;
+        setPlaybackUrl(null);
+        console.warn("音频播放源读取失败", error);
       });
     return () => {
       active = false;
       controller.abort();
       release?.();
     };
-  }, [src, metaKey, resolveUrl, resolveOnlineAudio]);
+  }, [src, metaKey, resolveUrl, resolveOnlineAudio, attempt]);
   const { isSelected } = useSelectState(id);
   const sketch = useSketch(element);
 
@@ -281,7 +284,7 @@ const AudioElementComponent = memo((props: AudioElementProps) => {
           {/* Hidden audio element */}
           <audio
             ref={audioRef}
-            src={playbackUrl}
+            src={playbackUrl ?? undefined}
             onLoadedMetadata={handleLoadedMetadata}
             onTimeUpdate={handleTimeUpdate}
             onEnded={handleEnded}
@@ -363,6 +366,15 @@ const AudioElementComponent = memo((props: AudioElementProps) => {
             </button>
           </div>
         </div>
+        {playbackUrl === null && !metaKey && AudioFallback && (
+          <div
+            style={{ position: "absolute", top: 0, left: 0, width: "100%" }}
+            onPointerDown={stopAllPropagation}
+            onMouseDown={stopAllPropagation}
+          >
+            <AudioFallback src={src} retry={() => retry(n => n + 1)} />
+          </div>
+        )}
       </foreignObject>
       {sketch.enabled && (
         <SketchRect

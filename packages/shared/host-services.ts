@@ -8,10 +8,16 @@ export interface ResourceService {
    */
   upload: (file: File, options?: { signal?: AbortSignal; transferId?: string }) => Promise<string>;
 
+  /** 需要按文档登记附件时保留文件原件，不应用媒体压缩。 */
+  uploadAttachment?: (file: File, signal: AbortSignal) => Promise<string>;
+
   /**
    * 将远程资源转换为宿主本地路径。
    */
   remoteResourceToLocal?: (url: string) => Promise<string>;
+
+  /** 只查文档对应的资料库引用，缺件诊断不依赖本机已有文件。 */
+  resolveLibraryReference?: (reference: string) => Promise<string | undefined>;
 }
 
 export interface HtmlUploadFailure {

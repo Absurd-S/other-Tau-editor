@@ -92,6 +92,7 @@ function DesktopMediaImage(props: ComponentProps<typeof LocalImage>) {
   const api = useBoard();
   return createElement(LocalImage, {
     ...props,
+    resolveLibraryReference: api.tryGetService(IResourceService)?.resolveLibraryReference,
     resolveResource: api.tryGetService(IResourceService)?.remoteResourceToLocal,
   });
 }

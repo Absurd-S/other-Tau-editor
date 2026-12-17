@@ -1,6 +1,7 @@
 import { Paperclip } from "lucide-react";
 import type { IBlockPanelListItem } from "@tau/editor";
 import { captureInsertionSubmission } from "@tau/editor/api";
+import { IResourceService } from "@tau/shared/host-services";
 import SelectFileModal from "../components/SelectFileModal";
 import { insertFileAttachments } from "../utils.ts";
 import { showMediaNode } from "@/editor-providers/mediaModalHost";
@@ -25,6 +26,7 @@ const items: IBlockPanelListItem[] = [
         <SelectFileModal
           open
           signal={submission.signal}
+          upload={editor.tryGetService(IResourceService)?.uploadAttachment}
           onOk={attachment => {
             submission.commit(({ range }) => {
               insertFileAttachments(editor, range, [attachment]);

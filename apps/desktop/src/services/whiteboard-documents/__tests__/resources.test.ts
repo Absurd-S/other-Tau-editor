@@ -19,10 +19,12 @@ vi.mock("@/commands/whiteboard-document", () => ({
   prepareWhiteboardDocumentResource: mocks.prepare,
 }));
 const initial = structuredClone(useSettingStore.getState().setting);
+const storedVideo = "tau-resource:" + "a".repeat(64);
+const videoMetadata = { name: "video.mp4", mime: "video/mp4" };
 beforeEach(() => {
   vi.resetAllMocks();
   useSettingStore.setState({ setting: structuredClone(initial) });
-  mocks.local.mockResolvedValue("~/.editor/resources/video.mp4");
+  mocks.local.mockResolvedValue(storedVideo);
   mocks.plugin.mockResolvedValue("https://storage.test/video.mp4");
   mocks.prepare.mockResolvedValue("tau-collab-local:registered");
 });
@@ -64,7 +66,7 @@ it.each([EImageBed.Local, EImageBed.Plugin])(
     const current = client();
     await uploadWhiteboardResource(current, video());
     if (active === EImageBed.Local) {
-      expect(mocks.prepare).toHaveBeenCalledWith("lease", "~/.editor/resources/video.mp4");
+      expect(mocks.prepare).toHaveBeenCalledWith("lease", storedVideo, videoMetadata);
       expect(mocks.plugin).not.toHaveBeenCalled();
     } else {
       expect(mocks.plugin).toHaveBeenCalledWith(
@@ -78,7 +80,11 @@ it.each([EImageBed.Local, EImageBed.Plugin])(
         }),
         undefined
       );
-      expect(mocks.prepare).toHaveBeenCalledWith("lease", "https://storage.test/video.mp4");
+      expect(mocks.prepare).toHaveBeenCalledWith(
+        "lease",
+        "https://storage.test/video.mp4",
+        videoMetadata
+      );
       expect(mocks.local).not.toHaveBeenCalled();
     }
   }
@@ -87,7 +93,7 @@ it("存储期间租约变化时不把旧文件登记进新白板，存储失败�
   const current = client();
   mocks.local.mockImplementationOnce(async () => {
     current.leaseId = "replacement";
-    return "~/.editor/resources/video.mp4";
+    return storedVideo;
   });
   await expect(uploadWhiteboardResource(current, video())).rejects.toThrow("不可写");
   expect(mocks.prepare).not.toHaveBeenCalled();
@@ -95,5 +101,5 @@ it("存储期间租约变化时不把旧文件登记进新白板，存储失败�
   await expect(uploadWhiteboardResource(current, video())).rejects.toThrow("磁盘空间不足");
   expect(mocks.prepare).not.toHaveBeenCalled();
   await uploadWhiteboardResource(current, video());
-  expect(mocks.prepare).toHaveBeenCalledWith("replacement", "~/.editor/resources/video.mp4");
+  expect(mocks.prepare).toHaveBeenCalledWith("replacement", storedVideo, videoMetadata);
 });

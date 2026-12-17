@@ -1,4 +1,10 @@
 import * as Y from "yjs";
+import {
+  isCollaborationResource,
+  isManagedResource,
+  isSafeResource,
+  mapContractDocumentResources,
+} from "@tau/collaboration";
 import { createSharedTextField, createNodeTreeDocument } from "@tau/editor-collab";
 import type { EditorTextField } from "@tau/editor/source-contracts";
 import type { EditorDocument } from "@tau/editor";
@@ -138,10 +144,32 @@ export function textDocument(binding: CanvasBinding, id: string): EditorDocument
   let document = binding.documents.get(id);
   if (!document) {
     const tree = binding.model.richText(id);
+    const documentId = binding.options.documentId ?? tree.doc.guid;
     const prepared = (binding.options.preparedContracts ?? []).filter(
       entry => entry.contract.domain === "editor-node"
     );
     document = createNodeTreeDocument(tree, {
+      clipboardDocumentId: documentId,
+      flushFragmentWrites: binding.options.flushFragmentWrites,
+      prepareFragment: async (source, content, contracts) => {
+        const mapped = await mapContractDocumentResources(
+          { title: "", bannerBg: "", bannerPosition: "center", content },
+          { ...tree.contracts.toJSON(), ...contracts },
+          async reference => {
+            if (!isManagedResource(reference)) {
+              if (!isSafeResource(reference)) throw new Error("片段包含未托管的资源");
+              return reference;
+            }
+            if (source === documentId && isCollaborationResource(reference)) return reference;
+            if (!source || !binding.options.importResource)
+              throw new Error("无法确认附件来源，请打开源白板后重新复制");
+            const target = await binding.options.importResource(reference, source);
+            if (!target || !isSafeResource(target)) throw new Error("白板附件导入失败");
+            return target;
+          }
+        );
+        return mapped.content;
+      },
       history: binding.history,
       connectedEditors: binding.editors,
       versions: binding.options.editorVersions,

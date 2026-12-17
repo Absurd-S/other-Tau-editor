@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ResourceService } from "@tau/shared/host-services";
+import { isCollaborationResource } from "@tau/collaboration";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AudioLines, CloudOff, Download, FileText, Film, Image as ImageIcon } from "lucide-react";
 import { Button } from "@tau/ui";
 import {
@@ -32,10 +34,16 @@ function getActiveSyncOptions(): ResourceSyncOptions | null {
 
 export function useMissingSyncedResource(
   source: string | null | undefined,
-  options?: { checkOnMount?: boolean; onDownloaded?: () => void }
+  options?: {
+    checkOnMount?: boolean;
+    onDownloaded?: () => void;
+    resolveLibraryReference?: ResourceService["resolveLibraryReference"];
+  }
 ) {
-  const fileName = extractManagedResourceFileName(source);
-  const scope = useMemo(() => ({}), [source]);
+  const directName = extractManagedResourceFileName(source);
+  const resolve =
+    source && isCollaborationResource(source) ? options?.resolveLibraryReference : undefined;
+  const scope = useMemo(() => ({ source, resolve }), [source, resolve]);
   const activeScope = useRef<object | null>(scope);
   activeScope.current = scope;
   const onDownloaded = useRef(options?.onDownloaded);
@@ -45,8 +53,11 @@ export function useMissingSyncedResource(
   const [error, setError] = useState<string | null>(null);
 
   const inspect = useCallback(async () => {
-    if (!fileName) return null;
     try {
+      const fileName =
+        directName ??
+        (resolve && source ? extractManagedResourceFileName(await resolve(source)) : null);
+      if (!fileName || activeScope.current !== scope) return null;
       const next = await inspectMissingResourceFile(getActiveSyncOptions(), fileName);
       if (activeScope.current !== scope) return null;
       if (isSyncPlaceholderReason(next)) {
@@ -58,21 +69,22 @@ export function useMissingSyncedResource(
     } catch {
       return null;
     }
-  }, [fileName, scope]);
+  }, [directName, resolve, source, scope]);
 
   useEffect(() => {
     activeScope.current = scope;
     setInfo(null);
     setError(null);
     setDownloading(false);
-    if (options?.checkOnMount && fileName) {
+    if (options?.checkOnMount) {
       void inspect();
     }
     return () => {
       if (activeScope.current === scope) activeScope.current = null;
     };
-  }, [fileName, options?.checkOnMount, inspect, scope]);
+  }, [options?.checkOnMount, inspect, scope]);
 
+  const fileName = directName ?? info?.fileName;
   const download = useCallback(async () => {
     if (!fileName || downloading || activeScope.current !== scope) return;
     const syncOptions = getActiveSyncOptions();
@@ -99,7 +111,45 @@ export function useMissingSyncedResource(
     }
   }, [fileName, downloading, scope]);
 
-  return { fileName, info, downloading, error, inspect, download };
+  return {
+    fileName,
+    canInspect: Boolean(directName || resolve),
+    info,
+    downloading,
+    error,
+    inspect,
+    download,
+  };
+}
+
+export function MissingMediaFallback({
+  source,
+  kind,
+  resolveLibraryReference,
+  retry,
+  children,
+}: {
+  source: string;
+  kind: "audio" | "video";
+  resolveLibraryReference?: ResourceService["resolveLibraryReference"];
+  retry: () => void;
+  children?: ReactNode;
+}) {
+  const missing = useMissingSyncedResource(source, {
+    resolveLibraryReference,
+    checkOnMount: true,
+    onDownloaded: retry,
+  });
+  if (!missing.info) return children ?? null;
+  return (
+    <MissingSyncedResourceCard
+      info={missing.info}
+      kind={kind}
+      downloading={missing.downloading}
+      error={missing.error}
+      onDownload={() => void missing.download()}
+    />
+  );
 }
 
 function MediaIcon({ kind, excluded }: { kind: MissingResourceMediaKind; excluded: boolean }) {

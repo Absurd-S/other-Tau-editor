@@ -8,12 +8,12 @@ import { splitUploadName, uniqueUploadName, UploadPluginError } from "@/services
 import { captureLibraryFiles } from "@/services/library-files";
 import type { LibraryFileContext } from "@/commands/contracts/library-storage";
 
-export const uploadResource = async (
+export const uploadResourceWithMetadata = async (
   file: File,
   signal?: AbortSignal,
   input?: LibraryFileContext,
   options: { compress?: boolean; collaboration?: boolean } = {}
-): Promise<string> => {
+) => {
   signal?.throwIfAborted();
   // 固定本次目标与配置，压缩期间切换设置不会把文件发往另一个存储。
   const { imageBed } = useSettingStore.getState().setting;
@@ -43,15 +43,16 @@ export const uploadResource = async (
     }
   }
   signal?.throwIfAborted();
+  const metadata = { name: processedFile.name, mime: processedFile.type };
   if (imageBed.active === EImageBed.Local) {
     const path = options.collaboration
       ? await copyCollaborationFile(processedFile, processedFile.name, local?.context)
       : await copyFileToLocal(processedFile, local?.context, signal);
     signal?.throwIfAborted();
-    return path;
+    return { reference: path, ...metadata };
   }
   if (!pluginId) throw new UploadPluginError("");
-  return uploadPluginResource(
+  const reference = await uploadPluginResource(
     {
       pluginId,
       config,
@@ -66,7 +67,11 @@ export const uploadResource = async (
     signal?.throwIfAborted();
     throw new UploadPluginError(pluginId, error);
   });
+  return { reference, ...metadata };
 };
+
+export const uploadResource = async (...args: Parameters<typeof uploadResourceWithMetadata>) =>
+  (await uploadResourceWithMetadata(...args)).reference;
 
 export default function useUploadResource() {
   return useMemoizedFn(uploadResource);

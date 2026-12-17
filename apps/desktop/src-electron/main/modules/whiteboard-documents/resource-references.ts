@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import * as Y from "yjs";
+import { readResourceAliases, type ResourceAlias } from "@tau/collaboration/replication";
+import { canonicalJson, sqlValue } from "@tau/db-schema/replication";
 import { collectWhiteboardDocumentResources } from "@tau/collaboration";
 
 export function whiteboardResourceReferences(documentId: string, state: Uint8Array) {
@@ -81,4 +83,38 @@ export async function prepareHistoricalBoards(
     await consume(board);
     after = board.documentId;
   }
+}
+
+export function readBoardAliases(db: Database.Database, documentId: string) {
+  const raw = db
+    .prepare("SELECT resources FROM whiteboard_documents WHERE document_id=?")
+    .pluck()
+    .get(documentId) as string | undefined;
+  return raw === undefined ? undefined : readResourceAliases([sqlValue(raw)]);
+}
+
+/** 和文档投影在同一事务内追加，不能替换其他窗口已提交的原件。 */
+export function mergeBoardAliases(
+  db: Database.Database,
+  documentId: string,
+  additions: Record<string, ResourceAlias>
+) {
+  const current = readBoardAliases(db, documentId);
+  if (!current) throw new Error("白板文档不存在，无法登记资源");
+  let changed = false;
+  for (const [key, value] of Object.entries(additions)) {
+    if (Object.hasOwn(current, key)) {
+      if (canonicalJson(current[key]) !== canonicalJson(value))
+        throw new Error("白板原件映射在准备期间变化，原材料保留");
+    } else {
+      current[key] = value;
+      changed = true;
+    }
+  }
+  if (changed)
+    db.prepare("UPDATE whiteboard_documents SET resources=? WHERE document_id=?").run(
+      canonicalJson(current),
+      documentId
+    );
+  return current;
 }

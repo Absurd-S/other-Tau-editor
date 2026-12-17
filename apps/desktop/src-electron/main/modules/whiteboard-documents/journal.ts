@@ -8,7 +8,7 @@ export type {
 } from "@tau/database-replication/main/whiteboard-types";
 import { matchesCheckpoint } from "@tau/database-replication/main/whiteboard-repository";
 import Database from "better-sqlite3";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
@@ -16,6 +16,8 @@ import {
   type WhiteboardDocumentIdentity,
 } from "@/types/whiteboard-document";
 import type { ContentEntityReference } from "@tau/db-schema/content-identities";
+import type { ResourceAlias } from "@tau/collaboration/replication";
+import { LOCAL_ASSET_PREFIX } from "@tau/collaboration";
 
 export const journalKey = (identity: WhiteboardDocumentIdentity) =>
   JSON.stringify([
@@ -55,8 +57,52 @@ export class WhiteboardJournal {
       CREATE INDEX IF NOT EXISTS updates_pending_payload ON updates(document_id,revision) WHERE length(state)>0;
       CREATE TABLE IF NOT EXISTS holds(document_id TEXT NOT NULL, source_id TEXT NOT NULL, entity_kind TEXT NOT NULL, entity_id TEXT NOT NULL, PRIMARY KEY(document_id,source_id,entity_kind,entity_id));
       CREATE TABLE IF NOT EXISTS checkpoint_reclaims(target_key TEXT PRIMARY KEY, source_key TEXT NOT NULL, source_hash TEXT NOT NULL, target_hash TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS pending_resources(document_id TEXT NOT NULL, alias TEXT NOT NULL, reference TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, PRIMARY KEY(document_id,alias));
       PRAGMA user_version=2;
     `);
+  }
+  /** 渲染端草稿可能比主库更早引用文件，重启后仍须按原文档代次解析。 */
+  stageResource(key: string, resource: ResourceAlias): string {
+    const { reference, name, mime } = resource;
+    const existing = this.db
+      .prepare(
+        "SELECT alias FROM pending_resources WHERE document_id=? AND reference=? AND name=? AND mime=?"
+      )
+      .pluck()
+      .get(key, reference, name, mime);
+    if (typeof existing === "string") return existing;
+    const alias = LOCAL_ASSET_PREFIX + randomUUID();
+    this.db
+      .prepare("INSERT INTO pending_resources VALUES(?,?,?,?,?)")
+      .run(key, alias, reference, name, mime);
+    return alias;
+  }
+  pendingResource(key: string, alias: string) {
+    return this.db
+      .prepare("SELECT reference,name,mime FROM pending_resources WHERE document_id=? AND alias=?")
+      .get(key, alias) as ResourceAlias | undefined;
+  }
+  pendingResources(key: string): Record<string, ResourceAlias> {
+    const rows = this.db
+      .prepare("SELECT alias,reference,name,mime FROM pending_resources WHERE document_id=?")
+      .all(key) as (ResourceAlias & { alias: string })[];
+    return Object.fromEntries(rows.map(({ alias, ...file }) => [alias, file]));
+  }
+  hasPendingResources(key: string) {
+    return !!this.db
+      .prepare("SELECT 1 FROM pending_resources WHERE document_id=? LIMIT 1")
+      .get(key);
+  }
+  clearPendingResources(key: string, aliases?: readonly string[]) {
+    if (!aliases) this.db.prepare("DELETE FROM pending_resources WHERE document_id=?").run(key);
+    else if (aliases.length) {
+      const remove = this.db.prepare(
+        "DELETE FROM pending_resources WHERE document_id=? AND alias=?"
+      );
+      this.db.transaction(() => {
+        for (const alias of aliases) remove.run(key, alias);
+      })();
+    }
   }
   load(documentId: string, verified?: JournalDocument): JournalDocument | null {
     const row = this.db.prepare("SELECT * FROM documents WHERE document_id=?").get(documentId) as
@@ -110,11 +156,16 @@ export class WhiteboardJournal {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     writeFileSync(
       join(directory, `${Date.now()}-${stateHash(Buffer.from(documentId)).slice(0, 16)}.json`),
-      JSON.stringify({ reason, document: encode(row), updates: updates.map(encode) }),
+      JSON.stringify({
+        reason,
+        document: encode(row),
+        updates: updates.map(encode),
+        resources: this.pendingResources(documentId),
+      }),
       { mode: 0o600 }
     );
     this.db.transaction(() => {
-      for (const table of ["holds", "updates", "documents"])
+      for (const table of ["pending_resources", "holds", "updates", "documents"])
         this.db.prepare(`DELETE FROM ${table} WHERE document_id=?`).run(documentId);
     })();
   }
@@ -232,6 +283,7 @@ export class WhiteboardJournal {
       this.db.prepare("DELETE FROM checkpoint_reclaims WHERE target_key=?").run(key);
       // 旧日志缺失或另有分支时从已确认的主库打开，另一分支材料留在原键。
       if (result.changes !== 1) return;
+      this.clearPendingResources(job.source_key);
       // 普通批次只能在原代次重送；助手请求按稳定业务身份幂等。
       this.db
         .prepare("DELETE FROM updates WHERE document_id=? AND batch_id NOT GLOB 'agent:*'")
@@ -427,7 +479,7 @@ export class WhiteboardJournal {
           .prepare("DELETE FROM checkpoint_reclaims WHERE source_key=? OR target_key=?")
           .run(row.document_id, row.document_id);
       for (const row of rows)
-        for (const table of ["holds", "updates", "documents"])
+        for (const table of ["pending_resources", "holds", "updates", "documents"])
           this.db.prepare(`DELETE FROM ${table} WHERE document_id=?`).run(row.document_id);
       return rows.length;
     })();
@@ -451,7 +503,7 @@ export class WhiteboardJournal {
         this.db
           .prepare("DELETE FROM checkpoint_reclaims WHERE source_key=? OR target_key=?")
           .run(row.document_id, row.document_id);
-        for (const table of ["holds", "updates", "documents"])
+        for (const table of ["pending_resources", "holds", "updates", "documents"])
           this.db.prepare(`DELETE FROM ${table} WHERE document_id=?`).run(row.document_id);
       }
     })();

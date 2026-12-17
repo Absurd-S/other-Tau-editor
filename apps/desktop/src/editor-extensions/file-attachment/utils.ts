@@ -2,14 +2,18 @@ import { Editor, Path, Transforms, type BaseRange } from "slate";
 import { setOrInsertNode } from "@tau/editor/api";
 import { v4 as getId } from "uuid";
 import { uploadResource } from "@/hooks/useUploadResource";
+import type { ResourceService } from "@tau/shared/host-services";
 import type { FileAttachmentElement } from "./types";
 
 export async function uploadFileAttachment(
   file: File,
-  signal: AbortSignal
+  signal: AbortSignal,
+  upload?: ResourceService["uploadAttachment"]
 ): Promise<FileAttachmentElement> {
   // 即使选择的是图片，文件附件也要保留原始字节和文件名。
-  const reference = await uploadResource(file, signal, undefined, { compress: false });
+  const reference = upload
+    ? await upload(file, signal)
+    : await uploadResource(file, signal, undefined, { compress: false });
   if (!reference) throw new Error("附件保存失败");
   return {
     type: "file-attachment",

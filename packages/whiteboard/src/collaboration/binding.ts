@@ -106,6 +106,7 @@ export interface WhiteboardBindingOptions {
   readResource?: (reference: string) => Promise<TransferResourceReader>;
   uploadResource?: (file: TransferResourceFile) => Promise<string>;
   importResource?: (reference: string, sourceDocumentId: string) => Promise<string>;
+  flushFragmentWrites?: NodeTreeDocumentOptions["flushFragmentWrites"];
   referenceEntity?: (
     kind: import("@tau/db-schema/content-identities").ContentEntityKind,
     id: number

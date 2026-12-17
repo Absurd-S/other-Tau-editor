@@ -2,6 +2,8 @@ import { act, createRef, type ComponentRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Editor, createEditorKit } from "@tau/editor";
+import { Transforms } from "slate";
+import { IResourceService } from "@tau/shared/host-services";
 import {
   defineElement,
   defineExtension,
@@ -11,6 +13,7 @@ import {
 import { getPlatformLabels } from "@/platform/i18n";
 import { fileAttachmentElementDefinition } from "@/editor-extensions/element-definitions";
 import { fileAttachmentTranslator } from "../../../i18n";
+import { fileAttachmentIngestSpec } from "../../../ingest";
 import type { FileAttachmentElement } from "../../../types";
 import FileAttachment from "..";
 
@@ -96,7 +99,13 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function mount({ remote = false, managed = false, readOnly = false, touch = false } = {}) {
+async function mount({
+  remote = false,
+  managed = false,
+  readOnly = false,
+  touch = false,
+  board = false,
+} = {}) {
   const kit = createEditorKit({
     extensions: [
       defineExtension({
@@ -120,6 +129,19 @@ async function mount({ remote = false, managed = false, readOnly = false, touch 
     ],
     services: [
       register => {
+        if (board) {
+          const boardReference = "tau-collab-local:22222222-2222-4222-8222-222222222222";
+          register(IResourceService, {
+            upload: async () => {
+              throw new Error("附件必须保留原件");
+            },
+            uploadAttachment: async () => boardReference,
+            remoteResourceToLocal: async reference => {
+              if (reference !== boardReference) throw new Error("此附件不属于当前白板");
+              return "/library/resources/blobs/board.bin";
+            },
+          });
+        }
         register(IEditorInteraction, { touch });
         register(IEditorNotifier, {
           success: () => {
@@ -166,7 +188,7 @@ async function mount({ remote = false, managed = false, readOnly = false, touch 
         kit={kit}
         readonly={readOnly}
         initValue={[
-          attachment,
+          ...(board ? [] : [attachment]),
           { type: "paragraph", children: [{ type: "formatted", text: "after" }] },
         ]}
       />
@@ -221,6 +243,30 @@ it("定位托管附件时只显示带原始文件名的副本，不打开或定�
     "reveal"
   );
   expect(io.reveal).toHaveBeenCalledExactlyOnceWith("/copies/report.pdf");
+  expect(io.open).not.toHaveBeenCalled();
+});
+
+it("粘贴到白板正文的附件按所属文档取回，以附件名打开副本", async () => {
+  await mount({ board: true });
+  const editor = editorRef.current?.getEditor();
+  if (!editor) throw new Error("编辑器未就绪");
+  await act(async () => {
+    Transforms.select(editor, { path: [0, 0], offset: 0 });
+    await fileAttachmentIngestSpec.files.run({
+      editor,
+      source: "paste",
+      data: {} as DataTransfer,
+      files: [new File(["%PDF"], "report.pdf", { type: "application/pdf" })],
+    });
+  });
+  await act(async () => mainButton().click());
+  expect(io.copy).toHaveBeenCalledExactlyOnceWith(
+    "/library/resources/blobs/board.bin",
+    "report.pdf",
+    expect.objectContaining({ databaseName: "test.db" }),
+    "open"
+  );
+  expect(io.fetch).not.toHaveBeenCalled();
   expect(io.open).not.toHaveBeenCalled();
 });
 

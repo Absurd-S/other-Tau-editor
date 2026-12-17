@@ -723,7 +723,11 @@ export function createAudioExtension(options: MediaFactoryOptions = {}) {
         render = plugin.render.bind(plugin);
       plugin.render = (board, props) => (
         <MediaExtensionContext
-          value={{ resolveUrl: options.resolveUrl, resolveOnlineAudio: options.resolveOnlineAudio }}
+          value={{
+            AudioFallback: options.AudioFallback,
+            resolveUrl: options.resolveUrl,
+            resolveOnlineAudio: options.resolveOnlineAudio,
+          }}
         >
           {render(board, props)}
         </MediaExtensionContext>

@@ -74,6 +74,29 @@ const EXTENSION_MIMES: Record<string, string> = {
 // 视频体积大，共享时一律不上传服务器
 const VIDEO_EXTENSIONS = new Set([".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi", ".ogv"]);
 
+type AssetMetadata = Pick<ResourceRow, "name" | "mime">;
+
+export function assetMetadata(
+  file: Partial<AssetMetadata> | undefined,
+  fallback = "resource"
+): AssetMetadata {
+  const filename = typeof file?.name === "string" ? basename(file.name.replaceAll("\\", "/")) : "";
+  const name =
+    filename &&
+    filename.length <= 255 &&
+    !filename.includes("\0") &&
+    filename !== "." &&
+    filename !== ".."
+      ? filename
+      : fallback;
+  const type = typeof file?.mime === "string" ? file.mime : "";
+  const mime =
+    type.length <= 255 && /^[\w.+-]+\/[\w.+-]+$/.test(type) && type !== "application/octet-stream"
+      ? type
+      : EXTENSION_MIMES[extname(name).toLowerCase()] || "application/octet-stream";
+  return { name, mime };
+}
+
 export const isVideoFile = (file: { name: string; mime: string }) =>
   isVideoResource(file.name, file.mime);
 
@@ -251,7 +274,7 @@ export class CollaborationAssetService {
   }
 
   /** 共享前的原始引用只记在本机，文档里换成不透明标识，不泄露本地路径 */
-  private async keepLocalReference(documentId: string, reference: string) {
+  private async keepLocalReference(documentId: string, reference: string, file?: AssetMetadata) {
     if (reference.startsWith("data:")) {
       if (reference.length > MAX_BYTES * 1.5) throw new Error("资源超过 25 MB");
       const match = /^data:([^;,]*)(;base64)?,([\s\S]*)$/.exec(reference);
@@ -271,8 +294,8 @@ export class CollaborationAssetService {
     this.record({
       id,
       document_id: documentId,
-      name: "",
-      mime: "",
+      name: file?.name ?? "",
+      mime: file?.mime ?? "",
       path: reference,
       uploaded: LOCAL_ONLY,
     });
@@ -311,10 +334,11 @@ export class CollaborationAssetService {
     documentId: string,
     reference: string,
     field = "",
-    deferUpload = false
+    deferUpload = false,
+    file?: AssetMetadata
   ): Promise<string> {
     if (reference.startsWith("data:")) {
-      const local = await this.keepLocalReference(documentId, reference);
+      const local = await this.keepLocalReference(documentId, reference, file);
       return this.shareReference(
         url,
         documentId,
@@ -330,24 +354,24 @@ export class CollaborationAssetService {
     } catch (error) {
       // 协作端会无感知地少一份同步资源，必须留痕
       log.warn(`[AssetService] reference 路径被拒绝，退回本地引用（${reference}）: ${error}`);
-      return this.keepLocalReference(documentId, reference);
+      return this.keepLocalReference(documentId, reference, file);
     }
     if (!path)
       return isSafeResource(reference, field)
         ? reference
-        : this.keepLocalReference(documentId, reference);
+        : this.keepLocalReference(documentId, reference, file);
     const extension = extname(path).toLowerCase();
-    if (VIDEO_EXTENSIONS.has(extension)) return this.keepLocalReference(documentId, reference);
+    if (VIDEO_EXTENSIONS.has(extension) || (file && isVideoFile(file)))
+      return this.keepLocalReference(documentId, reference, file);
     if (!(await isUploadableFile(path))) {
       if (deferUpload) throw new Error("资源无法读取或超过 25 MB");
-      return this.keepLocalReference(documentId, reference);
+      return this.keepLocalReference(documentId, reference, file);
     }
     this.assertUploadPath(path, documentId);
     const resource: ResourceRow = {
       id: randomUUID(),
       document_id: documentId,
-      name: basename(path),
-      mime: EXTENSION_MIMES[extension] || "application/octet-stream",
+      ...assetMetadata(file, basename(path)),
       path,
       uploaded: PENDING,
     };
@@ -368,22 +392,23 @@ export class CollaborationAssetService {
     url: string,
     documentId: string,
     reference: string,
-    deferUpload = false
+    deferUpload = false,
+    file?: AssetMetadata
   ): Promise<string> {
     if (/^https?:\/\//i.test(reference) && isSafeResource(reference)) return reference;
     const path = this.localPath(reference);
     if (!path || !(await stat(path)).isFile()) throw new Error("资源地址无效");
     this.assertUploadPath(path, documentId);
     if (deferUpload && !(await isUploadableFile(path)))
-      return this.keepLocalReference(documentId, reference);
+      return this.keepLocalReference(documentId, reference, file);
     if (url) {
       try {
-        return await this.shareReference(url, documentId, reference, "", deferUpload);
+        return await this.shareReference(url, documentId, reference, "", deferUpload, file);
       } catch (error) {
         log.warn("[AssetService] 协作附件上传失败，保留仅本机资源", error);
       }
     }
-    return this.keepLocalReference(documentId, reference);
+    return this.keepLocalReference(documentId, reference, file);
   }
 
   async copyReference(
@@ -400,7 +425,11 @@ export class CollaborationAssetService {
     const saved =
       this.ownerImageReference(sourceDocumentId, reference) ??
       (this.isPersistentReference(path) ? path : await this.persist(path));
-    return this.prepareReference(targetUrl, targetDocumentId, saved);
+    const file = assetMetadata(
+      alias ?? this.resourceMetadata(sourceDocumentId, reference),
+      basename(path)
+    );
+    return this.prepareReference(targetUrl, targetDocumentId, saved, false, file);
   }
 
   /** 导出预算由调用方指定，与协作服务器的附件配额分开。 */

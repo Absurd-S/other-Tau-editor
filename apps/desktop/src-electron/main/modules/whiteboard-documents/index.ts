@@ -323,7 +323,7 @@ export class WhiteboardDocumentsModule {
     db: Database.Database,
     documentId: string,
     state: WhiteboardResourceInput,
-    options: { force?: boolean; historical?: boolean; check?: () => void } = {}
+    options: NonNullable<Parameters<typeof prepareWhiteboardResources>[4]> = {}
   ) {
     const name = [...databaseModule.databases].find(([, connection]) => connection === db)?.[0];
     if (!name) throw new Error("白板资源所属资料库未连接");
@@ -431,7 +431,7 @@ export class WhiteboardDocumentsModule {
       undefined,
       undefined,
       name => databaseModule.replicaIncludes(name, "whiteboard_documents"),
-      (db, id, state) => this.prepareResources(db, id, state),
+      (db, id, state, pending) => this.prepareResources(db, id, state, { pending }),
       (name, id) => Boolean(this.store.get(`whiteboard-binding:${name}:${id}`, null))
     );
     const { store, assets } = openWhiteboardState(

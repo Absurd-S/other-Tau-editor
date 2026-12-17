@@ -7,17 +7,34 @@ import { ContentDocumentTable } from "../../tables/content-document";
 import Database from "better-sqlite3";
 import * as Y from "yjs";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  truncateSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import schema from "@tau/db-schema/schema/main.sql?raw";
-import { WhiteboardModel, createWhiteboardDocument } from "@tau/collaboration";
+import overwriteResources from "@tau/db-schema/src/replication/overwrite-resources.sql?raw";
+import { resourceReferenceId } from "@tau/db-schema/replication";
+import {
+  WhiteboardModel,
+  createWhiteboardDocument,
+  exportWhiteboardTransfer,
+} from "@tau/collaboration";
+import { prepareBuiltinWhiteboardTypes } from "@tau/whiteboard/contracts";
+import { localResourceFixture } from "../../__tests__/local-resource-fixture";
 import { CollaborationAssetService } from "../../collaboration/asset-service";
 import { CollaborationLocalStore } from "../../collaboration/local-store";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { must } from "../../../test-support";
 const state = vi.hoisted(() => ({
   dir: "",
+  showSaveDialog: vi.fn(),
   assets: null as CollaborationAssetService | null,
   assetStore: null as CollaborationLocalStore | null,
   databases: new Map<string, Database.Database>(),
@@ -35,6 +52,7 @@ vi.mock("../realtime", () => ({
   },
 }));
 vi.mock("electron", () => ({
+  dialog: { showSaveDialog: state.showSaveDialog },
   app: { on: vi.fn(), off: vi.fn() },
   ipcMain: { handle: (name: string, fn: (...args: any[]) => any) => state.handlers.set(name, fn) },
   BrowserWindow: {
@@ -63,6 +81,11 @@ vi.mock("../../database", () => ({
     windowToDatabase: state.windowToDatabase,
     getDatabase: (name: string) => state.databases.get(name),
     replicaIncludes: () => false,
+    resolveReplicaResource: (name: string, reference: string, check: () => void) =>
+      localResourceFixture(must(state.databases.get(name), "database"), state.dir).resolve(
+        reference,
+        check
+      ),
     notifyExternalWrite: vi.fn(),
     onDatabaseConnected: vi.fn(() => vi.fn()),
     formatDatabaseName: (name: string) => name.replace(/\.db$/, ""),
@@ -77,13 +100,18 @@ vi.mock("../../tables/white-board-content", () => ({
 }));
 let service: import("../index").WhiteboardDocumentsModule | undefined;
 let source: Y.Doc;
-beforeEach(async () => {
-  vi.resetModules();
-  state.dir = mkdtempSync(join(tmpdir(), "whiteboard-ipc-"));
+async function startWhiteboards() {
   state.assetStore = new CollaborationLocalStore(join(state.dir, "asset-store"));
   state.assets = new CollaborationAssetService(state.assetStore, state.dir, async () => {
     throw new Error("测试不允许联网");
   });
+  const { WhiteboardDocumentsModule } = await import("../index");
+  service = new WhiteboardDocumentsModule();
+  await service.init();
+}
+beforeEach(async () => {
+  vi.resetModules();
+  state.dir = mkdtempSync(join(tmpdir(), "whiteboard-ipc-"));
   state.handlers.clear();
   state.sent = [];
   state.windowToDatabase.clear();
@@ -104,9 +132,7 @@ beforeEach(async () => {
   }));
   state.windowToDatabase.set(1, "A");
   state.windowToDatabase.set(2, "A");
-  const { WhiteboardDocumentsModule } = await import("../index");
-  service = new WhiteboardDocumentsModule();
-  await service.init();
+  await startWhiteboards();
   source = new Y.Doc();
   const model = new WhiteboardModel(source);
   model.submit([{ type: "create_page", title: "页" }], null);
@@ -360,6 +386,133 @@ it("已存储的媒体按文档登记为不透明引用，错误窗口和已关�
   );
   await call("release", 1, view.leaseId);
   await expect(resourceBytes(1, view.leaseId, reference)).rejects.toThrow();
+});
+it("切走白板取消粘贴时暂存原件可读，但不会进入覆盖同步清单", async () => {
+  const [a, b] = await opened();
+  const db = must(state.databases.get("A"), "database");
+  const bytes = Uint8Array.of(7, 8, 9);
+  const original = await localResourceFixture(db, state.dir).importFile(
+    savedFile("cancel.txt", bytes)
+  );
+  const stage = () =>
+    call("resource-prepare", 1, a.leaseId, original, { name: "cancel.txt", mime: "text/plain" });
+  const reference = await stage();
+  expect(await stage()).toBe(reference);
+  await call("release", 1, a.leaseId, true);
+  expect(await resourceBytes(2, b.leaseId, reference)).toEqual(bytes);
+  await call("release", 2, b.leaseId, true);
+  expect(db.prepare(overwriteResources).pluck().all("[]")).not.toContain(
+    resourceReferenceId(original)
+  );
+  expect(await localResourceFixture(db, state.dir).resolve(original)).toEqual(expect.any(String));
+});
+it("本库粘贴的图片和映射一起提交，投影失败重启后从日志恢复原件", async () => {
+  // 未开启同步时，直接返回资料库引用曾导致图片在画布提交阶段被拒绝。
+  const db = must(state.databases.get("A"), "database");
+  const bytes = Uint8Array.from(
+    Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aOyoAAAAASUVORK5CYII=",
+      "base64"
+    )
+  );
+  const stored = await localResourceFixture(db, state.dir).importFile(
+    savedFile("paste.png", bytes)
+  );
+  const created = await call("create", 1, "A", "paste", Y.encodeStateAsUpdate(source), "board");
+  const view = await call("open", 1, "A", created.contentIds[0], "paste");
+  const reference = await call("resource-prepare", 1, view.leaseId, stored, {
+    name: "paste.png",
+    mime: "image/png",
+  });
+  const { types, prepared } = await prepareBuiltinWhiteboardTypes();
+  const model = new WhiteboardModel(source);
+  const vector = Y.encodeStateVector(source);
+  model.submit(
+    [
+      {
+        type: "create",
+        contractId: types.image.contractId,
+        parent: { kind: "page", id: model.read().pages[0].id },
+        geometry: { x: 0, y: 0, width: 1, height: 1, rotation: 0 },
+        data: { src: reference },
+      },
+    ],
+    null,
+    prepared
+  );
+  model.dispose();
+  const held = () => db.prepare(overwriteResources).pluck().all("[]");
+  db.exec(
+    "CREATE TRIGGER fail_paste BEFORE UPDATE OF state ON whiteboard_documents BEGIN SELECT RAISE(ABORT,'projection failed'); END"
+  );
+  const result = await call(
+    "append",
+    1,
+    view.leaseId,
+    "paste-image",
+    Y.encodeStateAsUpdate(source, vector)
+  );
+  expect(result.error).toContain("projection failed");
+  expect(held()).not.toContain(resourceReferenceId(stored));
+  db.exec("DROP TRIGGER fail_paste");
+  service?.shutdown();
+  await startWhiteboards();
+  const reopened = await call("open", 1, "A", created.contentIds[0], "reopen");
+  expect(held()).toContain(resourceReferenceId(stored));
+  expect(
+    await call("resource-prepare", 1, reopened.leaseId, stored, {
+      name: "paste.png",
+      mime: "image/png",
+    })
+  ).toBe(reference);
+  const restored = new WhiteboardModel(new Y.Doc({ gc: false }));
+  try {
+    Y.applyUpdate(restored.doc, reopened.state);
+    const bundle = exportWhiteboardTransfer(restored, reopened.identity.documentId);
+    expect(await call("resource-info", 1, reopened.leaseId, bundle.resources[0])).toMatchObject({
+      name: "paste.png",
+      mime: "image/png",
+    });
+    expect(await resourceBytes(1, reopened.leaseId, bundle.resources[0])).toEqual(bytes);
+  } finally {
+    restored.dispose();
+    restored.doc.destroy();
+  }
+  expect(await call("resource-library-reference", 1, reopened.leaseId, reference)).toBe(stored);
+  state.showSaveDialog.mockResolvedValueOnce({ canceled: true });
+  expect(await call("resource-download", 1, reopened.leaseId, reference)).toBe(false);
+  const output = join(state.dir, "saved.png");
+  state.showSaveDialog.mockResolvedValueOnce({ canceled: false, filePath: output });
+  expect(await call("resource-download", 1, reopened.leaseId, reference)).toBe(true);
+  expect(state.showSaveDialog).toHaveBeenLastCalledWith({ defaultPath: "paste.png" });
+  expect(new Uint8Array(readFileSync(output))).toEqual(bytes);
+  const [other] = await opened();
+  expect(await call("resource-library-reference", 1, other.leaseId, reference)).toBeUndefined();
+  await expect(call("resource-download", 1, other.leaseId, reference)).rejects.toThrow();
+  await expect(call("resource-download", 1, other.leaseId, stored)).rejects.toThrow();
+  await expect(resourceBytes(1, other.leaseId, reference)).rejects.toThrow();
+  const copied = await call(
+    "resource-import",
+    1,
+    other.leaseId,
+    reopened.identity.documentId,
+    reference
+  );
+  expect(copied).not.toBe(reference);
+  expect(await call("resource-info", 1, other.leaseId, copied)).toMatchObject({
+    name: "paste.png",
+    mime: "image/png",
+  });
+  expect(await resourceBytes(1, other.leaseId, copied)).toEqual(bytes);
+  state.showSaveDialog.mockImplementationOnce(async () => {
+    state.windowToDatabase.set(1, "B");
+    return { canceled: false, filePath: join(state.dir, "stale.png") };
+  });
+  await expect(call("resource-download", 1, other.leaseId, copied)).rejects.toThrow("旧资料库");
+  state.windowToDatabase.set(1, "A");
+  await expect(
+    call("resource-prepare", 1, other.leaseId, "tau-resource:" + "0".repeat(64))
+  ).rejects.toThrow();
 });
 it.each([false, true])("大于协作附件限额的视频仍可在白板登记和复制（共享=%s）", async shared => {
   // 用户反馈：未共享白板插入大视频被协作配额拒绝，且没有失败提示。

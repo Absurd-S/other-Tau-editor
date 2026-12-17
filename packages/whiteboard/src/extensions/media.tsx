@@ -28,6 +28,7 @@ export interface MediaCapabilities {
 
 /** 宿主对内置媒体扩展的 UI 配置（菜单动作与图片组件），保留为工厂参数、不进服务 */
 export interface MediaExtensionOptions {
+  AudioFallback?: ComponentType<{ src: string; retry: () => void }>;
   resolveUrl?: (url: string) => Promise<string>;
   /** 音频插件提供的音频取播放地址；缺省时这类音频无法播放 */
   resolveOnlineAudio?: (

@@ -1,3 +1,4 @@
+import { mergeBoardAliases } from "./resource-references";
 import { replicaDiagnosticId } from "@tau/database-replication/diagnostics";
 import { sqlValue, canonicalJson } from "@tau/db-schema/replication";
 import { readResourceAliases, type ResourceAlias } from "@tau/collaboration/replication";
@@ -81,6 +82,16 @@ interface Lease {
   pageId: string;
   seals: Set<string>;
 }
+function documentIdentity({
+  databaseName,
+  documentId,
+  sourceId,
+  baselineId,
+  epoch,
+}: JournalDocument) {
+  return { databaseName, documentId, sourceId, baselineId, epoch };
+}
+
 export class WhiteboardDocumentSessions {
   private sessions = new Map<string, Session>();
   private opening = new Map<string, Promise<Session>>();
@@ -120,7 +131,8 @@ export class WhiteboardDocumentSessions {
     private readonly prepareResources: (
       db: Database.Database,
       documentId: string,
-      state: Uint8Array
+      state: Uint8Array,
+      pending?: Record<string, ResourceAlias>
     ) => Promise<Record<string, ResourceAlias>> = async () => ({}),
     private readonly external: (name: string, documentId: string) => boolean = () => false
   ) {
@@ -172,20 +184,33 @@ export class WhiteboardDocumentSessions {
       ...(session.error ? { error: session.error } : {}),
     };
   }
+  private prepareSessionResources(session: Session, state: Uint8Array) {
+    return this.prepareResources(
+      session.db,
+      session.value.documentId,
+      state,
+      this.journal.pendingResources(journalKey(session.value))
+    );
+  }
   private async project(
     session: Session,
     prepared?: PreparedProjection,
     bodyOnly = false,
-    verified?: JournalDocument
+    verified?: JournalDocument,
+    additions?: Record<string, ResourceAlias>
   ): Promise<void> {
     try {
       const value = session.value;
+      // 崩溃或投影失败后从日志重建同一候选需要的映射。
+      const resources =
+        additions ??
+        (value.hash !== value.projectedHash
+          ? await this.prepareSessionResources(session, value.state)
+          : {});
       const ready = prepareReplicaWrite(session.db);
-      if (ready) {
-        await ready;
-        if (!this.journal.db.open || session.value !== value)
-          throw new Error("白板投影期间会话已变化，原日志保留");
-      }
+      if (ready) await ready;
+      if (!this.journal.db.open || session.value !== value)
+        throw new Error("白板投影期间会话已变化，原日志保留");
       const previous = session.value.projectedRevision;
       const repo = this.sessionRepository(session);
       if (
@@ -194,7 +219,13 @@ export class WhiteboardDocumentSessions {
         session.value.hash === session.value.projectedHash
       )
         repo.acknowledgeReplica(session.value);
-      else repo.project(session.value, undefined, prepared, verified);
+      else if (Object.keys(resources).length) {
+        repo.db.transaction(() => {
+          mergeBoardAliases(repo.db, value.documentId, resources);
+          repo.project(value, undefined, prepared, verified);
+        })();
+        this.journal.clearPendingResources(journalKey(value), Object.keys(resources));
+      } else repo.project(value, undefined, prepared, verified);
       this.journal.markProjected(session.value);
       session.value = {
         ...session.value,
@@ -503,13 +534,7 @@ export class WhiteboardDocumentSessions {
     lease.pageId = pageId;
     this.leases.set(lease.id, lease);
     return {
-      identity: {
-        databaseName,
-        documentId: session.value.documentId,
-        sourceId: session.value.sourceId,
-        baselineId: session.value.baselineId,
-        epoch: session.value.epoch,
-      },
+      identity: documentIdentity(session.value),
       leaseId: lease.id,
       pageId: lease.pageId,
       state: new Uint8Array(session.value.state),
@@ -694,7 +719,7 @@ export class WhiteboardDocumentSessions {
         },
         session
       );
-      await this.prepareResources(session.db, documentId, prepared.projection.state);
+      const resources = await this.prepareSessionResources(session, prepared.projection.state);
       this.connection(session);
       if (
         session.value.revision !== revision ||
@@ -708,6 +733,7 @@ export class WhiteboardDocumentSessions {
         batchId,
         update,
         prepared,
+        resources,
         source === "renderer" ? lease : undefined
       );
       return this.receipt(session);
@@ -718,6 +744,7 @@ export class WhiteboardDocumentSessions {
     batchId: string,
     update: Uint8Array,
     prepared: PreparedAppend,
+    resources: Record<string, ResourceAlias>,
     origin?: Lease
   ) {
     const { projection, retained, facts, bodyOnly } = prepared;
@@ -726,7 +753,7 @@ export class WhiteboardDocumentSessions {
     rememberValidatedCheckpoint(next.hash, { ...facts, emptyHolds: !retained.length });
     session.needsReclaim = facts.needsReclaim;
     session.value = next;
-    await this.project(session, projection, bodyOnly, previous);
+    await this.project(session, projection, bodyOnly, previous, resources);
     this.notify(session, update, origin);
   }
   async applyAgent(
@@ -808,7 +835,7 @@ export class WhiteboardDocumentSessions {
             }
             this.require(leaseId, owner, true);
             signal?.throwIfAborted();
-            await this.prepareResources(session.db, session.value.documentId, state);
+            const resources = await this.prepareSessionResources(session, state);
             this.require(leaseId, owner, true);
             signal?.throwIfAborted();
             if (state.byteLength > WHITEBOARD_LIMITS.documentBytes) throw new Error("白板文档超限");
@@ -823,7 +850,8 @@ export class WhiteboardDocumentSessions {
               session,
               batch.batchId,
               Y.encodeStateAsUpdate(doc, vector),
-              prepared
+              prepared,
+              resources
             );
             revision = session.value.revision;
             alreadySaved = true;
@@ -902,19 +930,19 @@ export class WhiteboardDocumentSessions {
       await this.project(session);
       this.notify(session);
       if (session.error) throw new Error(session.error);
-      return this.receipt(session);
+      const receipt = this.receipt(session);
+      if (this.journal.hasPendingResources(lease.key)) receipt.checkDraftsOnRelease = true;
+      return receipt;
     });
+  }
+  resourceIdentity(leaseId: string, owner: number) {
+    const { session } = this.require(leaseId, owner);
+    return documentIdentity(session.value);
   }
   snapshot(leaseId: string, owner: number): WhiteboardDocumentOpen {
     const { lease, session } = this.require(leaseId, owner);
     return {
-      identity: {
-        databaseName: session.value.databaseName,
-        documentId: session.value.documentId,
-        sourceId: session.value.sourceId,
-        baselineId: session.value.baselineId,
-        epoch: session.value.epoch,
-      },
+      identity: documentIdentity(session.value),
       leaseId,
       pageId: lease.pageId,
       state: new Uint8Array(session.value.state),
@@ -932,6 +960,8 @@ export class WhiteboardDocumentSessions {
     const { needsReclaim } = session;
     this.leases.delete(leaseId);
     const terminated = this.evict(lease.key);
+    if (draftsDrained && !session.uncleanRelease && !this.sessions.has(lease.key))
+      this.journal.clearPendingResources(lease.key);
     if (
       draftsDrained &&
       !lease.seals.size &&

@@ -1,3 +1,5 @@
+import type { ResourceService } from "@tau/shared/host-services";
+import { MissingMediaFallback } from "@/components/MissingSyncedResourceCard";
 import { useEffect, useState, type ComponentType, type Ref } from "react";
 import { isManagedResource } from "@tau/collaboration";
 import { RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
@@ -12,13 +14,15 @@ import { useRoomI18n } from "./room.i18n";
  */
 export function createAssetMedia<P extends { src?: string; ref?: Ref<HTMLMediaElement> }>(
   Component: ComponentType<P>,
-  binding: Pick<ContentCollaborationBinding, "resolveResource">,
+  binding: Pick<ContentCollaborationBinding, "resolveResource"> &
+    Pick<ResourceService, "resolveLibraryReference">,
   kind: "video" | "audio"
 ): ComponentType<P> {
   function AssetMedia(props: P) {
     const { t } = useRoomI18n();
     const source = typeof props.src === "string" ? props.src : "";
     const managed = isManagedResource(source);
+    const [attempt, setAttempt] = useState(0);
     const [resolved, setResolved] = useState<string | null>();
     useEffect(() => {
       let active = true;
@@ -46,18 +50,32 @@ export function createAssetMedia<P extends { src?: string; ref?: Ref<HTMLMediaEl
         active = false;
         if (retry) clearTimeout(retry);
       };
-    }, [source, managed]);
-    if (managed && resolved === null) return <span>{t("asset.unavailable")}</span>;
-    if (managed && resolved === "")
+    }, [source, managed, attempt]);
+    if (managed && (resolved === null || resolved === "")) {
+      const hint =
+        resolved === null ? (
+          <span>{t("asset.unavailable")}</span>
+        ) : (
+          <div
+            className="border-line-1 bg-page text-ink-3 rounded-tau-md text-tau-sm flex min-h-24 w-[min(480px,100%)] items-center justify-center gap-2 border border-dashed px-4 py-6"
+            title={t(source.startsWith(RESOURCE_REFERENCE_PREFIX) ? "asset.pending" : "asset.hint")}
+          >
+            <i className="bg-warn h-[7px] w-[7px] flex-none rounded-full" />
+            {t(source.startsWith(RESOURCE_REFERENCE_PREFIX) ? "asset.pending" : `asset.${kind}`)}
+          </div>
+        );
+      if (!binding.resolveLibraryReference) return hint;
       return (
-        <div
-          className="border-line-1 bg-page text-ink-3 rounded-tau-md text-tau-sm flex min-h-24 w-[min(480px,100%)] items-center justify-center gap-2 border border-dashed px-4 py-6"
-          title={t(source.startsWith(RESOURCE_REFERENCE_PREFIX) ? "asset.pending" : "asset.hint")}
+        <MissingMediaFallback
+          source={source}
+          kind={kind}
+          resolveLibraryReference={binding.resolveLibraryReference}
+          retry={() => setAttempt(n => n + 1)}
         >
-          <i className="bg-warn h-[7px] w-[7px] flex-none rounded-full" />
-          {t(source.startsWith(RESOURCE_REFERENCE_PREFIX) ? "asset.pending" : `asset.${kind}`)}
-        </div>
+          {hint}
+        </MissingMediaFallback>
       );
+    }
     return (
       <Component {...props} ref={props.ref} src={managed ? (resolved ?? undefined) : source} />
     );

@@ -20,9 +20,12 @@ import {
   Presentation,
 } from "lucide-react";
 import { cn } from "@tau/ui";
+import { isCollaborationResource, isManagedResource } from "@tau/collaboration";
+import { IResourceService } from "@tau/shared/host-services";
 import {
   useElementFrame,
   useNotifier,
+  useOptionalService,
   useTouchInteraction,
   type ElementRenderProps,
 } from "@tau/editor/api";
@@ -92,12 +95,16 @@ const FileAttachment = ({ element }: ElementRenderProps<FileAttachmentElement>) 
   const touch = useTouchInteraction();
   const frame = useElementFrame();
   const notifier = useNotifier();
+  const resources = useOptionalService(IResourceService);
   const [phase, setPhase] = useState<"idle" | "download" | "action">("idle");
   const activeOperation = useRef<symbol | null>(null);
 
   const { fileName, filePath, isLocal, localFilePath = filePath, fileSize } = element;
   const rawPath = localFilePath || filePath;
-  const missing = useMissingSyncedResource(rawPath, { checkOnMount: true });
+  const missing = useMissingSyncedResource(rawPath, {
+    checkOnMount: true,
+    resolveLibraryReference: resources?.resolveLibraryReference,
+  });
 
   useEffect(() => {
     setPhase("idle");
@@ -123,8 +130,7 @@ const FileAttachment = ({ element }: ElementRenderProps<FileAttachmentElement>) 
   const classification = classifyAttachmentFile(fileName);
   const source = describeAttachmentSource(rawPath, isLocal);
   const isRemote = isRemoteAttachmentUrl(rawPath);
-  const managed =
-    !isLocal || isRemote || source.kind === "library" || rawPath.startsWith("tau-resource:");
+  const managed = !isLocal || isRemote || source.kind === "library" || isManagedResource(rawPath);
   const openLabel = isRemote
     ? t("action.download")
     : managed
@@ -160,7 +166,13 @@ const FileAttachment = ({ element }: ElementRenderProps<FileAttachmentElement>) 
       | "file.revealFailed" = isRemote ? "file.downloadFailed" : "file.missing";
     try {
       if (managed) {
-        await openManagedCopy(rawPath, fileName, {
+        let reference = rawPath;
+        if (isCollaborationResource(rawPath)) {
+          if (!resources?.remoteResourceToLocal) throw new Error("附件所属文档不可用");
+          reference = await resources.remoteResourceToLocal(rawPath);
+          if (!isCurrent()) return;
+        }
+        await openManagedCopy(reference, fileName, {
           action,
           current: isCurrent,
           feedback: notifier,
@@ -178,6 +190,7 @@ const FileAttachment = ({ element }: ElementRenderProps<FileAttachmentElement>) 
         await showInFolder(localPath);
       }
     } catch (error) {
+      if (isCurrent() && resources?.resolveLibraryReference && (await missing.inspect())) return;
       if (isCurrent()) {
         notifier.error(fileAttachmentTranslator.t(failureKey));
         console.error(error);

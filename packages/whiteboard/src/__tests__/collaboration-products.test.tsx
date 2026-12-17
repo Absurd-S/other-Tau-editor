@@ -1492,6 +1492,53 @@ it("复制整页包含画风和新身份，页名输入使用同一历史且保�
   field.dispose();
 });
 
+it("跨白板粘贴富文本附件时将源板引用换成目标板可读的引用", async () => {
+  const file = await prepareContentContract("host.file-attachment", {
+    type: "file-attachment",
+    dataVersion: 1,
+    kind: "block",
+    isVoid: true,
+    resources: [{ path: "filePath", kind: "file" }],
+  });
+  const from = "tau-collab-local:" + crypto.randomUUID();
+  const to = "tau-collab-local:" + crypto.randomUUID();
+  const target = await setup(undefined, {
+    documentId: "target",
+    preparedContracts: [file],
+    importResource: async (reference, source) => {
+      if (reference !== from || source !== "source") throw new Error("未知源附件");
+      return to;
+    },
+  });
+  const note = base("richtext", { content: text, maxWidth: 300, maxHeight: 1000, resized: false });
+  target.insert(note);
+  const binding = target.binding.textDocument(note.id)?.binding;
+  if (!binding) throw new Error("缺少白板正文");
+  const editor = binding.install(
+    Object.assign(createEditor(), { setFragmentData: vi.fn(), insertData: vi.fn() })
+  ) as NodeTreeEditor;
+  editor.connectNodeTree();
+  try {
+    Transforms.select(editor, { path: [0, 0], offset: 0 });
+    const encoded = JSON.stringify({
+      format: 2,
+      sourceDocumentId: "source",
+      contracts: { [file.id]: file.contract },
+      content: [
+        { type: "file-attachment", tauContract: file.id, filePath: from, children: [{ text: "" }] },
+      ],
+    });
+    await editor.insertData({
+      getData: (type: string) => (type === "application/x-tau-content" ? encoded : ""),
+    } as DataTransfer);
+    expect(target.model.richText(note.id).read()).toContainEqual(
+      expect.objectContaining({ filePath: to })
+    );
+  } finally {
+    editor.disposeNodeTree();
+  }
+});
+
 it("板内新增编辑器节点时惰性登记公共契约，撤销保留契约与文本根", async () => {
   const paragraph = await prepareContentContract("tau.paragraph", {
     type: "paragraph",
