@@ -8,6 +8,7 @@ use tauri::{AppHandle, Emitter};
 use super::index_db;
 use super::main_connection::MainConnection;
 use super::migrator;
+use super::replica_snapshot::receipt;
 use crate::setting::{get_active_database_name, load_or_init_setting, resolve_database_path};
 
 pub fn ensure_database_file(app: &AppHandle, db_name: &str) -> Result<(), String> {
@@ -67,6 +68,7 @@ fn bind_capture_wakeup(
     app: &AppHandle,
     database: &str,
 ) -> Result<(), String> {
+    receipt::tail::observe_open(connection, database, || receipt::directory(app).ok());
     let app = app.clone();
     let database = database.to_owned();
     super::capture::on_committed(connection, move |generation| {

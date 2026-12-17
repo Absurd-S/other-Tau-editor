@@ -608,6 +608,9 @@ export class ReplicaStore {
   get projectionTables() {
     return this.#projections.tables;
   }
+  get projectionsPending() {
+    return this.#projections.pending;
+  }
   readonly #prepared = new WeakMap<PreparedReplicaPlan, PreparedData>();
   readonly #listeners = new Set<(change: ReplicaCommitted) => void>();
   #depth = 0;
@@ -3968,7 +3971,12 @@ export class ReplicaStore {
   }
   private pageProjectionContext(scope = this.#verificationScope?.()): string | undefined {
     if (!scope || !this.projectionTables.length) return;
-    return canonicalJson([scope, new Date().getTimezoneOffset(), this.projectionTables]);
+    return canonicalJson([
+      scope,
+      new Date().getTimezoneOffset(),
+      this.projectionTables,
+      this.#projections.ignoredUpdateColumns ?? {},
+    ]);
   }
   private restorePageProjection(projection: PageProjection | undefined) {
     if (!projection || projection.context !== this.pageProjectionContext()) return;
@@ -6467,7 +6475,13 @@ export class ReplicaStore {
         changes.filter(row => !this.#localObservationTables.has(row.table))
       )
     ) {
-      this.invalidatePlanning({ previousStamp, changes });
+      this.invalidatePlanning({
+        previousStamp,
+        changes,
+        captureBytes: proof.retained
+          ? undefined
+          : input.batches?.reduce((sum, batch) => sum + batch.length, 0),
+      });
       return true;
     }
     this.#verifiedFactsStamp = driver.stamp();
@@ -6495,7 +6509,11 @@ export class ReplicaStore {
     else this.#eventWindow?.clear();
   }
   /** 本机私有表及纯投影更新不改变已核验事实，派生读取依赖仍需重新计算。 */
-  invalidatePlanning(confirmed?: { previousStamp: string; changes: readonly CapturedRow[] }): void {
+  invalidatePlanning(confirmed?: {
+    previousStamp: string;
+    changes: readonly CapturedRow[];
+    captureBytes?: number;
+  }): void {
     if (this.#depth || this.driver.db.inTransaction)
       throw new Error("复制规划缓存只能在空闲观察上失效");
     const changedTables = confirmed ? [...new Set(confirmed.changes.map(row => row.table))] : [];
@@ -6505,6 +6523,11 @@ export class ReplicaStore {
       confirmed &&
       this.#verifiedFactsStamp === confirmed.previousStamp &&
       this.#projections.preservesFacts(projectionChanges);
+    // 事实未变只能沿用事实核验，不能据此断言所有派生数据已经协调。
+    if (preserveFacts && projectionChanges.length) {
+      if (confirmed.captureBytes === undefined) this.#projections.invalidate();
+      else this.#projections.queueCaptured(projectionChanges, confirmed.captureBytes);
+    }
     const inputs = this.#publicationPolicy?.localInputs;
     const publicationAffected =
       this.#publicationPolicy &&

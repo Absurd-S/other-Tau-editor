@@ -57,6 +57,50 @@ fn count(db: &Connection) -> i64 {
 }
 
 #[test]
+fn unchanged_plugin_settings_do_not_create_pending_edits_on_startup() {
+    let mut db = database();
+    // 桌面 JSON 往返 Rust 时可能改变键顺序和小数写法，原始字节与时间都应保留。
+    let original = r#"{"z":[1,true,null],"a":0.000001}"#;
+    db.execute(
+        "INSERT INTO plugin_kv VALUES('example','settings',?1,1)",
+        [original],
+    )
+    .unwrap();
+    let mut scope = configuration();
+    scope.tables = vec!["plugin_kv".into()];
+    configure(&mut db, &scope).unwrap();
+    let db = super::super::main_connection::MainConnection::new(db);
+    let save = |value| {
+        super::super::plugin_kv::write_value(&db, "example", "settings", Some(value), false)
+            .unwrap()
+    };
+    save(serde_json::from_str(original).unwrap());
+    save(serde_json::json!({"a":1e-6,"z":[1.0,true,null]}));
+    assert_eq!(count(&db), 0);
+    assert_eq!(
+        db.query_row(
+            "SELECT value,update_time FROM plugin_kv WHERE plugin_id='example'",
+            [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        )
+        .unwrap(),
+        (original.to_string(), 1)
+    );
+    let changed = serde_json::json!({"a":1e-6,"z":[true,1,null]});
+    save(changed.clone());
+    assert_eq!(count(&db), 1);
+    assert_eq!(
+        db.query_row(
+            "SELECT value FROM plugin_kv WHERE plugin_id='example'",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        changed.to_string()
+    );
+}
+
+#[test]
 fn daily_actor_settlement_is_captured_and_replay_has_only_the_declared_effects() {
     let mut source = database();
     let target = database();

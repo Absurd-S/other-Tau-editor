@@ -1112,6 +1112,13 @@ mod tests {
             request(&db, SnapshotPurpose::Receive, true).unwrap()["status"],
             "saved"
         );
+        // 新进程还没有内存中的页差记录位置，启动插件可能先于同步工作线程写入。
+        drop(db);
+        let reopened = root.join("reopened");
+        fs::rename(path, &reopened).unwrap();
+        let path = reopened;
+        let db = MainConnection::new(Connection::open(&path).unwrap());
+        receipt::tail::observe_open(&db, &scope.database, || Some(folder.clone()));
         for value in ["gg", "", "final"] {
             let write = capture::transaction(&db).unwrap();
             write

@@ -76,12 +76,42 @@ pub(super) fn write_value(
         )
         .map_err(|e| e.to_string())?;
     } else {
-        let raw =
-            serde_json::to_string(&value.unwrap_or(Value::Null)).map_err(|e| e.to_string())?;
+        let value = value.unwrap_or(Value::Null);
+        let raw = serde_json::to_string(&value).map_err(|e| e.to_string())?;
         if raw.len() > 1024 * 1024 {
             return Err("PLUGIN_STORAGE_LIMIT: 单值不能超过 1 MiB".into());
         }
-        conn.execute("INSERT INTO plugin_kv(plugin_id,key,value,update_time) VALUES(?1,?2,?3,?4) ON CONFLICT(plugin_id,key) DO UPDATE SET value=excluded.value,update_time=excluded.update_time", params![plugin_id, key, raw, super::common::now_millis()]).map_err(|e| e.to_string())?;
+        let tx = super::capture::transaction_with_behavior(
+            conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(|e| e.to_string())?;
+        // JS 和 Rust 的键序与数字编码可能不同，等值重存须保留原文和原子版本。
+        let unchanged = tx
+            .query_row(
+                "SELECT value FROM plugin_kv WHERE plugin_id=?1 AND key=?2",
+                params![plugin_id, key],
+                |row| {
+                    let previous = row.get_ref(0)?.as_str().ok();
+                    Ok(previous.is_some_and(|text| {
+                        text == raw
+                            || (text.len() <= 1024 * 1024
+                                && serde_json::from_str(text)
+                                    .is_ok_and(|old| super::common::json_equal(&old, &value)))
+                    }))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(false);
+        if !unchanged {
+            tx.execute(
+                "INSERT INTO plugin_kv(plugin_id,key,value,update_time) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(plugin_id,key) DO UPDATE SET value=excluded.value,update_time=excluded.update_time",
+                params![plugin_id, key, raw, super::common::now_millis()],
+            ).map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
     }
     Ok(())
 }

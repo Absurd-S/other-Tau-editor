@@ -409,6 +409,8 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return value.backlog();
     case "prepareLocal":
       return value.prepareLocal();
+    case "settleLocal":
+      return value.settleLocal();
     case "flushPublications": {
       // 原生只读事务已核验库身份并排空捕获，空队列无需为封组重建规划副本。
       const [queue] = await value.rows(

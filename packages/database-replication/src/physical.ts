@@ -228,8 +228,22 @@ export class PhysicalRows {
       sequencesBefore = new Map(this.sequences);
     const profile = this.profile,
       sequences = this.sequences;
-    this.byRow.clear();
-    for (const row of rows) this.byRow.set(referenceKey(row.ref), row);
+    // 重放只替换改动行。行集变化或读过额外的祖先时，仍从本次候选重建地址索引。
+    const rebuild = !!this.lookup || rows.length !== previous.length;
+    if (rebuild) this.byRow.clear();
+    else {
+      for (let index = 0; index < previous.length; index++) {
+        const row = previous[index];
+        if (row && row !== rows[index]) this.byRow.delete(referenceKey(row.ref));
+      }
+    }
+    const pending: LogicalRow[] = [];
+    for (let index = 0; index < rows.length; index++) {
+      const row = rows[index];
+      if (!row || (!rebuild && row === previous[index])) continue;
+      this.byRow.set(referenceKey(row.ref), row);
+      if (!this.preparedRows.has(row)) pending.push(row);
+    }
     try {
       const reserve = (ref: RowReference) => {
         const table = replicationTable(profile, ref.table);
@@ -245,7 +259,6 @@ export class PhysicalRows {
           this.add({ ref, local: [{ kind: "integer", value: String(next) }] });
         }
       };
-      const pending = rows.filter(row => !this.preparedRows.has(row));
       for (const row of pending) reserve(row.ref);
       for (const row of pending) {
         const table = replicationTable(profile, row.ref.table);

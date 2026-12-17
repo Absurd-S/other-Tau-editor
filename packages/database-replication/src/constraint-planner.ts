@@ -138,16 +138,17 @@ export class ReplicaConstraintPlanner {
       if (this.#physical) physical.updateRows(rows);
       else this.#physical = physical;
       this.#bindings = physical.bindings;
-      const next = new Map(rows.map(row => [referenceKey(row.ref), row]));
-      this.#globalAddresses.clear();
-      for (const binding of this.#bindings)
-        if (this.#localScopeTables.has(binding.ref.table) && next.has(referenceKey(binding.ref)))
-          this.#globalAddresses.add(localKey(binding.ref.table, binding.local));
-      const dirty = new Set(
-        [...this.#accepted.keys(), ...next.keys()].filter(
-          key => this.#accepted.get(key) !== next.get(key)
-        )
-      );
+      const next = new Map<string, LogicalRow>();
+      for (const row of rows) next.set(referenceKey(row.ref), row);
+      if (this.#localScopeTables.size) {
+        this.#globalAddresses.clear();
+        for (const binding of this.#bindings)
+          if (this.#localScopeTables.has(binding.ref.table) && next.has(referenceKey(binding.ref)))
+            this.#globalAddresses.add(localKey(binding.ref.table, binding.local));
+      }
+      const dirty = new Set<string>();
+      for (const [key, previous] of this.#accepted) if (previous !== next.get(key)) dirty.add(key);
+      for (const key of next.keys()) if (!this.#accepted.has(key)) dirty.add(key);
       const current = this.#validation.current();
       if (!current || !this.#initialized)
         for (const binding of this.#bindings) {
@@ -157,8 +158,7 @@ export class ReplicaConstraintPlanner {
       let extended = true;
       while (extended) {
         extended = false;
-        for (const row of rows) {
-          const key = referenceKey(row.ref);
+        for (const [key, row] of next) {
           if (dirty.has(key)) continue;
           let dependencies = this.#dependentColumns.get(row);
           if (!dependencies) {
@@ -205,11 +205,11 @@ export class ReplicaConstraintPlanner {
       const database = this.driver.db;
       const blobs = new ChunkedBlobVerifier(database, this.profile),
         changedBlobs: { table: string; key: NativeScalar }[] = [];
-      const incomplete = new Set(
-        this.#bindings
-          .filter(binding => this.incompleteManifests.has(referenceKey(binding.ref)))
-          .map(binding => localKey(binding.ref.table, binding.local))
-      );
+      const incomplete = new Set<string>();
+      if (this.incompleteManifests.size)
+        for (const binding of this.#bindings)
+          if (this.incompleteManifests.has(referenceKey(binding.ref)))
+            incomplete.add(localKey(binding.ref.table, binding.local));
       let confirmAdmission: (() => void) | undefined;
       let confirmValidation: (() => void) | undefined;
       const addresses: ReplicaRowAddress[] = [];

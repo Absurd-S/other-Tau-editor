@@ -912,6 +912,7 @@ export async function createMobileReplicaWorker(
       knownEncodings: encodings => request("knownEncodings", encodings),
       backlog: () => request("backlog", undefined),
       prepareLocal: () => request("prepareLocal", undefined),
+      settleLocal: () => request("settleLocal", undefined),
       flushPublications: () => request("flushPublications", undefined),
       refreshProjections: () => request("refreshProjections", undefined),
       rows: sql => request("rows", sql),

@@ -41,6 +41,40 @@ pub(super) fn activate(db: &Connection, anchor: &Path, revision: i64) {
     }
 }
 
+// 启动写入可能早于同步线程。这里只恢复页差的记录位置，复用回执仍须核对完整摘要。
+pub(crate) fn observe_open(
+    db: &Connection,
+    database: &str,
+    directory: impl FnOnce() -> Option<PathBuf>,
+) {
+    let Some(name) = db.path() else { return };
+    if ANCHORS
+        .lock()
+        .is_ok_and(|map| map.contains_key(Path::new(name)))
+    {
+        return;
+    }
+    let Ok((raw, revision)) = db.query_row(
+        "SELECT c.configuration,s.revision FROM replica_capture_state c JOIN replica_state s ON s.id=c.id WHERE c.id='main'",
+        [],
+        |row| Ok((row.get::<_, String>(0)?,row.get::<_, i64>(1)?)),
+    ) else { return };
+    let Ok(configuration) = serde_json::from_str(&raw) else {
+        return;
+    };
+    let scope = super::CaptureScope {
+        database: database.into(),
+        configuration,
+    };
+    let (Ok(key), Some(directory)) = (super::receipt_key(&scope), directory()) else {
+        return;
+    };
+    let path = directory.join(key);
+    if path.is_file() {
+        activate(db, &path, revision);
+    }
+}
+
 pub(crate) struct Pending {
     anchor: PathBuf,
     first_write: Option<String>,

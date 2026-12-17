@@ -1,5 +1,6 @@
 import Database from "better-sqlite3";
 import { basename } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { PluginWorkspaceDataSummary } from "@/types/plugin-retained-data";
 import { singleQueryCommand } from "../database-command";
 import type { SqliteRow } from "../../types/table";
@@ -16,6 +17,29 @@ interface DatabaseScope {
 
 /** 单个值的上限：私有存储放设置与少量状态，大块内容应放进插件内容的正文 */
 const MAX_VALUE = 1024 * 1024;
+
+function comparableJson(text: string): unknown {
+  return JSON.parse(text, (_key: string, value: unknown, context?: { source?: string }) => {
+    if (typeof value !== "number") return value;
+    if (!Number.isFinite(value)) throw new Error("插件数值超出范围");
+    if (value === 0) return 0;
+    if (!Number.isInteger(value) || Number.isSafeInteger(value)) return value;
+    // 历史整数可能超过 JS 安全范围，不能让舍入把两个不同的值判成相等。
+    if (!context?.source) throw new Error("无法核对插件整数原文");
+    return /^-?\d+$/.test(context.source) ? BigInt(context.source) : BigInt(value);
+  });
+}
+
+function sameValue(previous: string, next: string): boolean {
+  if (previous === next) return true;
+  if (previous.length > MAX_VALUE) return false;
+  try {
+    return isDeepStrictEqual(comparableJson(previous), comparableJson(next));
+  } catch {
+    // 历史非 JSON 资料只能按原文判断。
+    return false;
+  }
+}
 
 function asString(value: unknown): string {
   return typeof value === "string" ? value : "";
@@ -78,10 +102,14 @@ export default class PluginKvTable {
   static set(db: Database.Database, request: Scope & { key: string; value: string }): void {
     this.assertScope(db, request);
     this.assertValue(request.value);
-    db.prepare(
-      `INSERT INTO plugin_kv (plugin_id, key, value, update_time) VALUES (?, ?, ?, ?)
-       ON CONFLICT (plugin_id, key) DO UPDATE SET value = excluded.value, update_time = excluded.update_time`
-    ).run(request.pluginId, request.key, request.value, Date.now());
+    db.transaction(() => {
+      const previous = this.get(db, request);
+      if (previous !== null && sameValue(previous, request.value)) return;
+      db.prepare(
+        `INSERT INTO plugin_kv (plugin_id, key, value, update_time) VALUES (?, ?, ?, ?)
+         ON CONFLICT (plugin_id, key) DO UPDATE SET value = excluded.value, update_time = excluded.update_time`
+      ).run(request.pluginId, request.key, request.value, Date.now());
+    }).immediate();
   }
 
   static compareAndDelete(

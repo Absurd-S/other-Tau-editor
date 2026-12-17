@@ -20,6 +20,12 @@ import {
   PlannedReplicaEndpoint,
   type PlannedReplicaAccess,
 } from "@tau/database-replication/planned-endpoint";
+import {
+  AutomaticReplicaSync,
+  bytesHash,
+  type ReplicaObjectProvider,
+} from "@tau/database-replication/transport";
+import { drainCapturedChanges } from "@tau/database-replication/capture-registration";
 import { ReplicaRows } from "@tau/database-replication/rows";
 import {
   decodeReplicaSchemaHistory,
@@ -296,6 +302,7 @@ async function fixture(
   rules: {
     yieldToHost?: () => Promise<void>;
     captureProgress?: ReplicaStoreOptions["onBootstrapProgress"];
+    receipts?: NonNullable<ReplicaStoreOptions["pageSession"]>["receipts"];
     checksPendingOnRead?: boolean;
     openSnapshot?: PlannedReplicaAccess["createDriver"];
     policies?: Record<string, TablePolicy>;
@@ -461,6 +468,7 @@ async function fixture(
     ? {
         scope: () => scope.generation,
         check: access.check,
+        receipts: rules.receipts,
         yieldToHost: rules.yieldToHost ?? (() => Promise.resolve()),
       }
     : undefined;
@@ -495,13 +503,7 @@ async function fixture(
         createDriver: image =>
           rules.createDriver?.(image) ?? new ReplicaDriver({}, Buffer.from(image)),
         async prepare(advance, previous) {
-          for (let page = 0; page < 8; page++) {
-            const result = await planner.convert(previous);
-            if (result.status === "committed" && result.continuation) advance(result.continuation);
-            if (result.status === "idle" || (result.status === "committed" && !result.pending))
-              return;
-          }
-          throw new Error("pending captures");
+          await drainCapturedChanges(planner, access.check, advance, previous);
         },
         async committed(input) {
           await planner.advance(input);
@@ -548,7 +550,7 @@ async function fixture(
           native.db.transaction(() => {
             native.db.pragma("defer_foreign_keys=ON");
             native.applyVerified(Buffer.from(String(input.bytes), "base64"), [
-              "facts",
+              ...tables,
               ...metadata,
             ]);
             for (const [table, sequence] of Object.entries(
@@ -608,6 +610,7 @@ async function fixture(
   return {
     native,
     planner,
+    pageSession,
     endpoint,
     openEndpoint,
     observationStamp: () => {
@@ -829,6 +832,296 @@ it.each(["fact", "metadata"])(
     expect(f.native.db.prepare("SELECT score FROM facts").pluck().get()).toBe(0n);
   }
 );
+
+// 手机补写会话消息数时，缺少接续证明曾使每笔纯投影更新都启动全库核验。
+it("冷捕获只补投影时不核验旧事实，同笔混有业务修改仍核验并生成事件", async () => {
+  const runtime = await WasmReplicaRuntime.create();
+  owned.push(() => runtime.closePlanningFiles());
+  const audits: number[] = [];
+  const f = await fixture(
+    64,
+    driver =>
+      driver.db.exec(
+        "ALTER TABLE facts ADD COLUMN message_count INTEGER NOT NULL DEFAULT 0; INSERT INTO facts VALUES(1,'original',0,0)"
+      ),
+    {
+      createDriver: image => pageCandidate(runtime, image),
+      policies: { facts: { columnScopes: { message_count: "projection" } } },
+      captureProgress(progress) {
+        if (progress.stage === "verifying-facts") audits.push(progress.completed ?? 0);
+      },
+    }
+  );
+  f.write("UPDATE facts SET message_count=7 WHERE id=1");
+  expect(await f.planner.convert()).toMatchObject({ status: "committed", metadataBytes: 0 });
+  expect(audits).toEqual([]);
+  expect(f.native.db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get()).toBe(
+    0n
+  );
+  f.write("UPDATE facts SET message_count=8,title='edited' WHERE id=1");
+  expect(await f.planner.convert()).toMatchObject({ status: "committed" });
+  expect(audits.at(-1)).toBeGreaterThan(0);
+  await f.replay();
+  expect(f.native.db.prepare("SELECT title,message_count FROM facts").get()).toEqual({
+    title: "edited",
+    message_count: 8n,
+  });
+});
+
+async function chatProjectionFixture(persistent: boolean) {
+  const runtime = await WasmReplicaRuntime.create();
+  owned.push(() => runtime.closePlanningFiles());
+  let saved: { token: string; context: string; material: string } | undefined;
+  const receipts: NonNullable<ReplicaStoreOptions["pageSession"]>["receipts"] = {
+    async read(_driver, token, context) {
+      return saved?.token === token && saved.context === context ? saved.material : undefined;
+    },
+    accepted(token) {
+      expect(token).toBe(saved?.token);
+    },
+    schedule(_driver, token, context, encode) {
+      const material = encode();
+      if (material) saved = { token, context, material };
+    },
+  };
+  const policies = {
+    chat_session: {
+      identity: "natural",
+      columnScopes: { session_file: "projection", message_count: "projection" },
+      columnDefaults: { session_file: sqlValue("") },
+    },
+  } satisfies Record<string, TablePolicy>;
+  const f = await fixture(
+    64,
+    driver =>
+      driver.db.exec(
+        "CREATE TABLE chat_session(id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL, session_file TEXT NOT NULL DEFAULT '', message_count INTEGER NOT NULL DEFAULT 0);INSERT INTO chat_session VALUES('test','old','test.jsonl',0)"
+      ),
+    {
+      createDriver: image => pageCandidate(runtime, image),
+      policies,
+      checksPendingOnRead: true,
+      receipts: persistent ? receipts : undefined,
+    }
+  );
+  const session = f.pageSession;
+  const { projector } = mainReplicaStoreOptions(policies, {});
+  if (!session || !projector) throw new Error("缺少分页会话或会话投影");
+  return { f, session, projector };
+}
+
+function chatTransport() {
+  const objects = new Map<string, Uint8Array>();
+  const provider: ReplicaObjectProvider = {
+    get: async name => objects.get(name),
+    list: async prefix => ({ names: [...objects.keys()].filter(name => name.startsWith(prefix)) }),
+    putImmutable: async (name, bytes) => {
+      objects.set(name, bytes.slice());
+    },
+    watch(_prefix, _changed, state) {
+      state?.("connected");
+      return () => undefined;
+    },
+  };
+  return { objects, provider };
+}
+
+// 收件已经协调后，附件阶段仍可能发生本机写入，原生通知可以晚于本轮返回。
+it.each(["计数", "文件名", "编辑", "混合"])(
+  "附件阶段晚到的%s在报告完成前与本机及远端对账",
+  async mode => {
+    const { f, projector } = await chatProjectionFixture(true);
+    const endpoint = await f.openEndpoint({ verificationScope: () => "today", projector });
+    const { objects, provider } = chatTransport();
+    const editing = mode === "编辑" || mode === "混合";
+    let write = false;
+    const sync = new AutomaticReplicaSync(endpoint, provider, 1, undefined, async () => {
+      if (write) {
+        write = false;
+        const fields = ["message_count=5"];
+        if (mode === "文件名" || mode === "混合") fields.push("session_file=''");
+        if (editing) fields.push("title='edited'");
+        f.write("UPDATE chat_session SET " + fields.join(",") + " WHERE id='test'");
+      }
+      return { examined: 0, pending: 0, failed: [] };
+    });
+    owned.push(() => sync.stop());
+    await sync.start({ foreground: false });
+    await sync.syncNow();
+    write = true;
+    await sync.syncNow();
+    expect(sync.status).toMatchObject({ phase: "idle", pendingLocal: false });
+    expect(
+      f.native.db.prepare("SELECT session_file,title,message_count FROM chat_session").get()
+    ).toEqual({
+      session_file: "test.jsonl",
+      title: editing ? "edited" : "old",
+      message_count: 5n,
+    });
+    const events = [...objects.keys()].filter(name => name.startsWith(sync.eventsRoot));
+    if (editing) {
+      const frames = await endpoint.frames();
+      expect(frames).toHaveLength(1);
+      expect(events).toEqual(frames.map(frame => sync.eventsRoot + bytesHash(frame) + ".bin"));
+    } else expect(events).toEqual([]);
+    // 队列已经排空才送达的通知不能再启动空轮次。
+    const completed = sync.status.recentRounds?.[0]?.roundId;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    sync.localCommitted();
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => expect(sync.status.phase).toBe("idle"));
+    expect(sync.status.recentRounds?.[0]?.roundId).toBe(completed);
+  }
+);
+
+it("空闲时计数通知和真实编辑重叠，编辑仍能通过推送通道发送", async () => {
+  const { f, projector } = await chatProjectionFixture(true);
+  const endpoint = await f.openEndpoint({ verificationScope: () => "today", projector });
+  const { objects, provider } = chatTransport();
+  const sync = new AutomaticReplicaSync(endpoint, provider, 1);
+  owned.push(() => sync.stop());
+  await sync.start({ foreground: false });
+  await sync.syncNow();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  f.write("UPDATE chat_session SET message_count=7 WHERE id='test'");
+  sync.localCommitted();
+  f.write("UPDATE chat_session SET title='fresh' WHERE id='test'");
+  sync.localCommitted();
+  await vi.waitFor(() => {
+    expect([...objects.keys()].filter(name => name.startsWith(sync.eventsRoot))).toHaveLength(1);
+    expect(sync.status).toMatchObject({ phase: "idle", pendingLocal: false });
+  });
+  const remote = await f.peer("reader");
+  for (const [key, bytes] of objects)
+    if (key.startsWith(sync.eventsRoot)) await remote.receive(bytes);
+  remote.reconcile();
+  expect(remote.driver.db.prepare("SELECT title,message_count FROM chat_session").get()).toEqual({
+    title: "fresh",
+    message_count: 0n,
+  });
+  expect(f.native.db.prepare("SELECT message_count FROM chat_session").pluck().get()).toBe(7n);
+});
+
+it("有远端缺片时收尾仍发出独立编辑，补齐前保留等待", async () => {
+  const { f, projector } = await chatProjectionFixture(true);
+  const endpoint = await f.openEndpoint({ verificationScope: () => "today", projector });
+  const remote = await f.peer("remote");
+  remote.write(db => db.exec("INSERT INTO facts VALUES(1,'remote',1)"));
+  const [first] = remote.frames();
+  if (!first) throw new Error("远端首笔修改未生成原件");
+  remote.write(db => db.exec("UPDATE facts SET score=2 WHERE id=1"));
+  const second = remote.frames().find(frame => bytesHash(frame) !== bytesHash(first));
+  if (!second) throw new Error("远端后续修改未生成原件");
+  const { objects, provider } = chatTransport();
+  let edit = false;
+  const sync = new AutomaticReplicaSync(endpoint, provider, 1, undefined, async () => {
+    if (edit) {
+      edit = false;
+      f.write("UPDATE chat_session SET title='late' WHERE id='test'");
+    }
+    return { examined: 0, pending: 0, failed: [] };
+  });
+  owned.push(() => sync.stop());
+  await sync.start({ foreground: false });
+  await sync.syncNow();
+  objects.set(sync.eventsRoot + bytesHash(second) + ".bin", second);
+  edit = true;
+  await sync.syncNow();
+  expect(sync.status.phase).toBe("waiting");
+  for (const [key, bytes] of objects)
+    if (key.startsWith(sync.eventsRoot)) await remote.receive(bytes);
+  remote.reconcile();
+  expect(remote.driver.db.prepare("SELECT title FROM chat_session").pluck().get()).toBe("late");
+  objects.set(sync.eventsRoot + bytesHash(first) + ".bin", first);
+  await sync.syncNow();
+  expect(sync.status).toMatchObject({ phase: "idle", pendingLocal: false });
+  expect(f.native.db.prepare("SELECT score FROM facts").pluck().get()).toBe(2n);
+});
+
+// 连续补写消息数曾丢失已确认前缀，空收件随即重建全部派生数据。
+it.each(["进程内", "重启后"])("确认计数时多次追加，%s重开只处理实际受影响的投影", async restart => {
+  const { f, session, projector } = await chatProjectionFixture(restart === "重启后");
+  let initial = true;
+  const open = (cold = false) =>
+    f.openEndpoint({
+      pageSession: cold ? { ...session } : session,
+      verificationScope: () => "today",
+      projector(db, profile, scope) {
+        const chat = projector(db, profile, scope);
+        return {
+          ...chat,
+          apply(changes, source, tables) {
+            if (!initial && !changes) throw new Error("连续本机投影丢失变更范围");
+            return chat.apply(changes, source, tables);
+          },
+        };
+      },
+    });
+  const endpoint = await open();
+  await endpoint.reconcile();
+  initial = false;
+  const increment = "UPDATE chat_session SET message_count=message_count+1 WHERE id='test'";
+  f.write(increment);
+  f.raceCaptureCommits(increment, increment, increment, increment);
+  await endpoint.prepareLocal();
+  await endpoint.close();
+  const next = await open(restart === "重启后");
+  await next.reconcile();
+  expect(f.native.db.prepare("SELECT message_count FROM chat_session").pluck().get()).toBe(5n);
+  expect(f.native.db.prepare("SELECT id FROM replica_capture_batches").all()).toEqual([]);
+  expect(await next.frames()).toEqual([]);
+});
+
+// 没有生成发件也可能需要修复投影，空文件名不能随完整回执被永久确认。
+it.each(["进程内", "重启后"])("会话文件名被清空，%s仍按会话身份恢复且不生成发件", async restart => {
+  const { f, session, projector } = await chatProjectionFixture(true);
+  const options = { verificationScope: () => "today", projector };
+  const active = await f.openEndpoint(options);
+  await active.reconcile();
+  f.write("UPDATE chat_session SET session_file='',message_count=3 WHERE id='test'");
+  await active.prepareLocal();
+  let next = active;
+  if (restart === "重启后") {
+    await active.close();
+    next = await f.openEndpoint({ ...options, pageSession: { ...session } });
+  }
+  await next.reconcile();
+  expect(f.native.db.prepare("SELECT session_file,message_count FROM chat_session").get()).toEqual({
+    session_file: "test.jsonl",
+    message_count: 3n,
+  });
+  expect(await next.frames()).toEqual([]);
+});
+
+it("连续抢占期间混入真实编辑，排空后只发布一次并能从历史恢复", async () => {
+  const runtime = await WasmReplicaRuntime.create();
+  owned.push(() => runtime.closePlanningFiles());
+  const f = await fixture(
+    64,
+    driver =>
+      driver.db.exec(
+        "ALTER TABLE facts ADD COLUMN message_count INTEGER NOT NULL DEFAULT 0; INSERT INTO facts VALUES(1,'original',0,0)"
+      ),
+    {
+      createDriver: image => pageCandidate(runtime, image),
+      policies: { facts: { columnScopes: { message_count: "projection" } } },
+    }
+  );
+  await f.endpoint.reconcile();
+  f.write("UPDATE facts SET message_count=1 WHERE id=1");
+  f.raceCaptureCommits(
+    "UPDATE facts SET message_count=2 WHERE id=1",
+    "UPDATE facts SET title='edited' WHERE id=1"
+  );
+  await f.endpoint.prepareLocal();
+  await f.endpoint.reconcile();
+  await f.replay();
+  expect(await f.endpoint.frames()).toHaveLength(1);
+  expect(f.native.db.prepare("SELECT title,message_count FROM facts").get()).toEqual({
+    title: "edited",
+    message_count: 2n,
+  });
+});
 
 // 本机资源路径曾令已确认尾段失效全部事实证明，真实大库因此每几份附件重复核验六十万行。
 it.each(["Node", "COW"])(

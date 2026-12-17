@@ -146,6 +146,10 @@ export function mainReplicaStoreOptions(
             const projections = factories.map(create => create(database, profile, shared));
             const recurrence = projections[types.indexOf("task-recurrence")];
             return {
+              // 消息数量随会话文件直接落库，文件名仍由会话投影按身份补齐。
+              ignoredUpdateColumns: types.includes("chat-sessions")
+                ? { chat_session: ["message_count"] }
+                : undefined,
               refreshDay: previous => recurrence?.refreshDay?.(previous) ?? [],
               localInputs: projections.every(projection => projection.localInputs !== undefined)
                 ? [...new Set(projections.flatMap(projection => projection.localInputs ?? []))]

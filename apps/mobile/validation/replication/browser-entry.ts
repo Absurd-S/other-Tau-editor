@@ -45,7 +45,13 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
   let host: MobileReplicaHost | undefined;
   let readBarrier: { reached(): void; wait: Promise<void> } | undefined;
   let failNextQuery = false;
-  let startupBarrier: { reached(): void; wait: Promise<void> } | undefined;
+  let startupBarrier:
+    | {
+        command: "replica_capture_observe" | "replica_capture_registration";
+        reached(): void;
+        wait: Promise<void>;
+      }
+    | undefined;
   let bootstrapBarrier: { reached(): void; wait: Promise<void> } | undefined;
   let bootstrapStreamBarrier:
     | { command: string; lostReply?: boolean; reached(): void; wait: Promise<void> }
@@ -199,7 +205,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
                   : value),
               }
     );
-    if (command === "replica_capture_observe" && startupBarrier) {
+    if (startupBarrier?.command === command) {
       const barrier = startupBarrier;
       startupBarrier = undefined;
       barrier.reached();
@@ -608,7 +614,11 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     const migrationRead = new Promise<void>(resolve => {
       migrationRelease = resolve;
     });
-    startupBarrier = { reached: migrationReached, wait: migrationRead };
+    startupBarrier = {
+      command: "replica_capture_observe",
+      reached: migrationReached,
+      wait: migrationRead,
+    };
     const migrationController = new AbortController();
     const migrating = createMobileReplicaWorker(
       scope,
@@ -625,7 +635,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
         if (!(error instanceof Error) || !error.message.includes("REPLICA_CLOSED")) throw error;
       }
     );
-    await migrationReading;
+    await Promise.race([migrationReading, migrationCanceled]);
     migrationController.abort();
     migrationRelease();
     await migrationCanceled;
@@ -985,7 +995,12 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
       releaseStartup = resolve;
     });
     if (!releaseStartup || !reachedStartup) throw new Error("startup barrier absent");
-    startupBarrier = { reached: reachedStartup, wait: startupWait };
+    // 空队列启动会跳过捕获观察，登记读取仍是受跟踪的在途原生请求。
+    startupBarrier = {
+      command: "replica_capture_registration",
+      reached: reachedStartup,
+      wait: startupWait,
+    };
     const startupController = new AbortController();
     const opening = createMobileReplicaWorker(
       scope,
@@ -1006,7 +1021,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
         );
       }
     );
-    await startupReached;
+    await Promise.race([startupReached, canceledOpening]);
     startupController.abort();
     let startupDrained = false;
     const startupDrain = settleLibraryRequests().then(() => {

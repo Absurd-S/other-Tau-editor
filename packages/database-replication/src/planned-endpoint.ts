@@ -243,7 +243,11 @@ export class PlannedReplicaEndpoint {
       )
         throw new Error("已确认来源增量超出接收观察范围");
       const previousStamp = driver.stamp();
-      if (!store.installVerifiedCommit(input, input.verification, [...tables, ...metadata])) {
+      const verified = store.installVerifiedCommit(input, input.verification, [
+        ...tables,
+        ...metadata,
+      ]);
+      if (!verified) {
         driver.db.transaction(() => {
           driver.db.pragma("defer_foreign_keys=ON");
           for (const bytes of input.batches) driver.applyCaptured(bytes);
@@ -253,6 +257,8 @@ export class PlannedReplicaEndpoint {
         if (driver.stamp() !== previousStamp) store.invalidatePlanning({ previousStamp, changes });
       }
       cache.token = input.token;
+      // 纯本机捕获不会再触发收发轮次，接收副本须在这里保存已确认的协调状态。
+      if (!input.bytes.length && verified) store.confirmPageFacts(input.token, "receive");
       this.#captures++;
       return true;
     } catch (error) {
@@ -952,6 +958,42 @@ export class PlannedReplicaEndpoint {
   }
   async backlog(): Promise<ReplicaBacklog> {
     return readReplicaBacklog((await this.query(replicaBacklogSql))[0]);
+  }
+  /** 附件和水位读取也可能排空捕获。即使没有发件，仍须在原生 CAS 下完成剩余投影。 */
+  async settleLocal() {
+    const checked = await this.mutate(async store => {
+      if (store.projectionsPending) {
+        await store.preparePageFacts();
+        store.reconcile();
+      }
+      return {
+        store,
+        stamp: store.driver.stamp(),
+        pending: store.localPending(),
+        sequence: store.localSequence(),
+        backlog: store.backlog(),
+      };
+    });
+    return this.exclusive(async () => {
+      this.access.check();
+      const current = await this.access.request({ command: "stamp" });
+      this.access.check();
+      const cache = this.#cache;
+      if (
+        !current ||
+        typeof current !== "object" ||
+        typeof Reflect.get(current, "token") !== "string"
+      )
+        throw new Error("手机原生水位无效");
+      if (
+        !cache ||
+        cache.store !== checked.store ||
+        cache.driver.stamp() !== checked.stamp ||
+        cache.token !== Reflect.get(current, "token")
+      )
+        throw new Error("REPLICA_CAPTURE_PENDING: 核对期间本机水位变化，须重新确认");
+      return { pending: checked.pending, sequence: checked.sequence, backlog: checked.backlog };
+    });
   }
   prepareLocal(): Promise<void> {
     return this.exclusive(async () => {

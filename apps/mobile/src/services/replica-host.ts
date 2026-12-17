@@ -781,7 +781,7 @@ export class MobileReplicaHost {
               this.state.phase === "syncing" &&
               (status.phase === "idle" || status.phase === "waiting")
             )
-              this.flushPageReceipt(planning, "idle");
+              this.flushPageReceipt(planning, this.background ? "suspend" : "idle");
             this.publish(status);
             if (
               allowRecovery &&

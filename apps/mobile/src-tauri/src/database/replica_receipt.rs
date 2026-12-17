@@ -7,7 +7,7 @@ use std::{
     fs,
     io::{Read, Write},
     ops::Deref,
-    path::Path,
+    path::{Path, PathBuf},
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
 
@@ -48,6 +48,19 @@ fn hex(value: digest::Digest) -> String {
         write!(result, "{byte:02x}").unwrap();
     }
     result
+}
+
+pub(crate) fn directory(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app
+        .path()
+        .app_cache_dir()
+        .map_err(|_| INVALID)?
+        .join("replica-verification"))
+}
+
+fn receipt_key(scope: &CaptureScope) -> Result<String, String> {
+    let bytes = serde_json::to_vec(scope).map_err(|_| INVALID)?;
+    Ok(hex(digest::digest(&SHA256, &bytes)))
 }
 
 fn load(path: &Path) -> Option<Receipt> {
@@ -127,8 +140,7 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
     if request.context.is_empty() || request.context.len() > 4096 {
         return Err(INVALID.into());
     }
-    let scope = serde_json::to_vec(&request.scope).map_err(|_| INVALID)?;
-    let key = hex(digest::digest(&SHA256, &scope));
+    let key = receipt_key(&request.scope)?;
     let path = directory.join(&key);
     let context = hex(digest::digest(
         &SHA256,
@@ -309,11 +321,7 @@ pub async fn replica_snapshot_receipt(
 ) -> Result<Value, String> {
     crate::plugin_transport::window_allowed(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let directory = app
-            .path()
-            .app_cache_dir()
-            .map_err(|_| INVALID)?
-            .join("replica-verification");
+        let directory = directory(&app)?;
         let name = payload.scope.database.clone();
         run(payload, window.label(), &directory, || {
             let db = schema::open_active_replica_database(&app)?;

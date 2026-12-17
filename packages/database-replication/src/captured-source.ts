@@ -12,7 +12,7 @@ import { databaseProfile } from "./catalog";
 import { readReplicaDelta, type ReplicaChangesetSource, type ReplicaDeltaSpool } from "./changeset";
 import { createHash } from "./crypto";
 import { ReplicaDiagnostics } from "./diagnostics";
-import type { CapturedRow, ReplicaDriver } from "./driver";
+import { capturedEffects, type CapturedRow, type ReplicaDriver } from "./driver";
 import { initializeReplicaMetadata } from "./metadata-maintenance";
 import { standaloneImage } from "./physical";
 import type { PlannedReplicaCommit } from "./planned-endpoint";
@@ -122,8 +122,21 @@ function replayLocalCapture(
   const driver = store.driver,
     changes = driver.inspect(bytes);
   for (const row of changes) touched.add(row.table);
-  if (!changes.length || changes.some(change => policies[change.table]?.scope !== "local"))
-    return false;
+  if (!changes.length) return false;
+  // 会话消息数等投影与事实共表，只有整批都未改动事实列才可按本机变化接续。
+  const projected = changes.filter(change => policies[change.table]?.scope !== "local");
+  for (const change of projected) {
+    const table = store.profile.tables.find(table => table.name === change.table);
+    if (!table || change.operation !== "update" || change.newValues.length !== table.columns.length)
+      return false;
+    for (const [index, value] of change.newValues.entries()) {
+      if (value === undefined) continue;
+      const column = table.columns[index];
+      if (!column || change.primaryKey[index] || table.columnScopes[column.name] !== "projection")
+        return false;
+    }
+  }
+  const matches = capturedEffects(projected);
   const previousStamp = driver.stamp(),
     previousMode = driver.mode;
   driver.start([
@@ -134,7 +147,7 @@ function replayLocalCapture(
     driver.db.transaction(() => {
       driver.db.exec("PRAGMA defer_foreign_keys=ON");
       driver.applyCaptured(bytes);
-      if (driver.take().length)
+      if (!matches(driver.inspect(driver.take())))
         throw new Error("REPLICA_LOCAL_CAPTURE_SIDE_EFFECT: 本机回放产生同步副作用，原批次保留");
     })();
   } finally {
@@ -422,10 +435,12 @@ interface CapturedObservation {
     receipts: readonly CapturedSourceReceipt[];
     touched: ReadonlySet<string>;
     observedThrough: string;
+    localPrefix?: { expected: string; batches: readonly Uint8Array[] };
   };
   continuation?: {
     expected: string;
     sequences: Readonly<Record<string, string>>;
+    confirmedLocal?: readonly Uint8Array[];
   };
   sequences?: Readonly<Record<string, string>>;
 }
@@ -698,7 +713,8 @@ export class CapturedSourcePlanner {
       }
       const receipts: CapturedSourceReceipt[] = prepared ? [...prepared.receipts] : [];
       const touched = new Set<string>(prepared?.touched);
-      const raw: Uint8Array[] = [];
+      const raw: Uint8Array[] = [...(observed.continuation?.confirmedLocal ?? [])];
+      let localOnly = !prepared;
       let total = 0;
       let slice = Date.now();
       for (let index = 0; !prepared && index < batches.length; index++) {
@@ -718,6 +734,7 @@ export class CapturedSourcePlanner {
         }
         const bytes = readBytes(driver, batch);
         if (!replayLocalCapture(store, bytes, this.options.policies, touched)) {
+          localOnly = false;
           await store.preparePageFacts(this.options.storeOptions?.onBootstrapProgress);
           this.check();
           store.applyCaptured(bytes);
@@ -733,7 +750,12 @@ export class CapturedSourcePlanner {
       const confirmedThrough = receipts.at(-1)?.id;
       if (!confirmedThrough) throw new Error("原生捕获队首缺失");
       const capturedAt = Date.now();
-      const proof = observed.continuation;
+      const proof =
+        !prepared &&
+        raw.length <= 256 &&
+        raw.reduce((size, batch) => size + batch.length, 0) <= 16 * 1024 * 1024
+          ? observed.continuation
+          : undefined;
       if (!observed.nextPage && receipts.length === batches.length && observed.sequences) {
         const sequences = observed.sequences;
         const previousStamp = driver.stamp();
@@ -749,6 +771,10 @@ export class CapturedSourcePlanner {
       release = delta.release;
       const bytes = delta.bytes;
       const length = bytes?.length ?? delta.changes!.byteLength;
+      // 两次提交都遇到追加时，保留同一写前水位和已验证的纯本机原件，直到队首获确认。
+      const localPrefix =
+        prepared?.localPrefix ??
+        (localOnly && !length && proof ? { expected: proof.expected, batches: raw } : undefined);
       if (observed.delta) {
         driver.stopDelta();
         observed.delta = false;
@@ -798,7 +824,7 @@ export class CapturedSourcePlanner {
         // 两次抢先都只在尾部追加时，下一轮仍只提交已转换的原队首。失证或流式材料不跨轮保存。
         committing = false;
         if (retry && bytes && bytes.length <= 512 * 1024 && (await appended()))
-          observed.prepared = { bytes, receipts, touched, observedThrough };
+          observed.prepared = { bytes, receipts, touched, observedThrough, localPrefix };
         else this.discard();
         return { status: "stale", converted: 0 };
       }
@@ -852,7 +878,15 @@ export class CapturedSourcePlanner {
         observed.sequences = undefined;
         store.confirmPageFacts(committed, "capture", verification);
       }
-      observed.continuation = undefined;
+      // 纯本机队首不产生复制元数据。新写入抢先时保留已确认的前缀，排空后一次接续接收副本。
+      observed.continuation =
+        pending && localPrefix && observed.sequences
+          ? {
+              expected: localPrefix.expected,
+              sequences: observed.sequences,
+              confirmedLocal: localPrefix.batches,
+            }
+          : undefined;
       const continuation =
         bytes && !pending && proof
           ? {
@@ -1030,9 +1064,11 @@ export class CapturedSourcePlanner {
     if (!observed.batches.length && this.access.localInverse)
       observed.store.restorePageFacts(observed.stamp);
     observed.sequences = { ...tail.sequences };
-    observed.continuation = !observed.batches.length
-      ? { expected: observed.stamp, sequences: observed.sequences }
-      : undefined;
+    if (!observed.batches.length)
+      observed.continuation = { expected: observed.stamp, sequences: observed.sequences };
+    else if (observed.continuation?.confirmedLocal)
+      observed.continuation.sequences = observed.sequences;
+    else observed.continuation = undefined;
     queue.push(...batches);
     observed.after = String(after);
     observed.stamp = tail.stamp;

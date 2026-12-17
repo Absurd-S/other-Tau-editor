@@ -27,6 +27,16 @@ vi.mock("@tauri-apps/api/event", () => ({
   },
 }));
 
+function nativeEndpoint(store: Awaited<ReturnType<typeof peer>>) {
+  return new Proxy(store, {
+    get(target, key) {
+      if (key === "onCommitted") return () => () => undefined;
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
 it("原生捕获通知在一分钟周期前发布耐久队列，其他库和旧代次不能唤醒", async () => {
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   setActiveDatabase("native-wake");
@@ -40,16 +50,9 @@ it("原生捕获通知在一分钟周期前发布耐久队列，其他库和旧�
     list: async prefix => ({ names: [...objects.keys()].filter(name => name.startsWith(prefix)) }),
     watch: () => () => undefined,
   };
-  const endpoint = new Proxy(store, {
-    get(target, key) {
-      if (key === "onCommitted") return () => () => undefined;
-      const value = Reflect.get(target, key, target);
-      return typeof value === "function" ? value.bind(target) : value;
-    },
-  });
   const session = new ReplicaProviderSession(async () => provider);
   const sync = new AutomaticReplicaSync(
-    endpoint,
+    nativeEndpoint(store),
     session,
     1,
     undefined,
@@ -90,6 +93,129 @@ it("原生捕获通知在一分钟周期前发布耐久队列，其他库和旧�
     setActiveDatabase("");
     nativeEvents.clear();
     vi.useRealTimers();
+  }
+});
+
+// 补写会话消息数曾在同步中途反复启动零收发轮次，检查期间到达的用户编辑仍须上传。
+it("本轮内的纯本机捕获不再触发补拉，核对期间追加的真实编辑仍能发布", async () => {
+  const store = await peer(undefined, ":memory:", "mobile", {
+    storeOptions: { protocolEpoch: 1, compatibleReadEpochs: [] },
+  });
+  const objects = new Map<string, Uint8Array>();
+  let duringDrain: (() => void) | undefined;
+  let duringCheck: (() => void | Promise<void>) | undefined;
+  let rawBatches = 0;
+  Object.assign(store, {
+    async settleLocal() {
+      const drain = duringDrain;
+      duringDrain = undefined;
+      drain?.();
+      const pending = store.localPending();
+      const check = duringCheck;
+      duringCheck = undefined;
+      await check?.();
+      if (rawBatches) {
+        rawBatches--;
+        throw new Error("REPLICA_CAPTURE_PENDING: 原生捕获仍未排空");
+      }
+      return { pending, sequence: store.localSequence(), backlog: store.backlog() };
+    },
+  });
+  openWorker.mockResolvedValueOnce({
+    endpoint: nativeEndpoint(store),
+    closed: false,
+    close: async () => undefined,
+    flushPageReceipt: async () => undefined,
+  });
+  const host = new MobileReplicaHost(
+    {
+      scope: {
+        database: "library",
+        configuration: {
+          sourceId: store.configuration.source,
+          epoch: store.configuration.epoch,
+          actor: store.configuration.actor,
+          generation: "current",
+          profileHash: store.profile.hash,
+          tables: ["folders"],
+        },
+      },
+      schemaRevision: 1,
+      options: { policies: { folders: {} } },
+      provider: async () => ({
+        get: async name => objects.get(name),
+        putImmutable: async (name, bytes) => {
+          objects.set(name, bytes.slice());
+        },
+        list: async prefix => ({
+          names: [...objects.keys()].filter(name => name.startsWith(prefix)),
+        }),
+      }),
+    },
+    () => undefined
+  );
+  const frames = store.framesPage.bind(store);
+  const page = vi.spyOn(store, "framesPage");
+  const captureAfterRead = async (cursor?: string) => {
+    const result = await frames(cursor);
+    host.localCommitted();
+    return result;
+  };
+  try {
+    await host.resume();
+    expect(store.localPending()).toBe(false);
+    duringDrain = () => {
+      host.localCommitted();
+      throw new Error("REPLICA_CAPTURE_PENDING: 队首已确认，尾部仍有消息计数");
+    };
+    page.mockImplementationOnce(captureAfterRead);
+    await host.syncNow();
+    expect(host.status.recentRounds?.some(round => round.trigger === "local")).toBe(false);
+    // 原生水位先可见，提交通知尚未到达。
+    rawBatches = 3;
+    page.mockImplementationOnce(captureAfterRead);
+    await host.syncNow();
+    expect(host.status.recentRounds?.some(round => round.trigger === "local")).toBe(false);
+    // 竞争始终不结束时保留待办，不能无限补拉或把未核对的队列报告成已完成。
+    rawBatches = Infinity;
+    page.mockImplementationOnce(captureAfterRead);
+    await expect(host.syncNow()).rejects.toThrow(/REPLICA_CAPTURE_PENDING/);
+    expect(host.status).toMatchObject({ phase: "error", pendingLocal: true });
+    rawBatches = 0;
+    await host.syncNow();
+    expect(host.status).toMatchObject({ phase: "idle", pendingLocal: false });
+    // 带有真实编辑的原生回执晚于网络收尾时，不能先向用户报告同步完成。
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    duringCheck = async () => {
+      store.write(db => db.exec("INSERT INTO folders(title) VALUES('concurrent')"));
+      host.localCommitted();
+      await blocked;
+    };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    page.mockImplementationOnce(captureAfterRead);
+    let completed = false;
+    const syncing = host.syncNow().then(() => {
+      completed = true;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    const beforeRelease = { completed, phase: host.status.phase, pending: store.localPending() };
+    release();
+    await syncing;
+    expect(beforeRelease).toEqual({ completed: false, phase: "syncing", pending: true });
+    const frame = store.frames().at(-1);
+    if (!frame) throw new Error("并发编辑未生成发件");
+    expect([...objects.keys()].some(name => name.endsWith(`/events/${bytesHash(frame)}.bin`))).toBe(
+      true
+    );
+    expect(store.localPending()).toBe(false);
+  } finally {
+    vi.useRealTimers();
+    page.mockRestore();
+    await host.close();
+    store.close();
   }
 });
 

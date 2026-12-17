@@ -24,6 +24,8 @@ export interface ReplicaProjector {
   readonly tables: readonly string[];
   /** 本机表读取依赖；未声明时保守重建。 */
   readonly localInputs?: readonly string[];
+  /** 只有完全由这些投影列组成的更新，才可在未重算时接续已完成状态。 */
+  readonly ignoredUpdateColumns?: Readonly<Record<string, readonly string[]>>;
   readonly refreshDay?: (previousDay?: string) => readonly string[];
   /** 捕获具有完整SQL改写集合；物化还可能只改变逻辑历史。 */
   apply(
@@ -122,6 +124,9 @@ export class ReplicaProjections {
   get fullRefreshPending() {
     return Boolean(this.#pending);
   }
+  get ignoredUpdateColumns() {
+    return this.#projector?.ignoredUpdateColumns;
+  }
   queueDayRefresh(previousDay: string) {
     if (this.#pending && this.#projector?.refreshDay) this.#pending = { previousDay };
   }
@@ -162,8 +167,26 @@ export class ReplicaProjections {
       this.observesLocalTables(changes.map(change => change.table))
     )
       return this.invalidate();
+    if (changes.every(change => this.ignoresUpdate(change))) return;
     this.#capturedBytes += bytes;
     for (const change of changes) this.#captured.push(change);
+  }
+  private ignoresUpdate(change: CapturedRow): boolean {
+    if (change.operation !== "update" || change.retained) return false;
+    const ignored = this.ignoredUpdateColumns?.[change.table];
+    if (!ignored) return false;
+    const table = this.profile.tables.find(item => item.name === change.table);
+    if (!table || table.columns.length !== change.newValues.length) return false;
+    return change.newValues.every((value, index) => {
+      if (value === undefined) return true;
+      const column = table.columns[index]?.name;
+      return (
+        !!column &&
+        !change.primaryKey[index] &&
+        table.columnScopes[column] === "projection" &&
+        ignored.includes(column)
+      );
+    });
   }
   private facts(bytes: Uint8Array) {
     return this.factVersions(this.driver.inspect(bytes));

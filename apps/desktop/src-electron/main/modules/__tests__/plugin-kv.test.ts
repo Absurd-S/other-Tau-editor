@@ -28,6 +28,27 @@ describe("PluginKvTable", () => {
     ).toThrow("1 MB");
   });
 
+  it("等值设置保留原始文本，数组换序、类型变化及不同大整数不能被当作重复保存", () => {
+    const request = { ...scope, key: "settings" };
+    const original = '{"z":[1,true,null],"a":1e-6}';
+    db.prepare("INSERT INTO plugin_kv VALUES (?,?,?,1)").run(scope.pluginId, request.key, original);
+    PluginKvTable.set(db, { ...request, value: '{"a":0.000001,"z":[1.0,true,null]}' });
+    expect(
+      db
+        .prepare("SELECT value,update_time FROM plugin_kv WHERE plugin_id=? AND key=?")
+        .get(scope.pluginId, request.key)
+    ).toEqual({ value: original, update_time: 1 });
+    for (const value of [
+      '{"a":0.000001,"z":[true,1,null]}',
+      '{"a":0.000001,"z":[true,"1",null]}',
+      "9007199254740992",
+      "9007199254740993",
+    ]) {
+      PluginKvTable.set(db, { ...request, value });
+      expect(PluginKvTable.get(db, request)).toBe(value);
+    }
+  });
+
   it("条件删除不消费并发替换值，回滚后仍可重试且不越过插件边界", () => {
     PluginKvTable.set(db, { ...scope, key: "legacy", value: '"new"' });
     PluginKvTable.set(db, { ...scope, pluginId: "other", key: "legacy", value: '"new"' });

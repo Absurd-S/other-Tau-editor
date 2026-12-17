@@ -188,6 +188,7 @@ export interface ReplicaEndpoint
   frames(): readonly Uint8Array[] | Promise<readonly Uint8Array[]>;
   framesPage(after?: string): Promise<ReplicaFramePage>;
   prepareLocal?(): Promise<void>;
+  settleLocal?(): Promise<ReplicaLocalSettlement>;
   flushPublications?(): PublicationFlushResult | Promise<PublicationFlushResult>;
   flushPublicationsRemote?(): Promise<PublicationFlushResult>;
   retryRejectedInputs?(manual?: boolean): number | Promise<number>;
@@ -303,6 +304,12 @@ export type ReplicationStatus = {
   };
 };
 
+export interface ReplicaLocalSettlement {
+  readonly sequence: string;
+  readonly pending: boolean;
+  readonly backlog: ReplicaBacklog;
+}
+
 const pendingCapture = (error: unknown) =>
   /^(?:Error: )?REPLICA_CAPTURE_PENDING:/.test(
     error instanceof Error ? error.message : String(error)
@@ -390,6 +397,8 @@ export class AutomaticReplicaSync {
   #localQueuedAt?: number;
   #listing = false;
   #preparingLocal?: Promise<void>;
+  #localWake = 0;
+  #checkingIdle?: Promise<void>;
   #captureFailure?: Error;
   #extraRead?: Promise<void>;
   #pushQueuedAt?: number;
@@ -571,6 +580,47 @@ export class AutomaticReplicaSync {
       this.statusChanged({ ...this.#status, phase: this.#pendingLocal ? "waiting" : "idle" });
   }
   localCommitted(): void {
+    this.#localWake++;
+    if (this.endpoint.settleLocal && this.#running) {
+      if (
+        this.#task &&
+        this.#status.phase === "syncing" &&
+        (this.#configuration.autoSyncEnabled || this.#backgroundUntil === undefined)
+      ) {
+        this.#pendingLocal = true;
+        return;
+      }
+      if (!this.#task && this.#status.phase === "idle" && this.#configuration.autoSyncEnabled) {
+        this.#checkingIdle ??= this.checkIdleCapture();
+        return;
+      }
+    }
+    this.queueLocal();
+  }
+  private async checkIdleCapture(): Promise<void> {
+    // 提交通知可能晚于本轮排空队列。只给原会话仍未发布的编辑安排传输。
+    const generation = this.#lifecycleGeneration,
+      round = this.#round;
+    const active = () =>
+      this.#running &&
+      generation === this.#lifecycleGeneration &&
+      round === this.#round &&
+      !this.#task;
+
+    try {
+      const checked = await this.checkCapturedWork();
+      if (active() && (checked?.state.pending || checked?.wake !== this.#localWake))
+        this.queueLocal();
+    } catch (error) {
+      if (active()) {
+        this.diagnostics.changed("capture", "unconfirmed", {}, error);
+        this.queueLocal();
+      }
+    } finally {
+      this.#checkingIdle = undefined;
+    }
+  }
+  private queueLocal(): void {
     this.#pendingLocal = true;
     if (this.#running && this.#configuration.autoSyncEnabled && this.#localQueuedAt === undefined) {
       this.#localQueuedAt = Date.now();
@@ -1250,6 +1300,7 @@ export class AutomaticReplicaSync {
         this.#rebuiltCursors.clear();
         // 只等正在提交的维护步骤，独立副本的生成和完整回放不占用收发任务。
         await this.#maintenanceStep?.catch(() => undefined);
+        await this.#checkingIdle;
         do {
           const lifecycle = this.#lifecycleGeneration;
           await this.pump();
@@ -1283,7 +1334,6 @@ export class AutomaticReplicaSync {
         this.#failures = 0;
         this.#retryAt = undefined;
         this.#failureError = undefined;
-        this.#pendingLocal = this.#deferredLocal || Boolean(this.#backlog?.waiting);
         if (!this.#deferredLocal) this.#lastCheckedAt = Date.now();
         if (this.#running) this.statusChanged(this.#status);
       })().finally(() => {
@@ -1300,6 +1350,7 @@ export class AutomaticReplicaSync {
   private async pump(): Promise<void> {
     let rebound = false;
     let retriedCapture = false;
+    let outstanding = false;
     try {
       while (this.#running && this.#dirty) {
         this.#dirty = false;
@@ -1363,7 +1414,27 @@ export class AutomaticReplicaSync {
           );
           if (local !== undefined) this.prepareLocalCapture();
           await setup;
-          await this.once(local !== undefined);
+          const publishedThrough = await this.once(local !== undefined);
+          if (this.#running && !this.#dirty && !this.#deferredLocal && this.endpoint.settleLocal) {
+            // 发件分页完成后仍可能发生原生写入，收尾以耐久水位为准，不依赖通知到达。
+            retriedCapture = true;
+            const checked = await this.observe("capture-queue", () => this.checkCapturedWork());
+            if (!this.#running) return;
+            if (!checked) this.#deferredLocal = true;
+            else {
+              const { state, wake } = checked;
+              this.#backlog = state.backlog;
+              outstanding = state.pending;
+              // 旧缺片可以暂缓水位确认，不能挡住新编辑。相同序号的等待不再启动传输。
+              if (
+                wake !== this.#localWake ||
+                (state.pending &&
+                  publishedThrough !== undefined &&
+                  BigInt(state.sequence) > BigInt(publishedThrough))
+              )
+                this.queueLocal();
+            }
+          }
           if (this.#deferredLocal) this.#dirty = false;
           retriedCapture = false;
           if (this.#running && this.#transfers.size) this.#lastSyncedAt = Date.now();
@@ -1465,9 +1536,11 @@ export class AutomaticReplicaSync {
             });
         }
       }
+      this.#pendingLocal = outstanding || this.#deferredLocal || Boolean(this.#backlog?.waiting);
       if (this.#running)
         this.statusChanged({
           phase:
+            outstanding ||
             this.#deferredLocal ||
             this.#waitingForPreparation ||
             this.#backlog?.waiting ||
@@ -1854,6 +1927,29 @@ export class AutomaticReplicaSync {
       }
     }
   }
+  private async checkCapturedWork() {
+    const generation = this.#lifecycleGeneration;
+    const active = () =>
+      this.#running &&
+      generation === this.#lifecycleGeneration &&
+      !this.#deferredLocal &&
+      (this.#backgroundUntil === undefined || Date.now() < this.#backgroundUntil);
+    for (let attempt = 0; attempt < 8; attempt++) {
+      if (!active() || !this.endpoint.settleLocal) return;
+      const wake = this.#localWake;
+      try {
+        const state = await this.endpoint.settleLocal();
+        if (!active()) return;
+        if (wake !== this.#localWake) continue;
+        if (state.backlog.invalid || state.backlog.incompatible)
+          throw new Error("同步输入已保留但不能应用，请检查损坏数据或升级到兼容软件");
+        return { state, wake };
+      } catch (error) {
+        if (!pendingCapture(error)) throw error;
+      }
+    }
+    throw new Error("REPLICA_CAPTURE_PENDING: 本机写入尚未排空，原件已保留");
+  }
   // 原生捕获只在本机排队转换。远端身份、回收许可和发布条件仍由本轮顺序核对。
   private prepareLocalCapture(): void {
     if (!this.endpoint.prepareLocal || this.#preparingLocal || this.#captureFailure) return;
@@ -1867,7 +1963,7 @@ export class AutomaticReplicaSync {
         this.#preparingLocal = undefined;
       });
   }
-  private async once(local: boolean): Promise<void> {
+  private async once(local: boolean): Promise<string | undefined> {
     const wakeAtList = this.#remoteWake;
     this.#activePhase = "transport";
     this.#listing = true;
@@ -2313,14 +2409,12 @@ export class AutomaticReplicaSync {
       (this.#recheckArchive && (!!this.#rollupScan || !rollupReady)) ||
       (!maintenance && (this.#dirty || this.#waitingForPreparation || this.#backlog.waiting));
     const peers = this.#peers;
+    const publishedThrough = peerRound?.canPublish ? peerRound.publishedSequence : undefined;
     if (peers && fieldsReady)
       this.#peerView = await this.observe("peer-after", async () =>
         deferWatermark
           ? { ...(await peers.view()), verified: false }
-          : peers.after(
-              peerRound?.canPublish ? peerRound.publishedSequence : undefined,
-              Boolean(index)
-            )
+          : peers.after(publishedThrough, Boolean(index))
       );
     const receipt =
       index &&
@@ -2393,7 +2487,7 @@ export class AutomaticReplicaSync {
           (this.#configuration.autoSyncEnabled || this.#activeTrigger === "manual")
         )
           this.startIdleMaintenance();
-        return;
+        return publishedThrough;
       }
       await this.observe("maintenance", () =>
         this.maintenance?.({
@@ -2402,6 +2496,7 @@ export class AutomaticReplicaSync {
         })
       );
     }
+    return publishedThrough;
   }
   private async applyReceived(): Promise<void> {
     this.#activePhase = "plan";
@@ -2955,6 +3050,7 @@ export class AutomaticReplicaSync {
     } finally {
       await this.#idleMaintenance;
     }
+    await this.#checkingIdle;
     await this.#preparingLocal;
     this.#discovery = undefined;
     await this.#extraRead;

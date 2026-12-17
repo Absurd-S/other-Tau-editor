@@ -1,7 +1,54 @@
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Deserializer};
-use serde_json::Value;
+use serde_json::{Number, Value};
 use tauri::AppHandle;
+
+fn numbers_equal(left: &Number, right: &Number) -> bool {
+    if left == right {
+        return true;
+    }
+    if left.is_f64() && right.is_f64() {
+        return left.as_f64() == right.as_f64();
+    }
+    let (float, integer) = if left.is_f64() {
+        (left, right)
+    } else if right.is_f64() {
+        (right, left)
+    } else {
+        return false;
+    };
+    let Some(float) = float.as_f64() else {
+        return false;
+    };
+    let integer = integer
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| integer.as_u64().map(i128::from));
+    float.fract() == 0.0 && integer.is_some_and(|integer| float as i128 == integer)
+}
+
+pub(super) fn json_equal(left: &Value, right: &Value) -> bool {
+    if left == right {
+        return true;
+    }
+    match (left, right) {
+        (Value::Number(left), Value::Number(right)) => numbers_equal(left, right),
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| json_equal(left, right))
+        }
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(key, value)| {
+                    right.get(key).is_some_and(|right| json_equal(value, right))
+                })
+        }
+        _ => false,
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]

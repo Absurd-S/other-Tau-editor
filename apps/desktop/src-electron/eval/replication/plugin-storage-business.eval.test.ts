@@ -53,13 +53,14 @@ import { HistoryResourceSets } from "../../main/modules/content-runtime/history-
 import type { PluginStorageDefinition } from "@tau/plugins";
 import type { PluginHost } from "@tau/plugins/host";
 import { createPluginRecordSdkHost } from "./plugin-record-sdk";
-import {
+import pluginDeclarations, {
   pluginEntityReplicationPolicy,
   pluginRecordReplicationPolicy,
   pluginLinkReplicationPolicy,
 } from "@tau/db-schema/schema/main/60_plugin.replication";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
 import PluginEntityTable from "../../main/modules/tables/plugin-entity";
+import PluginKvTable from "../../main/modules/tables/plugin-kv";
 import PluginDataTable from "../../main/modules/tables/plugin-data";
 import PluginRecordTable from "../../main/modules/tables/plugin-records";
 import PluginLinkTable from "../../main/modules/tables/plugin-links";
@@ -101,6 +102,42 @@ afterEach(async () => {
   for (const host of hosts.splice(0)) await host.dispose();
   for (const cache of caches.splice(0)) cache.db.close();
   await closeTableReferencePeers();
+});
+
+// 更新时间与值属于同一原子组，桌面启动时重存旧值曾在并发合并中覆盖手机的真实编辑。
+it.each(["a-phone", "z-phone"])("重存相同插件设置不参与与 %s 的离线编辑竞争", async actor => {
+  const extra = { plugin_kv: pluginDeclarations.plugin_kv.policy };
+  const desktop = await peer(
+    "desktop",
+    undefined,
+    ":memory:",
+    { fail: false },
+    false,
+    extra,
+    namespace,
+    db => {
+      db.prepare("INSERT INTO plugin_kv VALUES('example','settings',?,1)").run(
+        '{"a":1e-6,"z":[1,true,null]}'
+      );
+    }
+  );
+  const phone = await peer(actor, desktop.checkpoint(), ":memory:", { fail: false }, false, extra);
+  const request = { databaseName: ":memory:", pluginId: "example", key: "settings" };
+  const local = managedReplicaDatabase(desktop);
+  const remote = managedReplicaDatabase(phone);
+  const edit = JSON.stringify({ enabled: true });
+  PluginKvTable.set(remote, { ...request, value: edit });
+  PluginKvTable.set(local, {
+    ...request,
+    value: JSON.stringify({ z: [1, true, null], a: 0.000001 }),
+  });
+  await exchange(desktop, phone);
+  await exchange(phone, desktop);
+  expect(PluginKvTable.get(local, request)).toBe(edit);
+  expect(PluginKvTable.get(remote, request)).toBe(edit);
+  expect(
+    desktop.driver.db.prepare("SELECT id FROM replica_events WHERE actor='desktop'").all()
+  ).toEqual([]);
 });
 
 it("跨端创建回执沿目标出生映射，日程投影刷新不退役，真正删除后重试不会重建", async () => {
