@@ -648,6 +648,7 @@ it("关库与重开的页核验只在隔离线程执行，水位变化拒用旧�
   }
   const events: ReplicaDiagnosticEvent[] = [];
   let race = false;
+  let day = "2026-12-16";
   const connect = async () => {
     const db = new Database(file);
     const { policies } = auditMainReplicationCatalog(readReplicationCatalog(db));
@@ -660,6 +661,7 @@ it("关库与重开的页核验只在隔离线程执行，水位变化拒用旧�
     );
     const store = await open(db, {
       initialization: "resume",
+      verificationScope: () => day,
       onReconcileNeeded: () => undefined,
       incrementalPlanner: planner,
       diagnostics: new ReplicaDiagnostics(configuration, event => {
@@ -691,6 +693,9 @@ it("关库与重开的页核验只在隔离线程执行，水位变化拒用旧�
     await cold.store.prepareOpening(yieldTask);
     cold.store.write(db => RandomWalkTable.markSeen(db, { kind: "project-item", id: 2 }));
     await cold.store.reconcileRemote();
+    // 跨午夜后已经刷新了周期任务，关库曾因开库日期不同而漏存回执。
+    day = "2026-12-17";
+    await cold.store.refreshProjections();
     // 同步在收件协调之后才发布并确认设备水位，紧接着退出仍应能复用核验结果。
     await cold.store.preparePeerHorizon();
     const watermark = cold.store.preparePeerWatermark({ schemaRevision: 1, now: 1 });
@@ -714,10 +719,15 @@ it("关库与重开的页核验只在隔离线程执行，水位变化拒用旧�
   try {
     await warm.store.prepareOpening(yieldTask);
     expect(warm.store.transferReceipt()?.cursor).toBe("confirmed");
+    expect(images().some(event => (event.count ?? 0) > 0)).toBe(true);
+    // 没有周期规则生效时数据库水位不变，但下次开库也不应重复刷新同一天。
+    day = "2026-12-18";
+    await warm.store.refreshProjections();
+    await warm.store.saveVerifiedImage();
+    expect(events.at(-1)).toMatchObject({ step: "receipt-save", reason: "receipt-saved" });
     await warm.store.warmIncrementalPlanner();
     warm.store.write(db => ProjectTable.recordOpen(db, 1, 2));
     expect(audits()).toEqual([]);
-    expect(images().some(event => (event.count ?? 0) > 0)).toBe(true);
     expect(events.some(event => event.step === "replay" && event.mode === "full")).toBe(false);
   } finally {
     await warm.close();

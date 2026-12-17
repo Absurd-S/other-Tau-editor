@@ -982,10 +982,11 @@ it("跨日冷开只切换已生效的周期规则，刷新失败回滚后仍能�
   try {
     initial.reconcile();
     expect(rule(initial)).toBe("daily");
+    // 午夜后尚未轮询就退出，回执仍应对应实际生效的旧规则。
+    day = "2026-01-02";
   } finally {
     initial.close();
   }
-  day = "2026-01-02";
   const failed = await open("fail");
   try {
     await expect(failed.prepareOpening(() => Promise.resolve())).rejects.toThrow("full-audit");

@@ -625,6 +625,7 @@ export class ReplicaStore {
   #capturedRetained = false;
   #failedReplay?: { stamp: string; error: ReplicaApplyError };
   readonly #verificationScope: (() => string) | undefined;
+  readonly #verificationScopeKind: ReplicaStoreOptions["verificationScopeKind"];
   readonly #openedScope: string | undefined;
   readonly #openedZone: number | undefined;
   #restoredStamp: string | undefined;
@@ -709,6 +710,7 @@ export class ReplicaStore {
     this.diagnostics = options.diagnostics ?? new ReplicaDiagnostics(configuration);
     this.#diagnosticRole = options.diagnosticRole ?? "source";
     this.#verificationScope = options.verificationScope;
+    this.#verificationScopeKind = options.verificationScopeKind;
     if (
       (driver.verifiedImage || options.backgroundPlan) &&
       !options.diagnosticRole &&
@@ -5932,21 +5934,36 @@ export class ReplicaStore {
     );
     return undefined;
   }
+  private projectionDay(zone: number) {
+    return this.#projectionScope?.endsWith(":" + zone)
+      ? this.#projectionScope.slice(0, this.#projectionScope.lastIndexOf(":"))
+      : undefined;
+  }
   private imageRequest(operation: "read" | "save") {
     if (!this.driver.verifiedImage && !this.#backgroundVerification) return;
     const db = this.driver.db;
-    const context = this.#openedScope;
-    if (!context) return this.skipImage(operation, "receipt-no-scope");
+    const zone = this.#openedZone;
+    if (!this.#openedScope || zone === undefined)
+      return this.skipImage(operation, "receipt-no-scope");
     if (!db.open) return this.skipImage(operation, "storage-closed");
     if (db.inTransaction) return this.skipImage(operation, "receipt-transaction");
+    const currentScope = this.#verificationScope?.();
+    // 回执绑定已完成投影的日期。跨日后尚未刷新时，重开会从旧日期补刷周期规则。
+    const projectedDay =
+      operation === "save" && this.#verificationScopeKind === "business-day"
+        ? this.projectionDay(zone)
+        : undefined;
     if (
-      context !== this.#verificationScope?.() ||
-      this.#openedZone !== new Date().getTimezoneOffset()
+      !currentScope ||
+      (currentScope !== this.#openedScope && !projectedDay) ||
+      zone !== new Date().getTimezoneOffset()
     )
       return this.skipImage(operation, "receipt-context-changed");
+    const context = projectedDay ?? currentScope;
     const stamp = this.driver.stamp();
     if (operation === "save") {
-      if (stamp === this.#restoredStamp) return this.skipImage(operation, "receipt-unchanged");
+      if (stamp === this.#restoredStamp && context === this.#openedScope)
+        return this.skipImage(operation, "receipt-unchanged");
       if (stamp !== this.#verifiedFactsStamp)
         return this.skipImage(
           operation,
@@ -5966,7 +5983,6 @@ export class ReplicaStore {
       this.profile.hash,
       this.protocolEpoch,
     ]);
-    const zone = this.#openedZone;
     const evidence: ReplicaImageEvidence =
       operation === "save"
         ? {
@@ -5974,7 +5990,7 @@ export class ReplicaStore {
             admissionReads: this.#admissions.coverage(this.#admissions.snapshot()),
           }
         : {};
-    return { db, stamp, scope, context, zone, evidence, operation };
+    return { db, stamp, scope, context, currentScope, zone, evidence, operation };
   }
   private verifiedImage(operation: "read" | "save") {
     if (this.#backgroundVerification) return;
@@ -6020,7 +6036,7 @@ export class ReplicaStore {
     request: NonNullable<ReturnType<ReplicaStore["imageRequest"]>>,
     finish: () => boolean | "day-changed" | undefined
   ) {
-    const { db, stamp, context, zone, evidence, operation } = request;
+    const { db, stamp, currentScope, zone, evidence, operation } = request;
     let refreshed = false;
     let projected: readonly string[] = [];
     let verified: string | undefined;
@@ -6028,7 +6044,10 @@ export class ReplicaStore {
     try {
       verified = db.transaction(() => {
         if (this.driver.stamp() !== stamp) return;
-        if (context !== this.#verificationScope?.() || zone !== new Date().getTimezoneOffset()) {
+        if (
+          currentScope !== this.#verificationScope?.() ||
+          zone !== new Date().getTimezoneOffset()
+        ) {
           reason = "receipt-context-changed";
           return;
         }
@@ -6046,7 +6065,7 @@ export class ReplicaStore {
           refreshed = true;
           projected = this.refreshStoredProjections("day", evidence.previousDay);
         }
-        if (context !== this.#verificationScope?.() || zone !== new Date().getTimezoneOffset())
+        if (currentScope !== this.#verificationScope?.() || zone !== new Date().getTimezoneOffset())
           throw new Error("核验期间业务日期或时区发生变化");
         return this.driver.stamp();
       })();
@@ -6066,7 +6085,7 @@ export class ReplicaStore {
         this.#eventWindow?.tail.restoreReceipt(evidence.tail);
       // 跨日即使没有写入，也要在正常关库时保存新的业务日期。
       if (!refreshed) this.#restoredStamp = verified;
-      this.#projectionScope = context + ":" + zone;
+      this.#projectionScope = currentScope + ":" + zone;
       if (projected.length) this.notify("local", projected);
     }
     this.diagnostics.emit("plan", "summary", {
@@ -6291,9 +6310,7 @@ export class ReplicaStore {
       !this.#projections.pending
     );
     const zone = new Date().getTimezoneOffset();
-    const previousDay = this.#projectionScope?.endsWith(":" + zone)
-      ? this.#projectionScope.slice(0, this.#projectionScope.lastIndexOf(":"))
-      : undefined;
+    const previousDay = this.projectionDay(zone);
     this.#projectionScope = undefined;
     if (!this.projectionTables.length) return;
     let projected: readonly string[] = [];
