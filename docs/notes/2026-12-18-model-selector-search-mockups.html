@@ -1,0 +1,1867 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="paper" data-mode="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>模型选择器搜索 · 交互设计稿</title>
+<style>
+  /* ===== @tau/themes · paper (light / dark) 权威 token ===== */
+  :root,
+  [data-theme="paper"][data-mode="light"] {
+    color-scheme: light;
+    --tau-bg-page: #f3eee2;
+    --tau-bg-surface: #fffdf9;
+    --tau-bg-surface-hover: #f6f3ef;
+    --tau-bg-track: #e0d6c3;
+    --tau-bg-hover: rgba(67, 57, 44, 0.05);
+    --tau-bg-press: rgba(67, 57, 44, 0.09);
+    --tau-bg-selected: rgba(217, 119, 87, 0.12);
+    --tau-ink-1: #43392c;
+    --tau-ink-2: #6a5c49;
+    --tau-ink-3: #a89a85;
+    --tau-ink-inverse: #fff8ef;
+    --tau-line-1: #e9e1d2;
+    --tau-line-2: rgba(233, 225, 210, 0.55);
+    --tau-accent: hsl(22 58% 42%);
+    --tau-accent-hover: hsl(22 58% 35%);
+    --tau-accent-soft: hsla(22, 58%, 42%, 0.12);
+    --tau-accent-text: #a05236;
+    --tau-focus-ring: 0 0 0 3px rgba(217, 119, 87, 0.28);
+    --tau-ok: #61795f;
+    --tau-ok-soft: #e5ede2;
+    --tau-warn: #a38c4d;
+    --tau-warn-soft: #f6efd6;
+    --tau-danger: #b0564d;
+    --tau-danger-soft: #f6e3e0;
+    --tau-info: #5c7d99;
+    --tau-info-soft: #e2ebf3;
+    --tau-shadow-card: 0 1px 2px rgba(120, 100, 70, 0.05), 0 10px 24px -14px rgba(120, 100, 70, 0.18);
+    --tau-shadow-lift: 0 1px 2px rgba(120, 100, 70, 0.06), 0 6px 16px -10px rgba(120, 100, 70, 0.22);
+    --tau-shadow-float: 0 16px 40px -12px rgba(120, 100, 70, 0.4);
+    --tau-footer-tint: color-mix(in srgb, var(--tau-bg-page) 45%, var(--tau-bg-surface));
+    --tau-scroll-thumb: rgba(106, 92, 73, 0.22);
+    --tau-scroll-thumb-hover: rgba(106, 92, 73, 0.36);
+  }
+
+  [data-theme="paper"][data-mode="dark"] {
+    color-scheme: dark;
+    --tau-bg-page: #221d16;
+    --tau-bg-surface: #2e2820;
+    --tau-bg-surface-hover: #39332b;
+    --tau-bg-track: #463d31;
+    --tau-bg-hover: rgba(236, 226, 208, 0.06);
+    --tau-bg-press: rgba(236, 226, 208, 0.11);
+    --tau-bg-selected: hsla(22, 62%, 65%, 0.2);
+    --tau-ink-1: #ece2d0;
+    --tau-ink-2: #a89a85;
+    --tau-ink-3: #857768;
+    --tau-ink-inverse: #241a10;
+    --tau-line-1: #3a3227;
+    --tau-line-2: rgba(58, 50, 39, 0.55);
+    --tau-accent: hsl(22 62% 65%);
+    --tau-accent-hover: hsl(22 62% 72%);
+    --tau-accent-soft: hsla(22, 62%, 65%, 0.16);
+    --tau-accent-text: hsl(22 66% 70%);
+    --tau-focus-ring: 0 0 0 3px hsla(22, 62%, 65%, 0.4);
+    --tau-ok: #8cab87;
+    --tau-ok-soft: #243023;
+    --tau-warn: #c4a458;
+    --tau-warn-soft: #302917;
+    --tau-danger: #d97e66;
+    --tau-danger-soft: #34201a;
+    --tau-info: #83aecf;
+    --tau-info-soft: #1e2a35;
+    --tau-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.24), 0 10px 24px -14px rgba(0, 0, 0, 0.5);
+    --tau-shadow-lift: 0 1px 2px rgba(0, 0, 0, 0.26), 0 6px 16px -10px rgba(0, 0, 0, 0.52);
+    --tau-shadow-float: 0 16px 40px -12px rgba(0, 0, 0, 0.65);
+    --tau-footer-tint: color-mix(in srgb, var(--tau-bg-page) 45%, var(--tau-bg-surface));
+    --tau-scroll-thumb: rgba(236, 226, 208, 0.18);
+    --tau-scroll-thumb-hover: rgba(236, 226, 208, 0.32);
+  }
+
+  :root {
+    --tau-radius-sm: 8px;
+    --tau-radius-md: 12px;
+    --tau-radius-lg: 16px;
+    --tau-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+    --tau-font: -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei", sans-serif;
+    --tau-font-mono: ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background: var(--tau-bg-page);
+    color: var(--tau-ink-1);
+    font: 13px/1.6 var(--tau-font);
+    -webkit-font-smoothing: antialiased;
+    transition: background 180ms ease, color 180ms ease;
+  }
+
+  button, input { font-family: inherit; color: inherit; }
+
+  /* 滚动条 */
+  .tau-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
+  .tau-scroll::-webkit-scrollbar-track { background: transparent; }
+  .tau-scroll::-webkit-scrollbar-thumb {
+    background: var(--tau-scroll-thumb);
+    border-radius: 999px;
+  }
+  .tau-scroll::-webkit-scrollbar-thumb:hover { background: var(--tau-scroll-thumb-hover); }
+
+  main {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 32px 28px 96px;
+  }
+
+  /* ===== 顶部抬头 ===== */
+  .topbar {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 20px;
+    flex-wrap: wrap;
+    margin-bottom: 24px;
+  }
+  h1 {
+    margin: 0 0 6px;
+    font-size: 21px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    line-height: 1.3;
+  }
+  .lead {
+    margin: 0;
+    color: var(--tau-ink-2);
+    max-width: 680px;
+    font-size: 13.5px;
+  }
+  .toolbar-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .seg {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px;
+    border-radius: 10px;
+    background: var(--tau-bg-surface);
+    border: 1px solid var(--tau-line-1);
+    box-shadow: var(--tau-shadow-card);
+  }
+  .seg button {
+    all: unset;
+    cursor: pointer;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--tau-ink-2);
+    transition: background 140ms ease, color 140ms ease;
+    white-space: nowrap;
+  }
+  .seg button:hover { color: var(--tau-ink-1); }
+  .seg button[aria-pressed="true"] {
+    background: var(--tau-accent-soft);
+    color: var(--tau-accent-text);
+  }
+
+  .pill-btn {
+    all: unset;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 34px;
+    padding: 0 12px;
+    border-radius: 10px;
+    background: var(--tau-bg-surface);
+    border: 1px solid var(--tau-line-1);
+    box-shadow: var(--tau-shadow-card);
+    color: var(--tau-ink-2);
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+    transition: background 140ms ease, color 140ms ease;
+  }
+  .pill-btn:hover { background: var(--tau-bg-surface-hover); color: var(--tau-ink-1); }
+
+  /* ===== 方案切换条 ===== */
+  .scheme-tabs {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+  .scheme-tab {
+    all: unset;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 36px;
+    padding: 0 14px;
+    border-radius: 10px;
+    background: var(--tau-bg-surface);
+    border: 1px solid var(--tau-line-1);
+    color: var(--tau-ink-2);
+    font-size: 13px;
+    font-weight: 500;
+    transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+  .scheme-tab:hover { background: var(--tau-bg-surface-hover); color: var(--tau-ink-1); }
+  .scheme-tab[aria-selected="true"] {
+    border-color: var(--tau-accent);
+    color: var(--tau-ink-1);
+    box-shadow: 0 0 0 1px var(--tau-accent) inset;
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 550;
+    background: var(--tau-accent-soft);
+    color: var(--tau-accent-text);
+  }
+  .badge.muted {
+    background: var(--tau-bg-hover);
+    color: var(--tau-ink-2);
+  }
+
+  /* ===== 主交互舞台 ===== */
+  .playground {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 330px;
+    gap: 20px;
+    align-items: start;
+  }
+  @media (max-width: 960px) {
+    .playground { grid-template-columns: 1fr; }
+  }
+
+  .stage-card {
+    background: var(--tau-bg-surface);
+    border: 1px solid var(--tau-line-1);
+    border-radius: 18px;
+    box-shadow: var(--tau-shadow-card);
+    overflow: hidden;
+  }
+
+  .stage-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--tau-line-2);
+  }
+  .quick-queries {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .quick-queries .label {
+    font-size: 11.5px;
+    color: var(--tau-ink-3);
+    margin-right: 2px;
+  }
+  .q-chip {
+    all: unset;
+    cursor: pointer;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    color: var(--tau-ink-2);
+    background: var(--tau-bg-hover);
+    transition: background 140ms ease, color 140ms ease;
+  }
+  .q-chip:hover { background: var(--tau-bg-press); color: var(--tau-ink-1); }
+
+  /* 模拟桌面端聊天区域（纸面 + 底部输入区） */
+  .chat-canvas {
+    position: relative;
+    min-height: 540px;
+    padding: 20px;
+    display: flex;
+    justify-content: center;
+    align-items: flex-end;
+    background: var(--tau-bg-surface);
+  }
+
+  .chat-column {
+    position: relative;
+    width: 100%;
+    max-width: 400px;
+    min-height: 492px;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    padding: 16px 14px 14px;
+    border: 1px solid var(--tau-line-1);
+    border-radius: 14px;
+    background: var(--tau-bg-surface);
+    transition: max-width 220ms var(--tau-ease-out);
+  }
+  .chat-column.wide {
+    max-width: 660px;
+    padding: 20px 24px 16px;
+  }
+
+  /* 对话上下文占位（还原截图里的「思考过程 >」与轻消息） */
+  .chat-history {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    gap: 12px;
+    padding: 0 4px 18px;
+    user-select: none;
+  }
+  .msg-user {
+    align-self: flex-end;
+    max-width: 82%;
+    padding: 8px 12px;
+    border-radius: 12px;
+    background: var(--tau-bg-hover);
+    color: var(--tau-ink-1);
+    font-size: 13px;
+  }
+  .msg-fold {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--tau-ink-3);
+    font-size: 12px;
+  }
+  .msg-assistant {
+    color: var(--tau-ink-2);
+    font-size: 13px;
+    line-height: 1.65;
+  }
+  .msg-assistant code {
+    font-family: var(--tau-font-mono);
+    font-size: 11.5px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--tau-bg-hover);
+    color: var(--tau-ink-1);
+  }
+
+  /* 输入框外框（完全对齐 ChatInputArea） */
+  .composer-box {
+    position: relative;
+    border: 1px solid var(--tau-line-1);
+    border-radius: 14px;
+    background: var(--tau-bg-surface);
+    padding: 11px 12px 9px;
+    transition: border-color 160ms ease, box-shadow 160ms ease;
+  }
+  .composer-box.focused {
+    border-color: var(--tau-accent);
+  }
+  .composer-editor-placeholder {
+    min-height: 24px;
+    padding: 0 2px;
+    font-size: 13.5px;
+    color: var(--tau-ink-3);
+    line-height: 1.5;
+  }
+  .composer-toolbar {
+    margin-top: 10px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .tool-icon-btn {
+    all: unset;
+    cursor: pointer;
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    border: 1px solid var(--tau-line-1);
+    display: grid;
+    place-items: center;
+    color: var(--tau-ink-2);
+    flex-shrink: 0;
+    transition: background 160ms ease, color 160ms ease;
+  }
+  .tool-icon-btn:hover { background: var(--tau-bg-hover); color: var(--tau-ink-1); }
+
+  .toolbar-chip {
+    all: unset;
+    cursor: pointer;
+    height: 30px;
+    min-width: 0;
+    max-width: 200px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0 6px 0 8px;
+    border-radius: 9px;
+    font-size: 13px;
+    color: var(--tau-ink-1);
+    transition: background 160ms ease;
+  }
+  .toolbar-chip:hover,
+  .toolbar-chip[aria-expanded="true"] {
+    background: var(--tau-bg-hover);
+  }
+  .toolbar-chip.compact-model {
+    max-width: 126px;
+    flex-shrink: 1;
+  }
+  .toolbar-chip .chip-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+  }
+  .toolbar-chip .chip-text.regular { font-weight: 400; }
+  .toolbar-chip .caret {
+    color: var(--tau-ink-3);
+    flex-shrink: 0;
+    transition: transform 160ms var(--tau-ease-out);
+  }
+  .toolbar-chip[aria-expanded="true"] .caret { transform: rotate(180deg); }
+
+  .spacer { flex: 1; min-width: 4px; }
+
+  .usage-ring {
+    width: 22px;
+    height: 22px;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+
+  .send-btn {
+    all: unset;
+    width: 30px;
+    height: 30px;
+    margin-left: 4px;
+    border-radius: 10px;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    background: var(--tau-bg-hover);
+    color: var(--tau-ink-3);
+  }
+
+  /* ===== 模型选择器浮层（核心设计） ===== */
+  .model-popover-anchor {
+    position: relative;
+    display: inline-flex;
+    min-width: 0;
+    flex-shrink: 1;
+  }
+
+  .model-popover {
+    position: absolute;
+    bottom: calc(100% + 8px);
+    right: 0;
+    z-index: 40;
+    background: var(--tau-bg-surface);
+    border: 1px solid var(--tau-line-1);
+    border-radius: var(--tau-radius-lg);
+    box-shadow: var(--tau-shadow-float);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    transform-origin: bottom right;
+    transition: opacity 150ms var(--tau-ease-out), transform 150ms var(--tau-ease-out), visibility 150ms;
+  }
+  .model-popover[data-open="false"] {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transform: translateY(4px);
+  }
+  .model-popover.scheme-a,
+  .model-popover.scheme-b {
+    width: 288px;
+    max-width: calc(100vw - 48px);
+  }
+  .model-popover.scheme-c {
+    /* 与输入框同宽、贴输入框上沿 */
+    position: absolute;
+    left: 0;
+    right: 0;
+    width: auto;
+    bottom: calc(100% + 8px);
+    transform-origin: bottom center;
+  }
+
+  /* 搜索栏：与纸面同底（零深凹槽），细描边分隔 */
+  .mp-search-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 40px;
+    padding: 0 10px 0 12px;
+    background: var(--tau-bg-surface);
+    flex-shrink: 0;
+  }
+  .mp-search-wrap.top {
+    border-bottom: 1px solid var(--tau-line-2);
+  }
+  .mp-search-wrap.bottom {
+    border-top: 1px solid var(--tau-line-2);
+  }
+  .mp-search-icon {
+    color: var(--tau-ink-3);
+    flex-shrink: 0;
+    transition: color 140ms ease;
+  }
+  .mp-search-wrap:focus-within .mp-search-icon {
+    color: var(--tau-accent-text);
+  }
+  .mp-search-input {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    border: 0;
+    outline: none;
+    background: transparent;
+    font-size: 13px;
+    color: var(--tau-ink-1);
+  }
+  .mp-search-input::placeholder { color: var(--tau-ink-3); }
+
+  .mp-count {
+    font-size: 11px;
+    color: var(--tau-ink-3);
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+  .mp-clear-btn {
+    all: unset;
+    cursor: pointer;
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    color: var(--tau-ink-3);
+    flex-shrink: 0;
+    transition: background 120ms ease, color 120ms ease;
+  }
+  .mp-clear-btn:hover { background: var(--tau-bg-hover); color: var(--tau-ink-1); }
+
+  /* 方案 C 服务商快捷筛选 Chips（多服务商时显示） */
+  .mp-provider-chips {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 7px 10px 6px;
+    overflow-x: auto;
+    flex-shrink: 0;
+    border-bottom: 1px solid var(--tau-line-2);
+    scrollbar-width: none;
+  }
+  .mp-provider-chips::-webkit-scrollbar { display: none; }
+  .p-chip {
+    all: unset;
+    cursor: pointer;
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--tau-ink-2);
+    border: 1px solid var(--tau-line-1);
+    background: var(--tau-bg-surface);
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+  .p-chip:hover { background: var(--tau-bg-hover); color: var(--tau-ink-1); }
+  .p-chip[aria-pressed="true"] {
+    background: var(--tau-accent-soft);
+    border-color: transparent;
+    color: var(--tau-accent-text);
+  }
+
+  /* 列表滚动区 */
+  .mp-list {
+    padding: 6px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    min-height: 0;
+  }
+  /* 方案 A：固定舒适高度，过滤时搜索框绝不下坠跳动 */
+  .scheme-a .mp-list {
+    height: 286px;
+  }
+  .scheme-a.compact-list .mp-list {
+    height: auto;
+    max-height: 286px;
+  }
+  /* 方案 B：搜索框贴底，上方列表自然收放 */
+  .scheme-b .mp-list {
+    max-height: 286px;
+    min-height: 116px;
+  }
+  /* 方案 C：宽幅面板 */
+  .scheme-c .mp-list {
+    height: 268px;
+    padding: 6px 8px;
+  }
+
+  .mp-group-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--tau-ink-3);
+    letter-spacing: 0.03em;
+    padding: 8px 10px 4px;
+  }
+  .mp-group-block:first-child .mp-group-title {
+    padding-top: 3px;
+  }
+  .mp-sep {
+    height: 1px;
+    background: var(--tau-line-1);
+    margin: 5px 6px;
+  }
+
+  /* 模型选项行：还原 Menu.RadioItem 尺度 */
+  .mp-item {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-height: 34px;
+    padding: 6px 10px;
+    margin-bottom: 2px;
+    border-radius: var(--tau-radius-sm);
+    cursor: pointer;
+    text-align: left;
+    transition: background 120ms ease;
+  }
+  .mp-item:last-child { margin-bottom: 0; }
+  .mp-item[data-hl="true"] { background: var(--tau-bg-hover); }
+  .mp-item[data-selected="true"].selected-tint {
+    background: var(--tau-bg-selected);
+  }
+  .mp-item[data-hl="true"][data-selected="true"].selected-tint {
+    background: var(--tau-bg-selected);
+  }
+
+  .mp-radio {
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    border: 1.5px solid var(--tau-ink-3);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    transition: border-color 130ms ease;
+  }
+  .mp-item[data-selected="true"] .mp-radio {
+    border-color: var(--tau-accent);
+  }
+  .mp-radio-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--tau-accent);
+    transform: scale(0);
+    transition: transform 130ms var(--tau-ease-out);
+  }
+  .mp-item[data-selected="true"] .mp-radio-dot {
+    transform: scale(1);
+  }
+
+  .mp-item-body {
+    min-width: 0;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    line-height: 1.35;
+  }
+  .mp-item-label {
+    font-size: 13px;
+    color: var(--tau-ink-1);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .mp-item[data-selected="true"] .mp-item-label {
+    font-weight: 550;
+  }
+  .mp-item-sub {
+    font-size: 11px;
+    color: var(--tau-ink-3);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    margin-top: 1px;
+  }
+
+  /* 方案 C 行尾标签（服务商 / 选中勾） */
+  .mp-provider-tag {
+    font-size: 11px;
+    color: var(--tau-ink-3);
+    flex-shrink: 0;
+    margin-left: 8px;
+  }
+
+  /* 匹配字符高亮：克制陶土橙加粗，不贴荧光色块 */
+  mark.hl {
+    background: transparent;
+    color: var(--tau-accent-text);
+    font-weight: 650;
+    padding: 0;
+  }
+
+  /* 空态 */
+  .mp-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 36px 16px;
+    text-align: center;
+    color: var(--tau-ink-3);
+  }
+  .scheme-a .mp-empty,
+  .scheme-c .mp-empty {
+    height: 100%;
+    padding: 20px 16px;
+  }
+  .mp-empty-title {
+    font-size: 12.5px;
+    color: var(--tau-ink-2);
+  }
+  .mp-empty-sub {
+    font-size: 11.5px;
+    color: var(--tau-ink-3);
+  }
+  .mp-empty-btn {
+    all: unset;
+    cursor: pointer;
+    margin-top: 2px;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--tau-accent-text);
+    background: var(--tau-accent-soft);
+    transition: opacity 140ms ease;
+  }
+  .mp-empty-btn:hover { opacity: 0.85; }
+
+  /* 底部键位提示（方案 C 使用，对齐 ComposerPanelFooter） */
+  .mp-footer {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    padding: 7px 12px;
+    font-size: 11px;
+    color: var(--tau-ink-3);
+    background: var(--tau-footer-tint);
+    flex-shrink: 0;
+  }
+  .mp-hint {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 18px;
+    min-width: 18px;
+    padding: 0 5px;
+    border-radius: 5px;
+    border: 1px solid var(--tau-line-1);
+    background: var(--tau-bg-surface);
+    color: var(--tau-ink-2);
+    font: 500 10.5px/1 var(--tau-font-mono);
+  }
+
+  /* ===== 右侧说明栏 ===== */
+  .notes-card {
+    background: var(--tau-bg-surface);
+    border: 1px solid var(--tau-line-1);
+    border-radius: 18px;
+    box-shadow: var(--tau-shadow-card);
+    padding: 18px 18px 20px;
+  }
+  .notes-card h3 {
+    margin: 0 0 6px;
+    font-size: 14.5px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .notes-summary {
+    margin: 0 0 14px;
+    color: var(--tau-ink-2);
+    font-size: 12.5px;
+  }
+  .note-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .note-list li {
+    font-size: 12.5px;
+    color: var(--tau-ink-2);
+    padding-left: 14px;
+    position: relative;
+  }
+  .note-list li::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 8px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--tau-accent);
+    opacity: 0.75;
+  }
+  .note-list strong { color: var(--tau-ink-1); font-weight: 600; }
+
+  .tradeoff-box {
+    margin-top: 14px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--tau-line-1);
+    font-size: 12px;
+    color: var(--tau-ink-2);
+  }
+  .tradeoff-box strong { color: var(--tau-ink-1); }
+
+  .status-readout {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--tau-line-2);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--tau-ink-3);
+  }
+  .status-readout .val {
+    color: var(--tau-ink-1);
+    font-weight: 550;
+  }
+
+  /* ===== Section 2: 关键状态静态标本 ===== */
+  h2 {
+    margin: 44px 0 6px;
+    font-size: 16px;
+    font-weight: 650;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .section-desc {
+    margin: 0 0 18px;
+    color: var(--tau-ink-2);
+    font-size: 13px;
+  }
+
+  .specimens-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
+    gap: 18px;
+    align-items: start;
+  }
+  .specimen {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .specimen-cap {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 4px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--tau-ink-2);
+  }
+  .specimen-cap span.sub {
+    font-weight: 400;
+    color: var(--tau-ink-3);
+    font-size: 11.5px;
+  }
+  .static-popover {
+    background: var(--tau-bg-surface);
+    border: 1px solid var(--tau-line-1);
+    border-radius: var(--tau-radius-lg);
+    box-shadow: var(--tau-shadow-card);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* 重复副标题修复对比 */
+  .fix-card {
+    background: var(--tau-bg-surface);
+    border: 1px solid var(--tau-line-1);
+    border-radius: 14px;
+    padding: 14px 16px;
+    box-shadow: var(--tau-shadow-card);
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+  }
+  @media (max-width: 720px) {
+    .fix-card { grid-template-columns: 1fr; }
+  }
+  .fix-col {
+    border: 1px solid var(--tau-line-1);
+    border-radius: 12px;
+    padding: 10px;
+  }
+  .fix-col-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--tau-ink-2);
+    margin-bottom: 8px;
+    padding: 0 4px;
+  }
+  .dot-bad, .dot-good {
+    width: 7px; height: 7px; border-radius: 50%; display: inline-block;
+  }
+  .dot-bad { background: var(--tau-danger); }
+  .dot-good { background: var(--tau-ok); }
+
+  /* ===== 方案对比表 ===== */
+  .compare-wrap {
+    background: var(--tau-bg-surface);
+    border: 1px solid var(--tau-line-1);
+    border-radius: 16px;
+    box-shadow: var(--tau-shadow-card);
+    overflow-x: auto;
+  }
+  table.compare {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+  table.compare th, table.compare td {
+    padding: 11px 14px;
+    text-align: left;
+    border-bottom: 1px solid var(--tau-line-2);
+    vertical-align: top;
+  }
+  table.compare tr:last-child td { border-bottom: 0; }
+  table.compare th {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--tau-ink-2);
+    background: var(--tau-footer-tint);
+  }
+  table.compare td:first-child {
+    font-weight: 600;
+    color: var(--tau-ink-1);
+    white-space: nowrap;
+  }
+  table.compare td { color: var(--tau-ink-2); }
+</style>
+</head>
+<body>
+<main>
+  <!-- 顶部抬头 -->
+  <header class="topbar">
+    <div>
+      <h1>模型选择器支持搜索 · 交互设计稿</h1>
+      <p class="lead">基于现有桌面端对话输入区 <code>ChatInputArea</code> 与 <code>paper</code> 暖纸设计系统。下方舞台可直接打字搜索、<code>↑↓</code> 导航、<code>Enter</code> 切换、<code>Esc</code> 清空或关闭。</p>
+    </div>
+    <div class="toolbar-controls">
+      <div class="seg" role="group" aria-label="容器宽度">
+        <button type="button" id="widthCompact" aria-pressed="true">停靠栏 400px</button>
+        <button type="button" id="widthWide" aria-pressed="false">主对话 660px</button>
+      </div>
+      <div class="seg" role="group" aria-label="模型数量">
+        <button type="button" id="dataMulti" aria-pressed="true">多服务商 · 18 模型</button>
+        <button type="button" id="dataSingle" aria-pressed="false">单服务商 · 5 模型</button>
+      </div>
+      <button type="button" class="pill-btn" id="themeToggle">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        <span id="themeLabel">暖纸 · 浅色</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- 方案切换 -->
+  <div class="scheme-tabs" role="tablist" aria-label="设计方案">
+    <button type="button" class="scheme-tab" role="tab" data-scheme="a" aria-selected="true">
+      方案 A · 顶栏轻搜索 <span class="badge">推荐</span>
+    </button>
+    <button type="button" class="scheme-tab" role="tab" data-scheme="b" aria-selected="false">
+      方案 B · 底置贴手搜索 <span class="badge muted">向上展开零跳动</span>
+    </button>
+    <button type="button" class="scheme-tab" role="tab" data-scheme="c" aria-selected="false">
+      方案 C · 同宽筛选面板 <span class="badge muted">对齐 @ / $ 面板</span>
+    </button>
+  </div>
+
+  <!-- 主交互舞台 -->
+  <section class="playground">
+    <div class="stage-card">
+      <div class="stage-header">
+        <div class="quick-queries">
+          <span class="label">快捷试用：</span>
+          <button type="button" class="q-chip" data-q="">全部模型</button>
+          <button type="button" class="q-chip" data-q="flash">flash</button>
+          <button type="button" class="q-chip" data-q="gpt 6">gpt 6</button>
+          <button type="button" class="q-chip" data-q="claude">claude</button>
+          <button type="button" class="q-chip" data-q="magpie">magpie</button>
+          <button type="button" class="q-chip" data-q="llama-99">无匹配空态</button>
+        </div>
+        <button type="button" class="q-chip" id="togglePopoverBtn">收起 / 展开浮层</button>
+      </div>
+
+      <div class="chat-canvas">
+        <div class="chat-column" id="chatColumn">
+          <div class="chat-history">
+            <div class="msg-user">帮我整理这份架构文档里的核心边界</div>
+            <div class="msg-fold">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/></svg>
+              <span>思考过程</span>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+            </div>
+            <div class="msg-assistant">
+              已按模块边界拆成三层：主题与 token 契约归 <code>@tau/themes</code>，基础交互原语归 <code>@tau/ui</code>，业务壳层只在应用内装配。
+            </div>
+          </div>
+
+          <!-- 输入框外框（方案 C 面板锚定在此） -->
+          <div class="composer-box focused" id="composerBox">
+            <div class="composer-editor-placeholder">输入问题，Enter 发送，Shift+Enter 换行…</div>
+
+            <!-- 方案 C 专用挂点 -->
+            <div id="schemeCPopoverSlot"></div>
+
+            <div class="composer-toolbar">
+              <button type="button" class="tool-icon-btn" title="添加附件 / 引用 / MCP" aria-label="添加">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+              </button>
+              <button type="button" class="toolbar-chip" title="工具权限" aria-label="工具权限">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--tau-warn)" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m2 2 20 20"/><path d="M5 5a1 1 0 0 0-1 1v7c0 5 3.5 7.5 7.67 8.94a1 1 0 0 0 .67.01c2.35-.82 4.48-1.97 5.9-3.71"/><path d="M9.309 3.652A12.252 12.252 0 0 0 11.24 2.28a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1v7a9.784 9.784 0 0 1-.08 1.264"/></svg>
+                <svg class="caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+
+              <span class="spacer"></span>
+
+              <div class="usage-ring" title="上下文用量 24%">
+                <svg width="16" height="16" viewBox="0 0 20 20">
+                  <circle cx="10" cy="10" r="7.5" fill="none" stroke="var(--tau-line-1)" stroke-width="2.2"/>
+                  <circle cx="10" cy="10" r="7.5" fill="none" stroke="var(--tau-ink-3)" stroke-width="2.2" stroke-dasharray="11.3 47.1" transform="rotate(-90 10 10)" stroke-linecap="round"/>
+                </svg>
+              </div>
+
+              <!-- 模型触发按钮 + 方案 A/B 浮层锚点 -->
+              <div class="model-popover-anchor" id="modelAnchor">
+                <div id="schemeABPopoverSlot"></div>
+                <button type="button" class="toolbar-chip compact-model" id="modelTrigger" aria-haspopup="listbox" aria-expanded="true">
+                  <span class="chip-text" id="currentModelLabel">贾维斯-gpt-6-astra</span>
+                  <svg class="caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+                </button>
+              </div>
+
+              <button type="button" class="toolbar-chip" title="思考强度">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--tau-ink-2)" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/></svg>
+                <span class="chip-text regular" id="thinkingShort">中等</span>
+                <svg class="caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+
+              <button type="button" class="send-btn" aria-label="发送">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 右侧设计说明 -->
+    <aside class="notes-card" id="notesPanel"></aside>
+  </section>
+
+  <!-- Section 2: 关键状态静态标本 -->
+  <h2>关键状态一览（以方案 A 为例）</h2>
+  <p class="section-desc">不用打字即可直接审阅四个典型视觉状态：默认态、多词过滤命中态、无匹配空态，以及顺手发现的副标题重复问题修复。</p>
+
+  <section class="specimens-grid">
+    <!-- 状态 1：默认展开 -->
+    <div class="specimen">
+      <div class="specimen-cap"><span>1. 默认展开</span><span class="sub">打开即聚焦搜索框</span></div>
+      <div class="static-popover">
+        <div class="mp-search-wrap top">
+          <svg class="mp-search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <span style="color: var(--tau-ink-3); font-size: 13px;">搜索模型或服务商…</span>
+        </div>
+        <div class="mp-list" style="height: 244px;">
+          <div class="mp-group-block">
+            <div class="mp-group-title">MAGPIE</div>
+            <div class="mp-item" data-selected="true" data-hl="true">
+              <span class="mp-radio"><span class="mp-radio-dot"></span></span>
+              <span class="mp-item-body">
+                <span class="mp-item-label">贾维斯-gpt-6-astra</span>
+                <span class="mp-item-sub">gpt-6-astra</span>
+              </span>
+            </div>
+            <div class="mp-item">
+              <span class="mp-radio"><span class="mp-radio-dot"></span></span>
+              <span class="mp-item-body">
+                <span class="mp-item-label">贾维斯-gpt-6.1-sol</span>
+                <span class="mp-item-sub">gpt-6.1-sol</span>
+              </span>
+            </div>
+            <div class="mp-item">
+              <span class="mp-radio"><span class="mp-radio-dot"></span></span>
+              <span class="mp-item-body">
+                <span class="mp-item-label">DeepSeek V4.1 Flash</span>
+                <span class="mp-item-sub">deepseek-v4.1-flash</span>
+              </span>
+            </div>
+          </div>
+          <div class="mp-sep"></div>
+          <div class="mp-group-block">
+            <div class="mp-group-title">Anthropic</div>
+            <div class="mp-item">
+              <span class="mp-radio"><span class="mp-radio-dot"></span></span>
+              <span class="mp-item-body">
+                <span class="mp-item-label">Claude Sonnet 4.6</span>
+                <span class="mp-item-sub">claude-sonnet-4-6</span>
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 状态 2：搜索命中 -->
+    <div class="specimen">
+      <div class="specimen-cap"><span>2. 多词过滤命中</span><span class="sub">首项自动预高亮 · Enter 直达</span></div>
+      <div class="static-popover">
+        <div class="mp-search-wrap top">
+          <svg class="mp-search-icon" style="color: var(--tau-accent-text)" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <span style="flex:1; font-size: 13px; color: var(--tau-ink-1);">flash</span>
+          <span class="mp-count">2</span>
+          <span class="mp-clear-btn" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </span>
+        </div>
+        <div class="mp-list" style="height: 244px;">
+          <div class="mp-group-block">
+            <div class="mp-group-title">MAGPIE</div>
+            <div class="mp-item" data-hl="true">
+              <span class="mp-radio"><span class="mp-radio-dot"></span></span>
+              <span class="mp-item-body">
+                <span class="mp-item-label">DeepSeek V4.1 <mark class="hl">Flash</mark></span>
+                <span class="mp-item-sub">deepseek-v4.1-<mark class="hl">flash</mark></span>
+              </span>
+            </div>
+          </div>
+          <div class="mp-sep"></div>
+          <div class="mp-group-block">
+            <div class="mp-group-title">Google</div>
+            <div class="mp-item">
+              <span class="mp-radio"><span class="mp-radio-dot"></span></span>
+              <span class="mp-item-body">
+                <span class="mp-item-label">Gemini 3 <mark class="hl">Flash</mark></span>
+                <span class="mp-item-sub">gemini-3-<mark class="hl">flash</mark>-preview</span>
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 状态 3：无匹配空态 -->
+    <div class="specimen">
+      <div class="specimen-cap"><span>3. 无匹配空态</span><span class="sub">保持高度稳定 + 一键清空</span></div>
+      <div class="static-popover">
+        <div class="mp-search-wrap top">
+          <svg class="mp-search-icon" style="color: var(--tau-accent-text)" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <span style="flex:1; font-size: 13px; color: var(--tau-ink-1);">llama-99</span>
+          <span class="mp-count">0</span>
+          <span class="mp-clear-btn" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </span>
+        </div>
+        <div class="mp-list" style="height: 244px;">
+          <div class="mp-empty" style="height: 100%;">
+            <div class="mp-empty-title">没有找到「llama-99」</div>
+            <div class="mp-empty-sub">可尝试按模型名、模型 ID 或服务商搜索</div>
+            <span class="mp-empty-btn">清空搜索</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 顺手发现的数据展示细节 -->
+  <h2>顺手发现的细节：副标题重复显示</h2>
+  <p class="section-desc">核对 <code>useChatModelConfig.ts</code> 时发现当前第 63 行把 <code>description</code> 写成了 <code>model.name</code>，导致截图里主副两行完全一样；改为显示 <code>model.id</code>（当与显示名不同时）后，既消除重复，又让按模型 ID 搜索所见即所得。</p>
+
+  <section class="fix-card">
+    <div class="fix-col">
+      <div class="fix-col-head"><span class="dot-bad"></span>现状（主副两行重复）</div>
+      <div class="mp-item" data-selected="true" data-hl="true">
+        <span class="mp-radio"><span class="mp-radio-dot"></span></span>
+        <span class="mp-item-body">
+          <span class="mp-item-label">贾维斯-gpt-6-astra</span>
+          <span class="mp-item-sub">贾维斯-gpt-6-astra</span>
+        </span>
+      </div>
+      <div class="mp-item">
+        <span class="mp-radio"><span class="mp-radio-dot"></span></span>
+        <span class="mp-item-body">
+          <span class="mp-item-label">DeepSeek V4.1 Flash</span>
+          <span class="mp-item-sub">DeepSeek V4.1 Flash</span>
+        </span>
+      </div>
+    </div>
+    <div class="fix-col">
+      <div class="fix-col-head"><span class="dot-good"></span>建议修正（副标题显示真实 model.id，一致时单行）</div>
+      <div class="mp-item" data-selected="true" data-hl="true">
+        <span class="mp-radio"><span class="mp-radio-dot"></span></span>
+        <span class="mp-item-body">
+          <span class="mp-item-label">贾维斯-gpt-6-astra</span>
+          <span class="mp-item-sub">gpt-6-astra</span>
+        </span>
+      </div>
+      <div class="mp-item">
+        <span class="mp-radio"><span class="mp-radio-dot"></span></span>
+        <span class="mp-item-body">
+          <span class="mp-item-label">DeepSeek V4.1 Flash</span>
+          <span class="mp-item-sub">deepseek-v4.1-flash</span>
+        </span>
+      </div>
+    </div>
+  </section>
+
+  <!-- 方案对比 -->
+  <h2>三方案对比与待确认项</h2>
+  <p class="section-desc">按改动成本、向上展开手感与多服务商扩展性对比；拍板后即可按选定方案直接落代码。</p>
+
+  <div class="compare-wrap">
+    <table class="compare">
+      <thead>
+        <tr>
+          <th>维度</th>
+          <th>方案 A · 顶栏轻搜索（推荐）</th>
+          <th>方案 B · 底置贴手搜索</th>
+          <th>方案 C · 同宽筛选面板</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>视觉气质</td>
+          <td>延续现有 <code>Menu</code> 弹出卡片感，只在顶部增加无框纸面搜索栏，最克制轻量</td>
+          <td>结构与 A 一致，但搜索栏贴底靠近触发器，阅读路径从下往上</td>
+          <td>复用 <code>ComposerPanel</code>，与 <code>+</code> / <code>@</code> / <code>$</code> 面板统一家族</td>
+        </tr>
+        <tr>
+          <td>向上展开防跳动</td>
+          <td>列表区固定舒适高度（286px），过滤时搜索框位置不动</td>
+          <td>搜索框天然锚定在底部触发器正上方，上方列表可随结果自然收缩</td>
+          <td>列表区固定高度 + 底部键位提示条，全程稳态</td>
+        </tr>
+        <tr>
+          <td>长模型名与多服务商</td>
+          <td>宽 288px（略宽于现 260px），支持按服务商名直接搜</td>
+          <td>宽 288px，同样支持按服务商名直接搜</td>
+          <td>与输入框同宽（400–660px），长模型名不截断 + 服务商筛选 Chips</td>
+        </tr>
+        <tr>
+          <td>键盘体验</td>
+          <td colspan="3">打开自动聚焦搜索框 · 多词空格分词匹配（名称 / ID / 服务商）· <code>↑↓</code> 移动高亮 · <code>Enter</code> 选中并关闭 · <code>Esc</code> 有词先清空、无词关闭并还焦触发器</td>
+        </tr>
+        <tr>
+          <td>实现复杂度</td>
+          <td>低 · 抽轻量 <code>ModelPickerPopover</code> 复用 <code>useAnchoredPosition</code> + <code>useLayerDismiss</code></td>
+          <td>低 · 与方案 A 同组件，仅布局顺序相反</td>
+          <td>中 · 复用 <code>ComposerPanel</code> 并在多服务商时渲染 provider chips</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</main>
+
+<script>
+(() => {
+  const MULTI_GROUPS = [
+    {
+      key: "magpie",
+      label: "MAGPIE",
+      children: [
+        { key: "magpie::gpt-6-astra", label: "贾维斯-gpt-6-astra", id: "gpt-6-astra" },
+        { key: "magpie::gpt-6.1-sol", label: "贾维斯-gpt-6.1-sol", id: "gpt-6.1-sol" },
+        { key: "magpie::gpt-6.3-astra", label: "贾维斯-gpt-6.3-astra", id: "gpt-6.3-astra" },
+        { key: "magpie::deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash", id: "deepseek-v4.1-flash" },
+        { key: "magpie::deepseek-v4.1-reasoner", label: "DeepSeek V4.1 Reasoner", id: "deepseek-v4.1-reasoner" }
+      ]
+    },
+    {
+      key: "anthropic",
+      label: "Anthropic",
+      children: [
+        { key: "anthropic::claude-opus-4-6", label: "Claude Opus 4.6", id: "claude-opus-4-6" },
+        { key: "anthropic::claude-sonnet-4-6", label: "Claude Sonnet 4.6", id: "claude-sonnet-4-6" },
+        { key: "anthropic::claude-haiku-4-5", label: "Claude Haiku 4.5", id: "claude-haiku-4-5" }
+      ]
+    },
+    {
+      key: "openai",
+      label: "OpenAI",
+      children: [
+        { key: "openai::gpt-5.4", label: "GPT-5.4", id: "gpt-5.4" },
+        { key: "openai::gpt-5.4-mini", label: "GPT-5.4 Mini", id: "gpt-5.4-mini" },
+        { key: "openai::o4-mini", label: "o4-mini", id: "o4-mini" }
+      ]
+    },
+    {
+      key: "google",
+      label: "Google",
+      children: [
+        { key: "google::gemini-3-pro", label: "Gemini 3 Pro", id: "gemini-3-pro" },
+        { key: "google::gemini-3-flash-preview", label: "Gemini 3 Flash", id: "gemini-3-flash-preview" }
+      ]
+    },
+    {
+      key: "openrouter",
+      label: "OpenRouter",
+      children: [
+        { key: "openrouter::qwen/qwen3-coder-480b", label: "Qwen3 Coder 480B", id: "qwen/qwen3-coder-480b" },
+        { key: "openrouter::moonshot/kimi-k2.5", label: "Kimi K2.5", id: "moonshot/kimi-k2.5" },
+        { key: "openrouter::zhipu/glm-5-plus", label: "GLM-5 Plus", id: "zhipu/glm-5-plus" },
+        { key: "openrouter::meta/llama-4-maverick", label: "Llama 4 Maverick", id: "meta/llama-4-maverick" },
+        { key: "openrouter::mistral/codestral-latest", label: "Codestral Latest", id: "mistral/codestral-latest" }
+      ]
+    }
+  ];
+
+  const SINGLE_GROUPS = [MULTI_GROUPS[0]];
+
+  const SCHEME_NOTES = {
+    a: {
+      title: "方案 A · 顶栏轻搜索",
+      badge: "推荐",
+      summary: "最小视觉扰动地把现有模型菜单升级为可搜索弹层：顶栏无框纸面搜索 + 保留圆点单选与服务商分组。",
+      points: [
+        "<strong>零「框中框」凹槽：</strong>搜索框与浮层同为 <code>--tau-bg-surface</code> 纸底，仅靠底部一条 <code>--tau-line-2</code> 细线分隔，契合暖纸语言。",
+        "<strong>防跳动固定高度：</strong>向上展开时列表保持稳定高度（多模型固定 286px），过滤结果变少时搜索框绝不向下塌陷。",
+        "<strong>多词联合匹配：</strong>空格分词，同时匹配模型显示名、模型 ID 与服务商名（如输 <code>gpt 6</code> 或 <code>magpie flash</code>）。",
+        "<strong>两段式 Esc + 回车直达：</strong>输入时首项自动预高亮，<code>Enter</code> 直接切换并关闭；<code>Esc</code> 先清词，再按关闭并还焦。"
+      ],
+      tradeoff: "<strong>权衡：</strong>与现有思考强度/权限菜单视觉最统一、学习成本为零；宽 288px 下极长模型 ID 仍可能省略号截断。"
+    },
+    b: {
+      title: "方案 B · 底置贴手搜索",
+      badge: "向上展开优化",
+      summary: "顺应「触发器在底部、菜单向上展开」的几何方向，把搜索栏放在浮层最底部，紧贴点击位置。",
+      points: [
+        "<strong>零视线与鼠标跳跃：</strong>点完底部模型按钮后，搜索框就在按钮正上方，视线无需抬到浮层顶部。",
+        "<strong>天然防跳动：</strong>锚点在底部，列表在搜索框上方随结果数量自然收缩，搜索输入框位置始终纹丝不动。",
+        "<strong>列表同样支持键鼠联动：</strong><code>↑/↓</code> 在上方结果中移动高亮，<code>Enter</code> 立即选中关闭。"
+      ],
+      tradeoff: "<strong>权衡：</strong>搜索栏在列表下方比传统顶栏稍反直觉（类似 Raycast 底部输入 / 手机上拉搜索），初次见面需要一秒适应。"
+    },
+    c: {
+      title: "方案 C · 同宽筛选面板",
+      badge: "对齐 @ / $ 面板",
+      summary: "与对话输入区的 <code>+</code> / <code>@</code> / <code>$</code> 浮层共用 <code>ComposerPanel</code> 家族语言：贴输入框上沿同宽展开，带服务商 Chips 与键位脚条。",
+      points: [
+        "<strong>长模型名从容展示：</strong>面板随输入区宽度展开（400–660px），带路径前缀的模型 ID（如 OpenRouter）一目了然。",
+        "<strong>服务商快捷 Chips：</strong>超过 1 个服务商时展示一行可横向滚动的 Chips，一键收敛到某家服务商再搜索。",
+        "<strong>键位提示常驻：</strong>底部淡纸色脚条复用 <code>ComposerPanelFooter</code>，清晰传达 <code>↑↓</code> / <code>Enter</code> / <code>Esc</code>。"
+      ],
+      tradeoff: "<strong>权衡：</strong>信息承载力最强、最适合配置了几十个模型的重度用户；视觉体量比轻量菜单略重一档。"
+    }
+  };
+
+  const state = {
+    scheme: "a",
+    open: true,
+    wide: false,
+    dataset: "multi",
+    query: "",
+    providerFilter: "all",
+    selectedKey: "magpie::gpt-6-astra",
+    hlIndex: 0
+  };
+
+  const chatColumn = document.getElementById("chatColumn");
+  const modelTrigger = document.getElementById("modelTrigger");
+  const currentModelLabel = document.getElementById("currentModelLabel");
+  const thinkingShort = document.getElementById("thinkingShort");
+  const slotAB = document.getElementById("schemeABPopoverSlot");
+  const slotC = document.getElementById("schemeCPopoverSlot");
+  const notesPanel = document.getElementById("notesPanel");
+
+  function getGroups() {
+    return state.dataset === "multi" ? MULTI_GROUPS : SINGLE_GROUPS;
+  }
+
+  function findModelByKey(key) {
+    for (const g of MULTI_GROUPS) {
+      for (const m of g.children) {
+        if (m.key === key) return { group: g, model: m };
+      }
+    }
+    return null;
+  }
+
+  function escapeHtml(str) {
+    return str.replace(/[&<>"']/g, ch => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    })[ch]);
+  }
+
+  function tokenize(q) {
+    return q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  }
+
+  function highlightText(text, tokens) {
+    if (!tokens.length) return escapeHtml(text);
+    const escaped = tokens.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    const re = new RegExp(`(${escaped.join("|")})`, "ig");
+    return escapeHtml(text).replace(re, '<mark class="hl">$1</mark>');
+  }
+
+  function getFiltered() {
+    const groups = getGroups();
+    const tokens = tokenize(state.query);
+    const activeProvider = state.scheme === "c" ? state.providerFilter : "all";
+    const filteredGroups = [];
+    const flatItems = [];
+
+    for (const g of groups) {
+      if (activeProvider !== "all" && g.key !== activeProvider) continue;
+      const matched = g.children.filter(m => {
+        if (!tokens.length) return true;
+        const haystack = `${g.label} ${m.label} ${m.id}`.toLowerCase();
+        return tokens.every(tok => haystack.includes(tok));
+      });
+      if (matched.length) {
+        const startIndex = flatItems.length;
+        matched.forEach((m, i) => {
+          flatItems.push({ group: g, model: m, flatIndex: startIndex + i });
+        });
+        filteredGroups.push({ group: g, items: matched, startIndex });
+      }
+    }
+
+    const totalCount = groups.reduce((acc, g) => acc + g.children.length, 0);
+    return { filteredGroups, flatItems, totalCount, tokens };
+  }
+
+  function renderNotes() {
+    const info = SCHEME_NOTES[state.scheme];
+    const current = findModelByKey(state.selectedKey);
+    const { flatItems, totalCount } = getFiltered();
+    notesPanel.innerHTML = `
+      <h3>${info.title} <span class="badge ${state.scheme === "a" ? "" : "muted"}">${info.badge}</span></h3>
+      <p class="notes-summary">${info.summary}</p>
+      <ul class="note-list">
+        ${info.points.map(p => `<li>${p}</li>`).join("")}
+      </ul>
+      <div class="tradeoff-box">${info.tradeoff}</div>
+      <div class="status-readout">
+        <div>当前已选：<span class="val">${current ? `${escapeHtml(current.model.label)}（${escapeHtml(current.group.label)}）` : "-"}</span></div>
+        <div>匹配结果：<span class="val">${flatItems.length} / ${totalCount}</span>${state.query.trim() ? ` · 关键词「${escapeHtml(state.query.trim())}」` : ""}</div>
+      </div>
+    `;
+  }
+
+  function buildSearchBar(posClass, flatCount, totalCount) {
+    const hasQuery = state.query.length > 0;
+    return `
+      <div class="mp-search-wrap ${posClass}">
+        <svg class="mp-search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <input
+          type="text"
+          class="mp-search-input"
+          id="mpSearchInput"
+          value="${escapeHtml(state.query)}"
+          placeholder="搜索模型或服务商…"
+          autocomplete="off"
+          spellcheck="false"
+          aria-label="搜索模型"
+        />
+        ${hasQuery ? `<span class="mp-count">${flatCount}</span>` : ""}
+        ${hasQuery ? `
+          <button type="button" class="mp-clear-btn" id="mpClearBtn" aria-label="清空搜索" title="清空 (Esc)">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        ` : ""}
+      </div>
+    `;
+  }
+
+  function buildProviderChips() {
+    const groups = getGroups();
+    if (state.scheme !== "c" || groups.length <= 1) return "";
+    return `
+      <div class="mp-provider-chips" role="group" aria-label="按服务商筛选">
+        <button type="button" class="p-chip" data-provider="all" aria-pressed="${state.providerFilter === "all"}">全部</button>
+        ${groups.map(g => `
+          <button type="button" class="p-chip" data-provider="${escapeHtml(g.key)}" aria-pressed="${state.providerFilter === g.key}">${escapeHtml(g.label)}</button>
+        `).join("")}
+      </div>
+    `;
+  }
+
+  function buildListHtml(filteredGroups, flatItems, tokens) {
+    if (!flatItems.length) {
+      return `
+        <div class="mp-list tau-scroll" id="mpList" role="listbox">
+          <div class="mp-empty">
+            <div class="mp-empty-title">没有找到「${escapeHtml(state.query.trim())}」</div>
+            <div class="mp-empty-sub">可尝试按模型名、模型 ID 或服务商搜索</div>
+            <button type="button" class="mp-empty-btn" id="mpEmptyReset">清空搜索</button>
+          </div>
+        </div>
+      `;
+    }
+
+    const html = filteredGroups.map((fg, gIdx) => {
+      const sep = gIdx > 0 ? `<div class="mp-sep"></div>` : "";
+      const itemsHtml = fg.items.map((m, idx) => {
+        const flatIdx = fg.startIndex + idx;
+        const selected = m.key === state.selectedKey;
+        const hl = flatIdx === state.hlIndex;
+        const showSub = m.id && m.id !== m.label;
+        return `
+          <div
+            class="mp-item"
+            role="option"
+            data-flat-idx="${flatIdx}"
+            data-key="${escapeHtml(m.key)}"
+            data-selected="${selected}"
+            data-hl="${hl}"
+            aria-selected="${selected}"
+          >
+            <span class="mp-radio"><span class="mp-radio-dot"></span></span>
+            <span class="mp-item-body">
+              <span class="mp-item-label">${highlightText(m.label, tokens)}</span>
+              ${showSub ? `<span class="mp-item-sub">${highlightText(m.id, tokens)}</span>` : ""}
+            </span>
+            ${state.scheme === "c" && state.providerFilter === "all" && state.query.trim() ? `<span class="mp-provider-tag">${highlightText(fg.group.label, tokens)}</span>` : ""}
+          </div>
+        `;
+      }).join("");
+
+      return `
+        ${sep}
+        <div class="mp-group-block">
+          <div class="mp-group-title">${highlightText(fg.group.label, tokens)}</div>
+          ${itemsHtml}
+        </div>
+      `;
+    }).join("");
+
+    return `<div class="mp-list tau-scroll" id="mpList" role="listbox">${html}</div>`;
+  }
+
+  function renderPopover(preserveInputFocus = false) {
+    const activeEl = document.activeElement;
+    const wasInputFocused = preserveInputFocus && activeEl && activeEl.id === "mpSearchInput";
+    const selStart = wasInputFocused ? activeEl.selectionStart : null;
+    const selEnd = wasInputFocused ? activeEl.selectionEnd : null;
+
+    const { filteredGroups, flatItems, totalCount, tokens } = getFiltered();
+    if (flatItems.length === 0) {
+      state.hlIndex = -1;
+    } else if (state.hlIndex < 0 || state.hlIndex >= flatItems.length) {
+      const selIdx = flatItems.findIndex(x => x.model.key === state.selectedKey);
+      state.hlIndex = state.query.trim() ? 0 : (selIdx >= 0 ? selIdx : 0);
+    }
+
+    const compactListClass = state.scheme === "a" && totalCount <= 6 ? "compact-list" : "";
+    let inner = "";
+    if (state.scheme === "a") {
+      inner = buildSearchBar("top", flatItems.length, totalCount) + buildListHtml(filteredGroups, flatItems, tokens);
+    } else if (state.scheme === "b") {
+      inner = buildListHtml(filteredGroups, flatItems, tokens) + buildSearchBar("bottom", flatItems.length, totalCount);
+    } else {
+      inner =
+        buildSearchBar("top", flatItems.length, totalCount) +
+        buildProviderChips() +
+        buildListHtml(filteredGroups, flatItems, tokens) +
+        `
+          <div class="mp-footer">
+            <span class="mp-hint"><span class="kbd">↑↓</span> 选择</span>
+            <span class="mp-hint"><span class="kbd">Enter</span> 切换模型</span>
+            <span class="mp-hint"><span class="kbd">Esc</span> ${state.query ? "清空搜索" : "关闭"}</span>
+          </div>
+        `;
+    }
+
+    const popoverMarkup = `
+      <div class="model-popover scheme-${state.scheme} ${compactListClass}" id="modelPopover" data-open="${state.open}">
+        ${inner}
+      </div>
+    `;
+
+    if (state.scheme === "c") {
+      slotAB.innerHTML = "";
+      slotC.innerHTML = popoverMarkup;
+    } else {
+      slotC.innerHTML = "";
+      slotAB.innerHTML = popoverMarkup;
+    }
+
+    modelTrigger.setAttribute("aria-expanded", String(state.open));
+    const current = findModelByKey(state.selectedKey);
+    if (current) {
+      currentModelLabel.textContent = current.model.label;
+      modelTrigger.title = current.model.label;
+    }
+
+    bindPopoverEvents(flatItems);
+    renderNotes();
+
+    if (wasInputFocused) {
+      const inp = document.getElementById("mpSearchInput");
+      if (inp) {
+        inp.focus({ preventScroll: true });
+        if (selStart !== null && selEnd !== null) {
+          inp.setSelectionRange(selStart, selEnd);
+        }
+      }
+    }
+  }
+
+  function focusSearchInput() {
+    requestAnimationFrame(() => {
+      const inp = document.getElementById("mpSearchInput");
+      if (inp && state.open) inp.focus({ preventScroll: true });
+    });
+  }
+
+  function scrollHighlightedIntoView() {
+    const el = document.querySelector(`.mp-item[data-flat-idx="${state.hlIndex}"]`);
+    if (el) el.scrollIntoView({ block: "nearest" });
+  }
+
+  function selectByFlatIndex(idx, flatItems) {
+    const target = flatItems[idx];
+    if (!target) return;
+    state.selectedKey = target.model.key;
+    state.open = false;
+    state.query = "";
+    state.providerFilter = "all";
+    renderPopover(false);
+    modelTrigger.focus();
+  }
+
+  function bindPopoverEvents(flatItems) {
+    const input = document.getElementById("mpSearchInput");
+    const clearBtn = document.getElementById("mpClearBtn");
+    const emptyReset = document.getElementById("mpEmptyReset");
+    const popover = document.getElementById("modelPopover");
+
+    if (input) {
+      input.addEventListener("input", e => {
+        state.query = e.target.value;
+        state.hlIndex = 0;
+        renderPopover(true);
+      });
+
+      input.addEventListener("keydown", e => {
+        if (e.isComposing) return;
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          if (flatItems.length) {
+            state.hlIndex = (state.hlIndex + 1) % flatItems.length;
+            updateHighlightOnly();
+          }
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          if (flatItems.length) {
+            state.hlIndex = (state.hlIndex - 1 + flatItems.length) % flatItems.length;
+            updateHighlightOnly();
+          }
+        } else if (e.key === "Enter") {
+          e.preventDefault();
+          if (state.hlIndex >= 0 && flatItems[state.hlIndex]) {
+            selectByFlatIndex(state.hlIndex, flatItems);
+          }
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          if (state.query) {
+            state.query = "";
+            state.hlIndex = 0;
+            renderPopover(true);
+          } else {
+            state.open = false;
+            renderPopover(false);
+            modelTrigger.focus();
+          }
+        }
+      });
+    }
+
+    if (clearBtn) {
+      clearBtn.addEventListener("click", () => {
+        state.query = "";
+        state.hlIndex = 0;
+        renderPopover(false);
+        focusSearchInput();
+      });
+    }
+
+    if (emptyReset) {
+      emptyReset.addEventListener("click", () => {
+        state.query = "";
+        state.providerFilter = "all";
+        state.hlIndex = 0;
+        renderPopover(false);
+        focusSearchInput();
+      });
+    }
+
+    if (popover) {
+      popover.querySelectorAll(".p-chip").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.providerFilter = btn.dataset.provider;
+          state.hlIndex = 0;
+          renderPopover(false);
+          focusSearchInput();
+        });
+      });
+
+      popover.querySelectorAll(".mp-item").forEach(row => {
+        row.addEventListener("pointerenter", () => {
+          const idx = Number(row.dataset.flatIdx);
+          if (idx !== state.hlIndex) {
+            state.hlIndex = idx;
+            updateHighlightOnly(false);
+          }
+        });
+        row.addEventListener("click", () => {
+          selectByFlatIndex(Number(row.dataset.flatIdx), flatItems);
+        });
+      });
+    }
+  }
+
+  function updateHighlightOnly(scroll = true) {
+    document.querySelectorAll("#modelPopover .mp-item").forEach(el => {
+      el.setAttribute("data-hl", String(Number(el.dataset.flatIdx) === state.hlIndex));
+    });
+    if (scroll) scrollHighlightedIntoView();
+  }
+
+  // ===== 全局控件绑定 =====
+  modelTrigger.addEventListener("click", () => {
+    state.open = !state.open;
+    if (state.open) {
+      state.query = "";
+      const { flatItems } = getFiltered();
+      const selIdx = flatItems.findIndex(x => x.model.key === state.selectedKey);
+      state.hlIndex = selIdx >= 0 ? selIdx : 0;
+    }
+    renderPopover(false);
+    if (state.open) focusSearchInput();
+  });
+
+  document.getElementById("togglePopoverBtn").addEventListener("click", () => {
+    modelTrigger.click();
+  });
+
+  document.querySelectorAll(".scheme-tab").forEach(tab => {
+    tab.addEventListener("click", () => {
+      state.scheme = tab.dataset.scheme;
+      state.open = true;
+      state.providerFilter = "all";
+      document.querySelectorAll(".scheme-tab").forEach(t =>
+        t.setAttribute("aria-selected", String(t === tab))
+      );
+      renderPopover(false);
+      focusSearchInput();
+    });
+  });
+
+  document.querySelectorAll(".q-chip[data-q]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.open = true;
+      state.query = btn.dataset.q;
+      state.hlIndex = 0;
+      renderPopover(false);
+      focusSearchInput();
+    });
+  });
+
+  const widthCompact = document.getElementById("widthCompact");
+  const widthWide = document.getElementById("widthWide");
+  function syncWidth() {
+    chatColumn.classList.toggle("wide", state.wide);
+    modelTrigger.classList.toggle("compact-model", !state.wide);
+    thinkingShort.textContent = state.wide ? "中等思考" : "中等";
+    widthCompact.setAttribute("aria-pressed", String(!state.wide));
+    widthWide.setAttribute("aria-pressed", String(state.wide));
+  }
+  widthCompact.addEventListener("click", () => { state.wide = false; syncWidth(); });
+  widthWide.addEventListener("click", () => { state.wide = true; syncWidth(); });
+
+  const dataMulti = document.getElementById("dataMulti");
+  const dataSingle = document.getElementById("dataSingle");
+  function syncDataset() {
+    dataMulti.setAttribute("aria-pressed", String(state.dataset === "multi"));
+    dataSingle.setAttribute("aria-pressed", String(state.dataset === "single"));
+    state.providerFilter = "all";
+    if (state.dataset === "single" && !state.selectedKey.startsWith("magpie::")) {
+      state.selectedKey = "magpie::gpt-6-astra";
+    }
+    state.hlIndex = 0;
+    renderPopover(false);
+  }
+  dataMulti.addEventListener("click", () => { state.dataset = "multi"; syncDataset(); });
+  dataSingle.addEventListener("click", () => { state.dataset = "single"; syncDataset(); });
+
+  const themeToggle = document.getElementById("themeToggle");
+  const themeLabel = document.getElementById("themeLabel");
+  themeToggle.addEventListener("click", () => {
+    const html = document.documentElement;
+    const isDark = html.getAttribute("data-mode") === "dark";
+    html.setAttribute("data-mode", isDark ? "light" : "dark");
+    themeLabel.textContent = isDark ? "暖纸 · 浅色" : "暖纸 · 深色";
+  });
+
+  // 初始渲染
+  syncWidth();
+  renderPopover(false);
+})();
+</script>
+</body>
+</html>

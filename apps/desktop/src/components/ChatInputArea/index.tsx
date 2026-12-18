@@ -51,6 +51,7 @@ import {
   type ChatAttachment,
 } from "./attachments";
 import { useComposerI18n } from "./i18n";
+import { ModelPickerPopover, type ChatModelGroup } from "./ModelPickerPopover";
 import { McpQuickPanel } from "@/features/mcp/components/McpQuickPanel";
 import { contentLinkExtension, skillRefExtension } from "@/editor-extensions";
 import { SkillPickerPanel } from "@/editor-extensions/skill-ref/SkillPickerPanel";
@@ -74,12 +75,7 @@ let chatInputKit: EditorKit | null = null;
 const getChatInputKit = () =>
   (chatInputKit ??= createDesktopKit([contentLinkExtension, skillRefExtension]));
 
-/** 模型菜单：按服务商分组（组头 = 服务商，项 key = `${providerId}::${modelName}`） */
-export interface ChatModelGroup {
-  key: string;
-  label: string;
-  children?: Array<{ key: string; label: string; description?: string }>;
-}
+export type { ChatModelGroup, ChatModelOption } from "./ModelPickerPopover";
 
 interface ChatInputAreaProps {
   className?: string;
@@ -538,47 +534,14 @@ const ChatInputArea = forwardRef<ChatInputAreaHandle, ChatInputAreaProps>(
 
     const modelMenu =
       modelGroups.length > 0 && onModelSelect ? (
-        <Menu
-          align="end"
-          className="w-[260px]"
-          trigger={
-            <ToolbarChip
-              disabled={sendLoading}
-              title={currentModelName ?? t("model.select")}
-              className={compact ? "max-w-[120px] shrink" : "max-w-[200px] shrink"}
-            >
-              <span className="min-w-0 truncate font-medium">
-                {currentModelName ?? t("model.select")}
-              </span>
-              <ChipCaret />
-            </ToolbarChip>
-          }
-        >
-          <Menu.RadioGroup value={currentModelKey} onValueChange={key => onModelSelect({ key })}>
-            {modelGroups.map((group, index) => (
-              <div key={group.key}>
-                {index > 0 && <Menu.Separator />}
-                <Menu.Group>{group.label}</Menu.Group>
-                {(group.children ?? []).map(model => (
-                  <Menu.RadioItem
-                    key={model.key}
-                    value={model.key}
-                    className={model.description ? "h-auto min-h-[34px] py-1.5" : undefined}
-                  >
-                    <span className="flex min-w-0 flex-col">
-                      <span className="truncate">{model.label}</span>
-                      {model.description && (
-                        <span className="text-tau-tiny text-ink-3 truncate">
-                          {model.description}
-                        </span>
-                      )}
-                    </span>
-                  </Menu.RadioItem>
-                ))}
-              </div>
-            ))}
-          </Menu.RadioGroup>
-        </Menu>
+        <ModelPickerPopover
+          modelGroups={modelGroups}
+          currentModelKey={currentModelKey}
+          currentModelName={currentModelName}
+          onModelSelect={onModelSelect}
+          disabled={sendLoading}
+          compact={compact}
+        />
       ) : null;
 
     const thinkingMenu = showThinkingLevelControl ? (

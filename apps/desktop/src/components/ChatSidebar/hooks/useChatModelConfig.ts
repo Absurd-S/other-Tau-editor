@@ -51,7 +51,7 @@ export function useChatModelConfig() {
   // 聊天上传以 pi 为准：文本、图片与文件；文件由模型用 read 工具读取
   const supportImage = chatModelConfig?.input.includes("image") ?? false;
 
-  // 模型选择菜单：按服务商分组（纯数据，由输入区用 @tau/ui Menu 渲染）
+  // 模型选择菜单：按服务商分组（纯数据，由输入区渲染可搜索模型选择器）
   const modelGroups = useMemo(
     () =>
       llmConfigs.map(provider => ({
@@ -60,7 +60,7 @@ export function useChatModelConfig() {
         children: (provider.models ?? []).map(model => ({
           key: `${provider.id}::${model.id}`,
           label: model.name ?? model.id,
-          description: model.name && model.name !== model.id ? model.name : undefined,
+          description: model.name && model.name !== model.id ? model.id : undefined,
         })),
       })),
     [llmConfigs]
