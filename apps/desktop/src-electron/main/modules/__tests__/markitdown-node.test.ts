@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import AdmZip from "adm-zip";
 import { promises as fs } from "fs";
 import os from "os";
@@ -10,6 +10,9 @@ import {
   type LlmComplete,
 } from "../markitdown-node";
 import { must } from "../../test-support";
+import { extractPdfInWorker } from "../pdf-extract-client";
+
+vi.mock("../pdf-extract-client", () => ({ extractPdfInWorker: vi.fn() }));
 
 let tempDir: string;
 
@@ -185,6 +188,40 @@ describe("convertDocumentToMarkdown：HTML", () => {
 });
 
 describe("convertDocumentToMarkdown：anydoc 支持的格式", () => {
+  // 缺少 trailer 的 PDF 可能仍能在阅读器中打开。
+  const brokenPdf = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF";
+
+  it("anydoc 无法解析 PDF 时按阅读顺序保留各页正文", async () => {
+    const filePath = await writeFixture("paper.pdf", brokenPdf);
+    vi.mocked(extractPdfInWorker).mockResolvedValueOnce({
+      pageCount: 3,
+      pages: [
+        { pageNumber: 1, content: "摘要", charCount: 2 },
+        { pageNumber: 2, content: "", charCount: 0 },
+        { pageNumber: 3, content: "结论", charCount: 2 },
+      ],
+      outline: [],
+    });
+
+    const result = await convertDocumentToMarkdown(filePath);
+    expect(result.success).toBe(true);
+    expect(result.textContent).toMatch(/摘要\s+结论/);
+    expect(result.title).toBe("摘要");
+  });
+
+  it("PDF 回退后仍无正文时不生成空索引内容", async () => {
+    const filePath = await writeFixture("empty.pdf", brokenPdf);
+    vi.mocked(extractPdfInWorker).mockResolvedValueOnce({
+      pageCount: 1,
+      pages: [{ pageNumber: 1, content: "", charCount: 0 }],
+      outline: [],
+    });
+
+    const result = await convertDocumentToMarkdown(filePath);
+    expect(result.success).toBe(false);
+    expect(result.textContent).toBeNull();
+  });
+
   it("docx 输出结构化 Markdown（标题 + 段落）", async () => {
     const filePath = await writeFixture("test.docx", buildDocxBuffer());
 

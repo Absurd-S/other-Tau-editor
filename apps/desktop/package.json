@@ -49,7 +49,7 @@
     "7zip-min": "^2.1.0",
     "@earendil-works/pi-ai": "1.5.2",
     "@earendil-works/pi-coding-agent": "1.5.2",
-    "@firecrawl/anydoc": "^0.2.4",
+    "@firecrawl/anydoc": "^0.2.5",
     "@node-rs/jieba": "^2.0.1",
     "@silvia-odwyer/photon-node": "^0.3.4",
     "@tailwindcss/oxide": "^4.1.17",
@@ -78,9 +78,9 @@
     "@tau/database-replication": "workspace:*"
   },
   "optionalDependencies": {
-    "@firecrawl/anydoc-darwin-arm64": "0.2.4",
-    "@firecrawl/anydoc-darwin-x64": "0.2.4",
-    "@firecrawl/anydoc-win32-x64-msvc": "0.2.4",
+    "@firecrawl/anydoc-darwin-arm64": "0.2.5",
+    "@firecrawl/anydoc-darwin-x64": "0.2.5",
+    "@firecrawl/anydoc-win32-x64-msvc": "0.2.5",
     "@img/sharp-darwin-arm64": "0.34.5",
     "@img/sharp-darwin-x64": "0.34.5",
     "@img/sharp-libvips-darwin-arm64": "1.2.4",

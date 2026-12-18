@@ -11,6 +11,7 @@ import { promises as fs } from "fs";
 import path from "path";
 import { markdownExtensions } from "../../../shared/attachment-format";
 import { inspectAttachment } from "../services/library-storage/attachment-inspection";
+import { extractPdfInWorker } from "./pdf-extract-client";
 import TurndownService from "turndown";
 import type { PiSingleShotRequest } from "@/types/pi-llm";
 import type { LlmRef } from "./llm-usage-slot";
@@ -127,6 +128,30 @@ function extractTitleFromMarkdown(markdown: string, fallback: string): string | 
   return fallback || null;
 }
 
+async function convertPdfToMarkdown(filePath: string): Promise<string> {
+  try {
+    const markdown = await toMarkdown(filePath);
+    if (markdown.trim()) return markdown;
+  } catch (error) {
+    // 跳过需要 OCR 的文档，避免仅索引有文本层的页面却报告转换成功。
+    const code = (error as { code?: string } | null)?.code;
+    if (code !== "malformed" && code !== "unsupported" && code !== "missingPart") throw error;
+  }
+
+  const failure = "无法解析该 PDF，请尝试重新导出后导入";
+  try {
+    const { pages } = await extractPdfInWorker(filePath);
+    const text = pages
+      .map(page => page.content)
+      .filter(Boolean)
+      .join("\n\n");
+    if (text.trim()) return text;
+  } catch (cause) {
+    throw new Error(failure, { cause });
+  }
+  throw new Error(failure);
+}
+
 /**
  * 将普通文档转换为 Markdown
  */
@@ -193,6 +218,8 @@ export async function convertDocumentToMarkdown(
       } else {
         markdown = content;
       }
+    } else if (ext === ".pdf") {
+      markdown = await convertPdfToMarkdown(filePath);
     } else {
       markdown = await toMarkdown(filePath);
     }
