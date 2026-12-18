@@ -953,6 +953,7 @@ mod tests {
             expected: lease["stamp"].as_str().unwrap().into(),
             context: context.into(),
             partial: false,
+            blocked: false,
             save: save.then(|| "[]".to_owned()),
         };
         let run = |input| receipt::run(input, "main", &folder, || Ok(&db)).unwrap();
@@ -963,8 +964,28 @@ mod tests {
             .is_err()
         );
         assert_eq!(run(request(&opened, "today", true))["status"], "saved");
+        let blocked = |lease: &Value, save: bool| receipt::Request {
+            blocked: true,
+            save: save.then(|| "REPLICA_CONTENT_HISTORY_HASH_MISMATCH".to_owned()),
+            ..request(lease, "today", false)
+        };
+        assert_eq!(run(blocked(&opened, false))["status"], "miss");
+        assert_eq!(run(blocked(&opened, true))["status"], "saved");
+        let mut stale = blocked(&opened, true);
+        stale.expected = "stale".into();
+        stale.save = Some(String::new());
+        assert_eq!(
+            receipt::run(stale, "main", &folder, || Ok(&db)).unwrap_err(),
+            "REPLICA_PAGES_STALE"
+        );
+        let mut invalid = blocked(&opened, true);
+        invalid.save = Some("REPLICA_FAILURE".into());
+        assert!(receipt::run(invalid, "main", &folder, || Ok(&db)).is_err());
+        assert_eq!(run(blocked(&opened, false))["status"], "hit");
+        assert_eq!(run(request(&opened, "today", false))["status"], "hit");
         db.execute_batch("UPDATE facts SET value='second'").unwrap();
         let opened = open();
+        assert_eq!(run(blocked(&opened, false))["status"], "miss");
         let advanced = run(request(&opened, "today", true));
         let checked = run(request(&opened, "today", false));
         assert_eq!(advanced["status"], "saved");
@@ -1039,12 +1060,15 @@ mod tests {
         let next = open();
         assert_eq!(run(request(&next, "today", false))["status"], "miss");
         assert_eq!(run(request(&next, "today", true))["status"], "saved");
+        let mut clear = blocked(&next, true);
+        clear.save = Some(String::new());
+        assert_eq!(run(clear)["status"], "saved");
+        assert_eq!(run(blocked(&next, false))["status"], "miss");
         let file = fs::read_dir(&folder)
             .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_none())
+            .unwrap();
         let mut invalid: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         invalid["material"] = json!("[1]");
         fs::write(&file, invalid.to_string()).unwrap();
@@ -1097,6 +1121,7 @@ mod tests {
                 expected: lease["stamp"].as_str().unwrap().into(),
                 context: "today".into(),
                 partial,
+                blocked: false,
                 save: save.then(|| "[]".to_owned()),
             };
             let result = receipt::run(input, "main", &folder, || Ok(db));

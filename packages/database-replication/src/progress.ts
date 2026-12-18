@@ -55,6 +55,7 @@ export interface ReplicaSyncProgress {
   readonly trigger?: ReplicaSyncTrigger;
   readonly startedAt?: number;
   readonly detail?: ReplicaCheckDetail;
+  readonly applyStep?: "replay" | "projection";
   readonly checked?: number;
   readonly checkedTotal?: number;
   readonly completed?: number;
@@ -103,6 +104,7 @@ export function throttleReplicaProgress(send: ReplicaProgressListener): ReplicaP
       last.table === progress.table &&
       last.startedAt === progress.startedAt &&
       last.detail === progress.detail &&
+      last.applyStep === progress.applyStep &&
       now - at < 200 &&
       !(progress.stage === "syncing-resources" && last.completed !== progress.completed) &&
       !(progress.total && progress.completed === progress.total) &&

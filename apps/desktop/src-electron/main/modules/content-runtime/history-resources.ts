@@ -102,6 +102,8 @@ export class HistoryResourceSets {
     if (this.db.inTransaction) throw new Error("历史资源回放不能持有业务写锁");
     const trace = activationDiagnostics();
     trace?.at("history-read");
+    const dataVersion = () => this.db.pragma("data_version", { simple: true });
+    const before = dataVersion();
     const version = this.read(id);
     if (!version) throw new Error("历史版本在准备期间已变化");
     const detail = trace && {
@@ -126,7 +128,12 @@ export class HistoryResourceSets {
     });
     this.db.transaction(() => {
       const latest = this.read(id);
-      if (!latest || historyResourcePayloadHash(latest) !== expected.payloadHash)
+      // 回放在写锁外进行，其他连接也可能只修改前序或旧移动起点的旁证。
+      if (
+        before !== dataVersion() ||
+        !latest ||
+        historyResourcePayloadHash(latest) !== expected.payloadHash
+      )
         throw new Error("历史资源准备期间原版本已变化，原材料保留");
       for (const resource of expected.resources)
         if (!this.db.prepare("SELECT 1 FROM resource_blobs WHERE id=?").get(resource))

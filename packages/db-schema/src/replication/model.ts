@@ -70,8 +70,12 @@ export interface ReplicaValueCodec {
       /** 只读单列目标键，指定失效列非空时不读取目标。 */
       readonly lookup?: { key: string; inactive: string };
     };
-    /** 读取从所属主键出发，只沿同一分区的前驱链追溯。 */
-    readonly readChain?: { previous: string; partition: string };
+    /** 前驱链外的旁证发生变化时，不能仅沿前驱键反查。 */
+    readonly readChain?: {
+      previous: string;
+      partition: string;
+      externalPartition?: (key: SqlValue) => string | undefined;
+    };
     /** 仅适用于结果完全取决于 row 与 read 的同步纯校验。 */
     readonly cacheable?: true;
     validate(row: ReplicaSqlRow, read: ReplicaSqlRead): void;

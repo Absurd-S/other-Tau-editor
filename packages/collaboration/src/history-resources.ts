@@ -116,6 +116,60 @@ function needsLocalBaseline(part: HistoryResourceVersion): boolean {
   }
 }
 
+export const isMobileHistoryBaseline = (key: string) =>
+  key.startsWith("observed-mobile-base:") || key.startsWith("mobile-base:");
+
+function mobileBaselineMismatch(
+  part: HistoryResourceVersion,
+  proof: HistoryResourceVersion,
+  baseline: string
+) {
+  if (
+    !part.state ||
+    part.previous_id !== null ||
+    part.target_id !== null ||
+    part.retired ||
+    part.id !== canonicalJson([part.document_id, part.version_key]) ||
+    proof.document_id !== part.document_id ||
+    proof.previous_id !== null ||
+    proof.target_id !== null ||
+    proof.retired ||
+    !proof.checkpoint ||
+    JSON.parse(proof.metadata).kind !== "baseline" ||
+    proof.version_key !== "base:" + bytesToHex(sha256(part.state)) ||
+    proof.id !== canonicalJson([part.document_id, proof.version_key]) ||
+    proof.state?.length !== part.state.length ||
+    part.state.some((byte, i) => byte !== proof.state?.[i])
+  )
+    return "baseline-digest";
+  const metadata = JSON.parse(part.metadata);
+  if (metadata.stateHash !== undefined && metadata.stateHash !== proof.version_key.slice(5))
+    return "baseline-digest";
+  if (part.version_key.startsWith("mobile-base:"))
+    return part.version_key === "mobile-base:" + baseline && part.metadata === proof.metadata
+      ? undefined
+      : "baseline-source";
+  const prefix = "observed-mobile-base:";
+  try {
+    const key = JSON.parse(part.version_key.slice(prefix.length));
+    if (!Array.isArray(key) || typeof key[0] !== "string") return "baseline-format";
+    const source = JSON.parse(key[0]);
+    if (
+      !Array.isArray(source) ||
+      typeof source[0] !== "string" ||
+      !source[0] ||
+      key[0] !== canonicalJson([source[0], part.document_id])
+    )
+      return "baseline-source";
+    if (key[2] !== part.metadata) return "baseline-metadata";
+    return part.version_key === prefix + canonicalJson([key[0], baseline, part.metadata])
+      ? undefined
+      : "baseline-format";
+  } catch {
+    return "baseline-format";
+  }
+}
+
 export function historyResourceChain(
   target: HistoryResourceVersion,
   read: (id: string) => HistoryResourceVersion | undefined
@@ -134,7 +188,21 @@ export function historyResourceChain(
     if (total > 64 * 1024 * 1024 || chain.length > 8192)
       throw new Error("历史准入回放超过接纳预算，原材料保留");
     if (current.checkpoint) {
-      if (JSON.parse(current.metadata).kind === "baseline") break;
+      if (JSON.parse(current.metadata).kind === "baseline") {
+        // 旧移动键没有原件摘要。旁证只从已有的同文档原始基线读取，不能从待验证的正文生成。
+        if (isMobileHistoryBaseline(current.version_key) && needsLocalBaseline(current)) {
+          const id = canonicalJson([
+            current.document_id,
+            "base:" + bytesToHex(sha256(current.state)),
+          ]);
+          const proof = read(id);
+          if (!proof?.state || proof.retired) throw new HistoryBaselineRequired();
+          if (chain.length >= 8192 || total + proof.state.byteLength > 64 * 1024 * 1024)
+            throw new Error("历史准入回放超过接纳预算，原材料保留");
+          chain.push(proof);
+        }
+        break;
+      }
       if (!tracingBaseline && !needsLocalBaseline(current)) break;
       tracingBaseline = true;
     }
@@ -174,6 +242,19 @@ function localBaselineMismatch(part: HistoryResourceVersion) {
     : "baseline-format";
 }
 
+function historyKeyKind(key: string) {
+  for (const prefix of [
+    "observed-mobile-base",
+    "mobile-base",
+    "observed-base",
+    "base",
+    "op",
+    "revision",
+  ])
+    if (key.startsWith(prefix + ":")) return prefix;
+  return "other";
+}
+
 export function replayHistoryResourceChain(
   target: HistoryResourceVersion,
   chain: readonly HistoryResourceVersion[]
@@ -209,6 +290,17 @@ export function replayHistoryResourceChain(
         }
         identity = current;
       } else {
+        if (
+          part.checkpoint &&
+          JSON.parse(part.metadata).kind === "baseline" &&
+          current.documentId !== target.document_id
+        ) {
+          mismatch =
+            index === 1 && isMobileHistoryBaseline(part.version_key)
+              ? mobileBaselineMismatch(part, chain[0], current.baselineId)
+              : "baseline-format";
+          if (mismatch) throw new Error("旧移动起点与原始基线不一致");
+        }
         stage = "核对历史版本间的文档身份";
         mismatch = (["documentId", "baselineId", "epoch", "version"] as const).find(
           key => current[key] !== identity?.[key]
@@ -225,6 +317,7 @@ export function replayHistoryResourceChain(
       historyLength: chain.length,
       historyCheckpoint: !!chain[index]?.checkpoint,
       historyMismatch: mismatch,
+      historyKeyKind: historyKeyKind(chain[index]?.version_key ?? ""),
     });
   }
 }

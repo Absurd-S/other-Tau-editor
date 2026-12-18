@@ -1,6 +1,9 @@
 import { replicaSyncState } from "@tau/database-replication/progress";
 import { replicaFeedbackMessage } from "@tau/database-replication/feedback";
-import type { ReplicaDiagnosticSummary } from "@tau/database-replication/diagnostics";
+import {
+  historyReplayBlocked,
+  type ReplicaDiagnosticSummary,
+} from "@tau/database-replication/diagnostics";
 import { getNavigator } from "../../../router";
 import { prepareSyncFeedback, hasFeedbackDraft } from "../feedback/useFeedbackDraft";
 import { APP_FEEDBACK_LIMITS } from "../../../services/appFeedback";
@@ -387,11 +390,14 @@ export function AutomaticSyncSection(props: {
         ? String(failure)
         : syncTranslator.t("automatic.errorFallbackDesc");
 
-  const errorText = failureMessage.includes("REPLICA_CAPTURE_PENDING")
-    ? syncTranslator.t("automatic.capturePending")
-    : /SQLITE_IOERR|REPLICA_PAGES_IO/.test(failureMessage)
-      ? syncTranslator.t("automatic.pageIO")
-      : failureMessage;
+  const blockedHistory = historyReplayBlocked(failureMessage.split(":", 1)[0]);
+  const errorText = blockedHistory
+    ? syncTranslator.t("automatic.historyBlocked")
+    : failureMessage.includes("REPLICA_CAPTURE_PENDING")
+      ? syncTranslator.t("automatic.capturePending")
+      : /SQLITE_IOERR|REPLICA_PAGES_IO/.test(failureMessage)
+        ? syncTranslator.t("automatic.pageIO")
+        : failureMessage;
 
   const activeDevicesCount = orderedDevices.filter(device => device.state !== "retired").length;
   const channelLabel = !schedule
@@ -420,7 +426,7 @@ export function AutomaticSyncSection(props: {
       return {
         tone: "bg-danger-soft text-danger",
         icon: <CloudAlert size={17} strokeWidth={2.1} aria-hidden="true" />,
-        title: syncTranslator.t("automatic.errorTitle"),
+        title: syncTranslator.t(blockedHistory ? "automatic.historyTitle" : "automatic.errorTitle"),
         badge: syncTranslator.t("status.error"),
         badgeTone: "bg-danger-soft text-danger",
         liveDot: false,
@@ -554,7 +560,11 @@ export function AutomaticSyncSection(props: {
           view={presentation}
           lastCheckedAt={runtime?.lastCheckedAt}
           lastSyncedAt={runtime?.lastSyncedAt}
-          retryError={runtime?.retryError}
+          retryError={
+            runtime?.retryError && historyReplayBlocked(runtime.retryError.split(":", 1)[0])
+              ? syncTranslator.t("automatic.historyTitle")
+              : runtime?.retryError
+          }
           errorText={presentation.healthMode === "error" ? errorText : undefined}
           isManualOff={isManualOff}
           pendingLocal={runtime?.pendingLocal}

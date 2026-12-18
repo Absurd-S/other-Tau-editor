@@ -13,7 +13,9 @@ import { PluginReplicaProvider } from "@tau/database-replication/plugin-provider
 import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
 import { defaultReplicaSyncConfiguration } from "@tau/database-replication/schedule";
 import { replicaSyncState } from "@tau/database-replication/progress";
-import { peer } from "./fixture";
+import { prepareReplicaRollupSource } from "@tau/database-replication/rollup-state";
+import { publishReplicaRollup } from "@tau/database-replication/rollup-transfer";
+import { peer, policies } from "./fixture";
 import { decodeReplicaPeerRecord, encodeReplicaPeerRecord } from "@tau/db-schema/replication";
 
 const cleanup: (() => Promise<void>)[] = [];
@@ -21,10 +23,34 @@ afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
   vi.useRealTimers();
 });
-async function setup(autoSyncEnabled = true) {
+async function setup(autoSyncEnabled = true, project?: () => void) {
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-  const source = await peer(),
-    target = await peer(source.checkpoint());
+  const options: Parameters<typeof peer>[3] = project
+    ? {
+        initialize: db => db.exec("CREATE TABLE folder_projection(id INTEGER PRIMARY KEY)"),
+        policies: { ...policies, folder_projection: { scope: "projection" } },
+      }
+    : undefined;
+  const source = await peer(undefined, ":memory:", undefined, options),
+    target = await peer(
+      source.checkpoint(),
+      ":memory:",
+      undefined,
+      project
+        ? {
+            ...options,
+            storeOptions: {
+              projector: () => ({
+                tables: ["folder_projection"],
+                apply() {
+                  project();
+                  return [];
+                },
+              }),
+            },
+          }
+        : undefined
+    );
   const objects = new Map<string, Uint8Array>();
   let changed = () => undefined as void,
     state = (_value: ReplicaWatchState) => undefined as void,
@@ -205,6 +231,65 @@ async function interruptedReplay() {
     },
   };
 }
+
+it("正文核验失败后的空推送跨过退避期限也不重放，新收件可以恢复", async () => {
+  let blocked = false;
+  const f = await setup(true, () => {
+    if (blocked) throw new Error("REPLICA_CONTENT_HISTORY_HASH_MISMATCH");
+  });
+  await f.sync.syncNow();
+  f.source.write(db => db.exec("INSERT INTO folders(title) VALUES('first')"));
+  f.remote();
+  blocked = true;
+  await expect(f.sync.syncNow()).rejects.toThrow("REPLICA_CONTENT_HISTORY_HASH_MISMATCH");
+  const due = f.sync.status.retryAt;
+  if (!due) throw new Error("缺少下一次探测时间");
+  blocked = false;
+  const list = f.provider.list.bind(f.provider);
+  f.provider.list = async (prefix, after) => {
+    if (prefix === f.sync.eventsRoot) vi.setSystemTime(due + 3000);
+    return list(prefix, after);
+  };
+  f.changed();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(Date.now()).toBeGreaterThan(due);
+  expect(f.sync.status.phase).toBe("error");
+  expect(f.visible()).toEqual([]);
+  f.provider.list = list;
+  f.source.write(db => db.exec("INSERT INTO folders(title) VALUES('second')"));
+  f.remote();
+  f.changed();
+  await vi.waitFor(() => expect(f.visible()).toEqual(["first", "second"]));
+});
+
+it("滚动快照正文失败保留原件与未确认水位，手动重试可接纳同一份快照", async () => {
+  let blocked = false;
+  const f = await setup(true, () => {
+    if (blocked) throw new Error("REPLICA_CONTENT_HISTORY_HASH_MISMATCH");
+  });
+  await f.sync.syncNow();
+  f.source.write(db => db.exec("INSERT INTO folders(title) VALUES('offline')"));
+  const sender = new AutomaticReplicaSync(f.source, f.provider, 1, 600000);
+  try {
+    await sender.start();
+  } finally {
+    await sender.stop();
+  }
+  const rollup = await publishReplicaRollup(
+    f.provider,
+    await prepareReplicaRollupSource(f.source, 1)
+  );
+  for (const name of f.objects.keys())
+    if (name.startsWith(sender.eventsRoot)) f.objects.delete(name);
+  blocked = true;
+  await expect(f.sync.syncNow()).rejects.toThrow("REPLICA_CONTENT_HISTORY_HASH_MISMATCH");
+  expect(f.target.rollupReceipt()).toBeUndefined();
+  expect(f.visible()).toEqual([]);
+  blocked = false;
+  await f.sync.syncNow();
+  expect(f.visible()).toEqual(["offline"]);
+  expect(f.target.rollupReceipt()?.id).toBe(rollup.id);
+});
 
 it("回放失败后合并重复空推送，保留最后一次推送带来的补片", async () => {
   const f = await interruptedReplay();

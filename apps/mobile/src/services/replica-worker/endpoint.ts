@@ -1,3 +1,4 @@
+import { recordReplicaStage } from "../replica-work";
 import { reportUpgradeStep, reportUpgradeProgress } from "../replica-upgrade-progress";
 import type { ReplicaProgressListener } from "@tau/database-replication/progress";
 import { readCaptureRegistration } from "@tau/database-replication/capture-registration";
@@ -219,9 +220,13 @@ async function createWorkerClient(
   };
   worker.onerror = event => {
     event.preventDefault();
+    recordReplicaStage("worker-error", diagnostics.context().syncRound);
     terminate(new Error("REPLICA_WORKER_FAILED: 规划线程中断，耐久输入保留"));
   };
-  worker.onmessageerror = () => terminate(new Error("REPLICA_WORKER_FAILED: 规划回执无法解码"));
+  worker.onmessageerror = () => {
+    recordReplicaStage("worker-error", diagnostics.context().syncRound);
+    terminate(new Error("REPLICA_WORKER_FAILED: 规划回执无法解码"));
+  };
   worker.onmessage = ({ data }: MessageEvent<WorkerReplicaReply>) => {
     if (closed) return;
     if (data.type === "progress") {
@@ -235,6 +240,21 @@ async function createWorkerClient(
       if (data.event.phase === "capture" && data.event.action === "converted")
         converted += data.event.count ?? 0;
       if (data.event.phase === "capture" && data.event.action === "drained") converted = 0;
+      if (data.event.phase === "plan" && data.event.role === "candidate") {
+        if (data.event.step === "fact-audit" && data.event.action === "start")
+          recordReplicaStage("audit", data.event.syncRound);
+        const applyStep =
+          data.event.step === "replay" && data.event.action === "start"
+            ? "replay"
+            : data.event.action === "prepared" && data.event.mode
+              ? "projection"
+              : undefined;
+        const task = pending.values().next().value;
+        if (applyStep && task?.method === "reconcile") {
+          recordReplicaStage(applyStep, data.event.syncRound);
+          task.progress?.({ stage: "applying", applyStep });
+        }
+      }
       diagnostics.forward(data.event);
       return;
     }
@@ -576,6 +596,7 @@ async function createWorkerClient(
                     context: Reflect.get(incoming, "context"),
                     save: Reflect.get(incoming, "save"),
                     partial: Reflect.get(incoming, "partial") === true,
+                    blocked: Reflect.get(incoming, "blocked") === true,
                   }
                 : data.command === "replica_snapshot_read"
                   ? {
@@ -866,7 +887,7 @@ export async function createMobileReplicaWorker(
       receiveBatch: (frames, sourceProtocolEpoch) =>
         request("receiveBatch", { frames, sourceProtocolEpoch }),
       retryRejectedInputs: (mode = "continue") => request("retryRejectedInputs", mode),
-      reconcile: progress => request("reconcile", undefined, progress),
+      reconcile: (progress, replay) => request("reconcile", replay, progress),
       historyCollection: {
         observe: () => request("historyGcObserve", undefined),
         propose: ids => request("historyGcPropose", ids),

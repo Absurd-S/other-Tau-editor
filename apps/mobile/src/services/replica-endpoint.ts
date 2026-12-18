@@ -13,7 +13,7 @@ import {
   type ReplicaInvoke,
 } from "./replica-capture";
 import { createMobileDeltaSpool, transferMobileReplicaChanges } from "./replica-changeset-transfer";
-import { openMobileReplicaFileSnapshot } from "./replica-file-snapshot";
+import { mobileHistoryFailure, openMobileReplicaFileSnapshot } from "./replica-file-snapshot";
 import {
   prepareMobileReplicaRetention,
   type MobileReplicaRetentionPorts,
@@ -40,6 +40,7 @@ export async function createMobileReplicaEndpoint(
   const endpoint = new PlannedReplicaEndpoint(
     {
       check: active,
+      historyFailure: mobileHistoryFailure,
       checksPendingOnRead: true,
       ...(spools
         ? {

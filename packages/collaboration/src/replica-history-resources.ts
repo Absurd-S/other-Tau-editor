@@ -119,7 +119,15 @@ export function createHistoryResourceAdmission(
   const historyResourceRowValidation: NonNullable<ReplicaValueCodec["rowValidation"]> = {
     cacheable: true,
     reads: ["content_history_versions"],
-    readChain: { previous: "previous_id", partition: "document_id" },
+    readChain: {
+      previous: "previous_id",
+      partition: "document_id",
+      externalPartition(key) {
+        if (key.kind !== "text" || !key.value.includes(',"base:')) return;
+        const id: unknown = JSON.parse(key.value);
+        if (Array.isArray(id) && typeof id[0] === "string") return id[0];
+      },
+    },
     validate(row, read) {
       const original = read("content_history_versions", [sqlValue(text(row, "version_id"))]);
       if (!original) throw new Error("历史资源准入缺少原版本");

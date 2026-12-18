@@ -25,11 +25,13 @@ export function replicaFeedbackMessage(
       errorCode: latest?.errorCode,
       suppressed,
     });
-  const recovery = events.filter(event => event.step === "schema-recovery");
+  const recovery = events.filter(
+    event => event.step === "schema-recovery" || event.reason === "history-proof"
+  );
   for (const item of [
     state.queues,
     ...recovery,
-    ...events.filter(event => event.step !== "schema-recovery"),
+    ...events.filter(event => event.step !== "schema-recovery" && event.reason !== "history-proof"),
   ]) {
     const line = JSON.stringify(item);
     if (message.length + line.length + 1 > budget)

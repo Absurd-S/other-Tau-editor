@@ -2,7 +2,12 @@
 import { expect, it, vi } from "vitest";
 import * as Y from "yjs";
 import { createHash } from "node:crypto";
-import { createNodeDocument, NodeTree, bytesToBase64 } from "@tau/collaboration";
+import {
+  createNodeDocument,
+  NodeTree,
+  bytesToBase64,
+  HistoryBaselineRequired,
+} from "@tau/collaboration";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import {
   calculateHistoryResourceCandidate,
@@ -142,6 +147,64 @@ it("旧本机会话历史仅凭可核验的原始基线接纳，归档原件不�
     doc.destroy();
   }
 });
+
+it("已带稳定身份的旧移动记录不需要额外旁证，即使原始基线已被裁剪", async () => {
+  const f = await sample();
+  const [base, edit] = f.candidate.chain;
+  if (!base || !edit) throw new Error("missing history");
+  base.version_key = "mobile-base:baseline";
+  base.id = JSON.stringify(["doc", base.version_key]);
+  edit.previous_id = base.id;
+  const result = await calculateHistoryResourceCandidate(f.candidate, () => undefined);
+  expect(result.value.stateHash).toBe(digest(f.after));
+});
+
+it.each(["observed-mobile-base", "mobile-base"])(
+  "旧移动基线 %s 只有同文档独立原件吻合才允许回放",
+  async kind => {
+    const f = await sample(`local:${"a".repeat(64)}`);
+    const [base, edit] = f.candidate.chain;
+    if (!base || !edit) throw new Error("missing history");
+    const proof = { ...base, version_key: "base:" + digest(f.state) };
+    proof.id = JSON.stringify(["doc", proof.version_key]);
+    const bind = (source: string) => {
+      base.version_key =
+        kind === "mobile-base"
+          ? "mobile-base:" + source
+          : "observed-mobile-base:" +
+            JSON.stringify([JSON.stringify(["library", source]), "baseline", base.metadata]);
+      base.id = JSON.stringify(["doc", base.version_key]);
+      edit.previous_id = base.id;
+    };
+    bind(kind === "mobile-base" ? "baseline" : "doc");
+    const replay = () => calculateHistoryResourceCandidate(f.candidate, () => undefined);
+    await expect(replay()).rejects.toBeInstanceOf(HistoryBaselineRequired);
+    const initial = structuredClone(f.candidate);
+    f.candidate.chain.unshift(proof);
+    let committed = false;
+    await prepareHistoryResources({
+      read: async extended =>
+        committed
+          ? { phase: "prepared", ready: true, chain: [] }
+          : extended
+            ? f.candidate
+            : initial,
+      commit: async (value, extended) => {
+        expect(extended).toBe(true);
+        expect(value.value.stateHash).toBe(digest(f.after));
+        committed = true;
+      },
+      check: () => undefined,
+    });
+    expect(committed).toBe(true);
+    bind("other");
+    await expect(replay()).rejects.toMatchObject({
+      historyMismatch: expect.stringMatching(/^baseline-/),
+    });
+    proof.state = bytesToBase64(f.after);
+    await expect(replay()).rejects.toMatchObject({ historyMismatch: "baseline-digest" });
+  }
+);
 
 it("桌面归档的旧会话基线须与正文、原件摘要和元数据一致才能回放后续编辑", async () => {
   // 桌面归档保留 local 会话身份，版本键记录主库正文 ID 或本机缓存的复合 ID。

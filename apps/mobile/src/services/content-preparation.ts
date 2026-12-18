@@ -286,7 +286,13 @@ export class LocalContentPreparation {
   historyChanged(tables: readonly string[]) {
     if (
       !tables.some(table =>
-        ["*", "content_history_versions", "content_history_resources"].includes(table)
+        [
+          "*",
+          "content_history_versions",
+          "content_history_resources",
+          "document_history_entries",
+          "document_history_payloads",
+        ].includes(table)
       )
     )
       return;

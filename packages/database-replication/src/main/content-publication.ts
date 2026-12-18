@@ -14,9 +14,14 @@ import { isReplicaBytes, Buffer } from "../bytes";
 import { NODE_DOCUMENT_MAX_BYTES } from "@tau/collaboration";
 import { collectNodeDocumentResources, isSafeResource } from "@tau/collaboration";
 import { RESOURCE_REFERENCE_PREFIX, resourceReferenceId } from "@tau/db-schema/replication";
-import { replicaDiagnosticId, type ReplicaDiagnosticDetail } from "../diagnostics";
+import {
+  diagnoseReplicaDatabase,
+  replicaDiagnosticId,
+  type ReplicaDiagnosticDetail,
+} from "../diagnostics";
 import { LocalRows } from "../local-rows";
 import { mainReplicaCodecs } from "./codecs";
+import { mergedHistoryProof } from "./content-history-proof";
 import { ReplicaIdentities } from "../reference-storage";
 
 export function contentIdentityCheck(db: Database.Database, profile?: ReplicationProfile) {
@@ -52,7 +57,12 @@ function identityCheck(db?: Database.Database, verify?: (id: string) => void) {
       | { id: string; matched: number | bigint | null }
       | undefined;
     if (!proof) return "REPLICA_CONTENT_LEGACY_PROOF_MISSING";
-    if (!proof.matched) return "REPLICA_CONTENT_HISTORY_HASH_MISMATCH";
+    if (!proof.matched) {
+      const heads = db && mergedHistoryProof(db, expected, doc, hash);
+      if (!heads) return "REPLICA_CONTENT_HISTORY_HASH_MISMATCH";
+      for (const id of heads) verify?.(id);
+      return;
+    }
     verify?.(proof.id);
   };
 }
@@ -221,6 +231,18 @@ export function createContentPublicationPolicy(
           Y.applyUpdate(doc, state);
           const issue = identityIssue(doc, expected, digest);
           if (issue) {
+            diagnoseReplicaDatabase(
+              database,
+              "capture",
+              "unconfirmed",
+              {
+                table: "content_document_states",
+                reason: "history-proof",
+                documentHash: replicaDiagnosticId(expected),
+                rowHash: digest,
+              },
+              new Error(issue)
+            );
             if (baseline)
               throw new Error(`${issue}: 正文 ${contentId} 完整结构或稳定身份不匹配，原输入保留`);
             return false;

@@ -1,3 +1,5 @@
+import { mergedHistoryProof } from "./content-history-proof";
+import { isMobileHistoryBaseline, readDocumentState } from "@tau/collaboration";
 import { verifiedDocumentId } from "./retention-roots";
 import { standardReplicaCodecs, decodeReplicaHistoryPayload } from "@tau/collaboration/replication";
 import { canonicalJson, replicaVectorCovers } from "@tau/db-schema/replication";
@@ -89,6 +91,7 @@ function readHistoryInventory(
     if (!readOnly) db.pragma("query_only=ON");
     roots = [...new Set(local?.versions ?? [])].sort();
     db.transaction(() => {
+      const mobileProofs: string[] = [];
       for (const row of db
         .prepare(
           `SELECT v.*,EXISTS(SELECT 1 FROM content_history_retirements r WHERE r.version_id=v.id) AS marked FROM content_history_versions v ORDER BY v.id`
@@ -117,6 +120,8 @@ function readHistoryInventory(
         if (!metadata || typeof metadata !== "object" || Array.isArray(metadata))
           throw new Error("REPLICA_HISTORY_GC_INVALID");
         if (metadata.kind === "edit" && metadata.sealed !== true) blockers.add("pending-input");
+        if (payload && isMobileHistoryBaseline(row.version_key))
+          mobileProofs.push(canonicalJson([row.document_id, "base:" + payload]));
         versions.push({
           id: row.id,
           document: row.document_id,
@@ -148,6 +153,7 @@ function readHistoryInventory(
         roots.push(field.values[0].value);
       }
       const byId = new Map(versions.map(version => [version.id, version]));
+      for (const proof of mobileProofs) if (byId.get(proof)?.payload) roots.push(proof);
       // 旧会话的身份链必须回溯到原始基线，中间的完整检查点不能截断这条依赖。
       if (
         store.profile.tables.some(table => table.name === "content_history_resources") &&
@@ -166,7 +172,17 @@ function readHistoryInventory(
           .iterate() as Iterable<{ document_id: string; state: Uint8Array; state_hash: string }>) {
           if (verifiedDocumentId(row.state, row.state_hash) === row.document_id) continue;
           const proofs = matches.all(row.document_id, row.state_hash) as string[];
-          if (!proofs.length) blockers.add("pending-input");
+          if (!proofs.length) {
+            const candidate = new Y.Doc({ gc: false });
+            try {
+              Y.applyUpdate(candidate, readDocumentState(row.state));
+              const heads = mergedHistoryProof(db, row.document_id, candidate, row.state_hash);
+              if (heads) proofs.push(...heads);
+              else blockers.add("pending-input");
+            } finally {
+              candidate.destroy();
+            }
+          }
           for (const proof of proofs) {
             let id: string | null = proof;
             while (id && !protectedIds.has(id)) {

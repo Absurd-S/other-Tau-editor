@@ -32,7 +32,12 @@ import { replicaCascadeTables } from "./cascade-install";
 import { readReplicaDelta, type ReplicaChangesetSource, type ReplicaDeltaSpool } from "./changeset";
 import type { ReplicaTransferReceipt } from "./transfer-receipt";
 import type { ReplicaCheckpointPublicationReceipt } from "./checkpoint-transfer";
-import { ReplicaDiagnostics, replicaDiagnosticId } from "./diagnostics";
+import {
+  ReplicaDiagnostics,
+  replicaDiagnosticId,
+  historyReplayBlocked,
+  replicaDiagnosticError,
+} from "./diagnostics";
 import type { CapturedRow, ReplicaDriver } from "./driver";
 import type { ReplicaFieldOriginalRequest } from "./field-original";
 import { ReplicaFrameReader, type ReplicaFramePage } from "./frame-pages";
@@ -92,6 +97,12 @@ export interface PlannedReplicaCommit {
   readonly verification?: ReplicaCommitVerification;
 }
 export interface PlannedReplicaAccess {
+  historyFailure?(
+    driver: ReplicaDriver,
+    token: string,
+    context: string,
+    save?: string
+  ): Promise<string | undefined>;
   stream?: {
     create(): Promise<ReplicaDeltaSpool>;
     commit(input: {
@@ -146,6 +157,7 @@ export class PlannedReplicaEndpoint {
   #cache: NativePlanningCache | undefined;
   #snapshots = 0;
   #receiptAttempt?: string;
+  #blocked?: { token: string; context: string; code: string };
   #deltaBytes = 0;
   #staleCommits = 0;
   #captures = 0;
@@ -302,7 +314,7 @@ export class PlannedReplicaEndpoint {
     crashBeforeCommit = false,
     retain = false,
     progress?: ReplicaProgressListener,
-    preserveInput = false
+    preserveInput?: { force: boolean; context: string }
   ): Promise<T> {
     return this.exclusive(async () => {
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -321,6 +333,16 @@ export class PlannedReplicaEndpoint {
             (this.#cache.driver.pages && !this.#cache.driver.pages.valid()))
         )
           this.discardCache();
+        // 已在同一原生水位失败时，不再为一次空探测打开或分叉规划副本。
+        const blocked = this.#blocked;
+        if (
+          preserveInput &&
+          !preserveInput.force &&
+          blocked &&
+          blocked.context === preserveInput.context &&
+          blocked.token === Reflect.get(current, "token")
+        )
+          this.rejectUnchanged(blocked.code);
         let driver: ReplicaDriver | undefined = this.#cache?.driver;
         let prior: ReturnType<ReplicaStore["forkReconciliation"]>;
         let stopNotices: (() => void) | undefined;
@@ -843,13 +865,58 @@ export class PlannedReplicaEndpoint {
   retirePeer(actor: string) {
     return this.mutate(store => store.retirePeer(actor));
   }
-  reconcile(progress?: ReplicaProgressListener): Promise<void> {
+  private rejectUnchanged(code: string): never {
+    const error = new Error(`${code}: 正文历史尚未核验，原输入保留，等待材料变化或手动重试`);
+    this.#trace.changed("plan", "skip", { reason: "replay-unchanged" }, error);
+    throw error;
+  }
+  reconcile(
+    progress?: ReplicaProgressListener,
+    replay?: { force: boolean; target: string }
+  ): Promise<void> {
+    // 核验规则变化时失效旧失败记录，避免阻止升级后的首次复核。
+    const context = canonicalJson([
+      "history-1",
+      this.protocolEpoch,
+      this.profile.hash,
+      replay?.target ?? "",
+    ]);
+    const force = replay?.force ?? false;
     return this.mutate(
       async store => {
+        if (!this.#cache) throw new Error("REPLICA_PLAN_STALE");
+        const { driver, token } = this.#cache;
+        const receipt = async (save?: string) => {
+          try {
+            return await this.access.historyFailure?.(driver, token, context, save);
+          } catch (error) {
+            this.#trace.changed("plan", "summary", { reason: "receipt-error" }, error);
+          }
+        };
+        const cached = this.#blocked;
+        const code =
+          cached?.token === token && cached.context === context ? cached.code : await receipt();
+        if (code && historyReplayBlocked(code) && !force) {
+          this.#blocked = { token, context, code };
+          this.rejectUnchanged(code);
+        }
+        if (code !== undefined || cached) {
+          this.#blocked = undefined;
+          await receipt("");
+        }
         await store.preparePageFacts(progress);
         progress?.({ stage: "applying" });
         const started = Date.now();
-        store.reconcile();
+        try {
+          store.reconcile();
+        } catch (error) {
+          const failure = replicaDiagnosticError(error);
+          if (historyReplayBlocked(failure)) {
+            this.#blocked = { token, context, code: failure };
+            await receipt(failure);
+          }
+          throw error;
+        }
         const elapsed = Date.now() - started;
         if (elapsed >= 100)
           this.#trace.emit("plan", "summary", {
@@ -864,7 +931,7 @@ export class PlannedReplicaEndpoint {
       false,
       false,
       progress,
-      true
+      { force, context }
     );
   }
   retentionRoots(target: string) {

@@ -90,6 +90,8 @@ import { createHash, randomUUID } from "./crypto";
 import {
   ReplicaDiagnostics,
   bindReplicaDiagnostics,
+  historyReplayBlocked,
+  replicaDiagnosticError,
   replicaWork,
   measureReplicaWork,
   readReplicaDiagnosticState,
@@ -642,6 +644,7 @@ export class ReplicaStore {
   #captureAudit?: Promise<void>;
   #admissionAudit?: Promise<void>;
   #capturedRetained = false;
+  #historyFailure?: { stamp: string; error: Error };
   #failedReplay?: { stamp: string; error: ReplicaApplyError };
   readonly #verificationScope: (() => string) | undefined;
   readonly #verificationScopeKind: ReplicaStoreOptions["verificationScopeKind"];
@@ -5001,8 +5004,22 @@ export class ReplicaStore {
     }
   }
 
-  async reconcileRemote(options?: { retryFailed?: boolean; retryStale?: boolean }): Promise<void> {
+  async reconcileRemote(options?: {
+    retryFailed?: boolean;
+    retryStale?: boolean;
+    forceHistory?: boolean;
+  }): Promise<void> {
     this.assertActive();
+    if (options?.forceHistory) this.#historyFailure = undefined;
+    if (this.#historyFailure?.stamp === this.driver.stamp()) {
+      this.diagnostics.changed(
+        "plan",
+        "skip",
+        { reason: "replay-unchanged" },
+        this.#historyFailure.error
+      );
+      throw this.#historyFailure.error;
+    }
     // 后台重试等待工作线程时，普通业务请求仍须保留原失败保护。
     if (!options?.retryFailed) this.checkFailedReplay();
     if (!this.#backgroundPlan || this.#preparingApply) return this.reconcile();
@@ -5027,6 +5044,14 @@ export class ReplicaStore {
     const mirror = this.planningBase;
     const done = this.runRemotePlan()
       .catch(error => {
+        if (
+          error instanceof Error &&
+          historyReplayBlocked(replicaDiagnosticError(error)) &&
+          !this.#closed &&
+          this.driver.db.open &&
+          stamp === this.driver.stamp()
+        )
+          this.#historyFailure = { stamp, error };
         // 仅后台调度和传输在受管提交抢先完成后重取一次快照。
         if (
           !(options?.retryFailed || options?.retryStale) ||
@@ -5977,11 +6002,16 @@ export class ReplicaStore {
     } catch (error) {
       this.#materializedProfile = materializedProfile;
       // SQLite 的 total_changes 包含回滚的写入，必须在事务退出后记录水位。
+      if (error instanceof Error && historyReplayBlocked(replicaDiagnosticError(error)))
+        this.#historyFailure = { stamp: this.driver.stamp(), error };
       if (error instanceof ReplicaApplyError && (error.status === 4 || error.status === 19))
         this.#failedReplay = { stamp: this.driver.stamp(), error };
       throw error;
     }
-    if (result !== "stale") this.#failedReplay = undefined;
+    if (result !== "stale") {
+      this.#failedReplay = undefined;
+      this.#historyFailure = undefined;
+    }
     if (changed) {
       stageStart = Date.now();
       confirmAdmission?.();
@@ -6308,9 +6338,16 @@ export class ReplicaStore {
   reconcile(): void {
     this.assertActive();
     if (this.#preparingApply) return;
-    if (this.#reconciledStamp === this.driver.stamp()) return;
+    // 回收授权可能晚于原事件到达。授权本身不改变数据库水位，不能复用此前的等待结果。
+    const maintenance = this.#applyingMaintenance;
+    const newlyAdmitted =
+      maintenance &&
+      !this.driver.db
+        .prepare("SELECT 1 FROM replica_applications WHERE event_id=? AND status='applied'")
+        .get(maintenance.id);
+    if (!newlyAdmitted && this.#reconciledStamp === this.driver.stamp()) return;
     this.requireLocalPlanning();
-    if (!this.#verifiedFactsStamp && this.verifiedImage("read")) return;
+    if (!newlyAdmitted && !this.#verifiedFactsStamp && this.verifiedImage("read")) return;
     for (let attempt = 0; attempt < 3; attempt++) {
       const profile = this.state().profile_hash;
       if (this.commit(this.prepare()) !== "stale" && this.state().profile_hash === profile) return;

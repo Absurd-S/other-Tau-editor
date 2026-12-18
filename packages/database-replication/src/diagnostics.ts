@@ -537,7 +537,16 @@ export function replicaDiagnosticError(error: unknown): string {
   }
   return "REPLICA_FAILURE";
 }
+export function historyReplayBlocked(code: string) {
+  return (
+    code === "REPLICA_CONTENT_HISTORY_HASH_MISMATCH" ||
+    code === "REPLICA_CONTENT_LEGACY_PROOF_MISSING"
+  );
+}
+
 const reasons = new Set([
+  "history-proof",
+  "replay-unchanged",
   "storage-snapshot",
   "storage-fork",
   "storage-join-delta",
@@ -1038,11 +1047,10 @@ export class ReplicaDiagnostics {
     if (this.#events.length > 128) {
       // 连续轮询会覆盖最初的拒收原因，保留最近几条恢复记录供反馈使用。
       let evict = 0;
-      if (
-        this.#events[0].step === "schema-recovery" &&
-        this.#events.filter(event => event.step === "schema-recovery").length <= 8
-      )
-        evict = this.#events.findIndex(event => event.step !== "schema-recovery");
+      const recovery = (event: ReplicaDiagnosticEvent) =>
+        event.step === "schema-recovery" || event.reason === "history-proof";
+      if (recovery(this.#events[0]) && this.#events.filter(recovery).length <= 8)
+        evict = this.#events.findIndex(event => !recovery(event));
       this.#events.splice(evict, 1);
     }
     try {

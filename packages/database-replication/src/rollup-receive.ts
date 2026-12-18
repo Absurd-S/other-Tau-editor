@@ -163,9 +163,19 @@ export function receiveReplicaRollupPages(
   rollup: VerifiedReplicaRollup,
   schemaRevision: number,
   check?: () => void,
-  incremental?: IncrementalReceive
+  incremental?: IncrementalReceive,
+  reconcile?: () => Promise<void>
 ) {
-  return receivePages(endpoint, rollup, schemaRevision, check, incremental, undefined, true);
+  return receivePages(
+    endpoint,
+    rollup,
+    schemaRevision,
+    check,
+    incremental,
+    undefined,
+    true,
+    reconcile
+  );
 }
 
 async function* receivePages(
@@ -175,7 +185,8 @@ async function* receivePages(
   check?: () => void,
   incremental?: IncrementalReceive,
   takeRestored?: () => Pick<ReplicaObjectProvider, "get"> | undefined,
-  confirmRemote = false
+  confirmRemote = false,
+  reconcile?: () => Promise<void>
 ): AsyncGenerator<void | "events", { witness: ReplicaRollupWitness; adopted: boolean }> {
   const { manifest } = rollup;
   const witness = { id: rollup.id, manifest: canonicalJson(manifest) };
@@ -316,7 +327,8 @@ async function* receivePages(
   }
   check?.();
   incremental?.progress({ stage: "applying" });
-  if (endpoint.reconcileRemote) await endpoint.reconcileRemote({ retryFailed: true });
+  if (reconcile) await reconcile();
+  else if (endpoint.reconcileRemote) await endpoint.reconcileRemote({ retryFailed: true });
   else await endpoint.reconcile();
   check?.();
   if (!historical && manifest.current.profile === endpoint.profile.hash) {

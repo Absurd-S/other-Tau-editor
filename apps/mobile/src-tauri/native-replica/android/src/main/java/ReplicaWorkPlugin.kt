@@ -45,6 +45,7 @@ class ReplicaWorkPlugin(private val activity: Activity) : Plugin(activity), Defa
   override fun load(webView: WebView) {
     current.get()?.cancel()
     current = WeakReference(this)
+    ReplicaExit.record(activity, "start", "local")
     (activity as LifecycleOwner).lifecycle.addObserver(this)
   }
 
@@ -68,6 +69,13 @@ class ReplicaWorkPlugin(private val activity: Activity) : Plugin(activity), Defa
       cancel()
       current.clear()
     }
+  }
+
+  @Command
+  fun diagnose(invoke: Invoke) {
+    val args = invoke.getArgs()
+    if (current.get() === this) ReplicaExit.record(activity, args.optString("stage"), args.optString("round"))
+    invoke.resolve()
   }
 
   @Command

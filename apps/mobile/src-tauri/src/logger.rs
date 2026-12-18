@@ -199,11 +199,22 @@ pub fn init(app: &AppHandle) {
         }
         *state = State::Ready(session);
     }
+    // panic 可能来自日志代码本身，不能等待锁，也不能把原始参数写进反馈。
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |event| {
+        if let Ok(mut state) = STATE.try_lock() {
+            if let State::Ready(session) = &mut *state {
+                let _ = session.file.write_all(b"\n[error] [native] rust-panic\n");
+            }
+        }
+        previous(event);
+    }));
     info(format!(
-        "日志系统初始化 version={} os={} arch={}",
+        "日志系统初始化 version={} os={} arch={} pid={}",
         app.package_info().version,
         std::env::consts::OS,
-        std::env::consts::ARCH
+        std::env::consts::ARCH,
+        std::process::id()
     ));
     tauri::async_runtime::spawn_blocking(move || {
         clean_expired(&dir);
@@ -241,6 +252,13 @@ fn clean_expired_before(dir: &Path, cutoff: SystemTime) -> usize {
 /// 前端 console 劫持后的上报通道：级别白名单之外归为 info，消息按字符截断。
 #[tauri::command]
 pub fn app_log(level: String, message: String) {
+    static FRONTEND_STARTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if message.starts_with("[app] 前端启动")
+        && FRONTEND_STARTED.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        info("[native] webview-reloaded");
+    }
     let level = Level::parse(&level).unwrap_or(Level::Info);
     write(
         level,
@@ -272,14 +290,55 @@ fn collect_text(dir: &Path, current: &Path) -> String {
     if let Some(previous) = previous_session_log(dir, current) {
         sections.push((previous, PREVIOUS_TAIL));
     }
-    sections
+    let mut text = sections
         .into_iter()
         .filter_map(|(path, cap)| {
             let name = path.file_name()?.to_string_lossy().into_owned();
             read_tail(&path, cap).map(|content| format!("===== {name} =====\n{content}"))
         })
         .collect::<Vec<_>>()
-        .join("\n\n")
+        .join("\n\n");
+    // 退出原因由新进程补取，独立于可能被长轮次挤掉的会话日志头。
+    if let Some(summary) = previous_exit(dir) {
+        text.push_str(&format!("\n[replica:previous-exit] {summary}\n"));
+    }
+    text
+}
+
+fn previous_exit(dir: &Path) -> Option<serde_json::Value> {
+    let raw = read_tail(&dir.join("replica-exit.json"), 2048)?;
+    let mut data = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    let fields = data.as_object_mut()?;
+    fields.retain(|key, value| match key.as_str() {
+        "pid" | "stageTime" | "reason" | "status" | "time" | "importance" | "pssKiB" | "rssKiB" => {
+            value.is_i64()
+        }
+        "lowMemoryReporting" => value.is_boolean(),
+        "round" => value.as_str().is_some_and(|s| {
+            s.len() <= 64
+                && s.bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        }),
+        "stage" => matches!(
+            value.as_str(),
+            Some(
+                "start"
+                    | "transfer"
+                    | "audit"
+                    | "replay"
+                    | "projection"
+                    | "commit"
+                    | "attachments"
+                    | "idle"
+                    | "waiting"
+                    | "error"
+                    | "stopped"
+                    | "worker-error"
+            )
+        ),
+        _ => false,
+    });
+    fields.contains_key("reason").then_some(data)
 }
 
 /// 本次运行之前最近的一份 session 日志（轮转产物 `.old.log` 不算）
@@ -442,6 +501,14 @@ mod tests {
             text,
             "===== session-2026-01-03_00-00-00-cccc.log =====\ncurrent\n\n\n===== session-2026-01-02_00-00-00-bbbb.log =====\nprevious\n"
         );
+        fs::write(
+            dir.join("replica-exit.json"),
+            r#"{"reason":6,"stage":"replay","description":"private","round":"/private/path"}"#,
+        )
+        .unwrap();
+        let feedback = collect_text(&dir, &current);
+        assert!(feedback.contains(r#""stage":"replay""#));
+        assert!(!feedback.contains("private"));
         // 尾部截断丢掉首行残片
         assert_eq!(
             read_tail(&dir.join("session-2026-01-01_00-00-00-aaaa.log"), 12),

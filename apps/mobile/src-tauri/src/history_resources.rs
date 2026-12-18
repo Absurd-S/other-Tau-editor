@@ -32,6 +32,8 @@ pub struct HistoryResourceVersion {
     retired: i64,
     #[serde(skip)]
     state_length: usize,
+    #[serde(skip)]
+    from_original: bool,
 }
 
 impl HistoryResourceVersion {
@@ -119,7 +121,7 @@ pub(crate) fn scope(db: &Connection, request: &HistoryResourceScope) -> Result<(
 fn read_version(db: &Connection, id: &str) -> Result<HistoryResourceVersion, String> {
     let (mut version, state, codec) = db.query_row("SELECT id,document_id,version_key,previous_id,target_id,checkpoint,metadata,state,retired,payload_codec FROM content_history_versions WHERE id=?1",[id],|row| {
         let state: Option<Vec<u8>> = row.get(7)?;
-        Ok((HistoryResourceVersion { id:row.get(0)?,document_id:row.get(1)?,version_key:row.get(2)?,previous_id:row.get(3)?,target_id:row.get(4)?,checkpoint:row.get(5)?,metadata:row.get(6)?,state:None,retired:row.get(8)?,state_length:0 }, state, row.get::<_, String>(9)?))
+        Ok((HistoryResourceVersion { id:row.get(0)?,document_id:row.get(1)?,version_key:row.get(2)?,previous_id:row.get(3)?,target_id:row.get(4)?,checkpoint:row.get(5)?,metadata:row.get(6)?,state:None,retired:row.get(8)?,state_length:0, from_original:false }, state, row.get::<_, String>(9)?))
     }).map_err(|e| match e {
         rusqlite::Error::QueryReturnedNoRows => "HISTORY_DEPENDENCY_MISSING: 原历史版本缺失".to_owned(),
         _ => e.to_string(),
@@ -130,6 +132,97 @@ fn read_version(db: &Connection, id: &str) -> Result<HistoryResourceVersion, Str
         version.state = Some(STANDARD.encode(raw));
     }
     Ok(version)
+}
+
+// 已归档的旧移动起点缺少摘要。只允许复用同一正文已独立保存的原始快照。
+fn mobile_baseline_proof(
+    db: &Connection,
+    base: &HistoryResourceVersion,
+) -> Result<Option<HistoryResourceVersion>, String> {
+    if !base.version_key.starts_with("observed-mobile-base:")
+        && !base.version_key.starts_with("mobile-base:")
+    {
+        return Ok(None);
+    }
+    if base.previous_id.is_some()
+        || base.target_id.is_some()
+        || base.retired != 0
+        || base.checkpoint != 1
+    {
+        return Ok(None);
+    }
+    let raw = STANDARD
+        .decode(base.state.as_deref().ok_or("HISTORY_DEPENDENCY_MISSING")?)
+        .map_err(|e| e.to_string())?;
+    let digest = format!("{:x}", Sha256::digest(&raw));
+    let key = format!("base:{digest}");
+    let id = json!([base.document_id, key]).to_string();
+    let status: Option<bool> = db
+        .query_row(
+            "SELECT retired=0 AND state IS NOT NULL FROM content_history_versions WHERE id=?",
+            [&id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(available) = status {
+        return if available {
+            read_version(db, &id).map(Some)
+        } else {
+            Ok(None)
+        };
+    }
+    let source: Option<(i64, String)> = db
+        .query_row(
+            "SELECT sequence,metadata FROM document_history_entries
+         WHERE document_id=?1 AND revision=?2 AND sequence=checkpoint AND byte_count=?3
+           AND json_extract(metadata,'$.kind')='baseline'
+           AND NOT EXISTS(SELECT 1 FROM content_history_retirements WHERE version_id=?4)
+         ORDER BY sequence LIMIT 1",
+            params![base.document_id, digest, raw.len(), id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((sequence, metadata)) = source else {
+        return Ok(None);
+    };
+    let mut parts = db.prepare("SELECT part,state FROM document_history_payloads WHERE document_id=? AND sequence=? ORDER BY part")
+        .map_err(|e|e.to_string())?;
+    let mut rows = parts
+        .query(params![base.document_id, sequence])
+        .map_err(|e| e.to_string())?;
+    let mut offset = 0;
+    let mut next = 0;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let part: i64 = row.get(0).map_err(|e| e.to_string())?;
+        let bytes = row
+            .get_ref(1)
+            .map_err(|e| e.to_string())?
+            .as_blob()
+            .map_err(|e| e.to_string())?;
+        if part != next || bytes.is_empty() || !raw[offset..].starts_with(bytes) {
+            return Ok(None);
+        }
+        offset += bytes.len();
+        next += 1;
+    }
+    if offset != raw.len() {
+        return Ok(None);
+    }
+    Ok(Some(HistoryResourceVersion {
+        id,
+        document_id: base.document_id.clone(),
+        version_key: key,
+        previous_id: None,
+        target_id: None,
+        checkpoint: 1,
+        metadata,
+        state: base.state.clone(),
+        retired: 0,
+        state_length: offset,
+        from_original: true,
+    }))
 }
 
 fn chain(
@@ -178,6 +271,16 @@ fn chain(
             db,
             &previous.ok_or("HISTORY_DEPENDENCY_MISSING: 原历史缺少检查点")?,
         )?;
+    }
+    // 版本键不能判断 Yjs 身份，只有回放器确认需要旧身份旁证后才扩展读取。
+    if scope.include_baseline {
+        let base = result.last().ok_or("HISTORY_DEPENDENCY_MISSING")?;
+        if let Some(original) = mobile_baseline_proof(db, base)? {
+            if result.len() >= 8192 || total + original.state_length > 64 * 1024 * 1024 {
+                return Err("CONTENT_HISTORY_CAPACITY: 历史资源回放超过预算".into());
+            }
+            result.push(original);
+        }
     }
     result.reverse();
     Ok(result)
@@ -379,6 +482,14 @@ pub(crate) fn commit(db: &mut Connection, request: &HistoryResourceCommit) -> Re
         || ((target.state.is_none()) != request.value.state_hash.is_none())
     {
         return Err("CONTENT_HISTORY_CONFLICT: 清单绑定的原载荷不一致".into());
+    }
+    if let Some(proof) = actual.first().filter(|version| version.from_original) {
+        let state = STANDARD
+            .decode(proof.state.as_deref().ok_or("HISTORY_DEPENDENCY_MISSING")?)
+            .map_err(|e| e.to_string())?;
+        tx.execute("INSERT INTO content_history_versions(id,document_id,version_key,checkpoint,metadata,state)
+            VALUES(?1,?2,?3,1,?4,?5)",
+            params![proof.id,proof.document_id,proof.version_key,proof.metadata,state]).map_err(|e|e.to_string())?;
     }
     for id in &request.value.resources {
         if !tx

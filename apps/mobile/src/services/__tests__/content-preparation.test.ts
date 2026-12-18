@@ -951,6 +951,9 @@ it("历史原件无法回放时只等待该版本，新输入和其他正文仍�
   expect((await native.load(8)).stateIntent).toBeNull();
   worker.historyChanged(["cards"]);
   expect(await worker.flush(context)).toEqual([]);
+  worker.historyChanged(["document_history_payloads"]);
+  io.history.mockRejectedValueOnce(new Error("HISTORY_DEPENDENCY_MISSING"));
+  expect(await worker.flush(context)).toMatchObject([{ contentId: 7, retryMs: null }]);
   worker.historyChanged(["content_history_versions"]);
   io.history.mockRejectedValueOnce(new Error("HISTORY_REPLAY_INVALID"));
   expect(await worker.flush(context)).toMatchObject([{ contentId: 7, retryMs: null }]);

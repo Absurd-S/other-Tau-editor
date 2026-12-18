@@ -47,6 +47,83 @@ fn request(db: &Connection, scope: &HistoryResourceScope, id: &str) -> HistoryRe
     }
 }
 #[test]
+fn mobile_archive_only_adds_independently_observed_bytes_in_the_manifest_transaction() {
+    let (mut db, mut scope) = fixture();
+    let id = r#"["document","mobile-base:original"]"#;
+    db.execute("INSERT INTO content_history_versions(id,document_id,sequence,version_key,checkpoint,metadata,state)
+        SELECT ?1,document_id,3,'mobile-base:original',1,metadata,state FROM content_history_versions WHERE sequence=0",[id]).unwrap();
+    let digest = format!("{:x}", Sha256::digest([1, 2]));
+    db.execute("INSERT INTO document_history_entries SELECT document_id,0,'baseline:0',?1,0,2,metadata FROM content_history_versions WHERE id=?2",params![digest,id]).unwrap();
+    db.execute_batch(
+        "INSERT INTO document_history_payloads VALUES('document',0,0,x'01'),('document',0,1,x'02')",
+    )
+    .unwrap();
+    assert!(chain(&db, id, &scope)
+        .unwrap()
+        .iter()
+        .all(|entry| !entry.from_original));
+    scope.include_baseline = true;
+    let approval = request(&db, &scope, id);
+    let exists = |db: &Connection| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM content_history_versions WHERE version_key='base:'||?)",
+            [&digest],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    assert!(!exists(&db));
+    db.execute_batch("UPDATE document_history_payloads SET state=x'03' WHERE part=1")
+        .unwrap();
+    assert!(commit(&mut db, &approval)
+        .unwrap_err()
+        .contains("CONTENT_HISTORY_CONFLICT"));
+    assert!(!exists(&db));
+    db.execute_batch("UPDATE document_history_payloads SET state=x'02' WHERE part=1")
+        .unwrap();
+    let mut missing = approval.clone();
+    missing.value.resources.push("b".repeat(64));
+    assert!(commit(&mut db, &missing)
+        .unwrap_err()
+        .contains("CONTENT_HISTORY_PENDING"));
+    assert!(!exists(&db));
+    commit(&mut db, &approval).unwrap();
+    commit(&mut db, &approval).unwrap();
+    assert!(exists(&db));
+    assert_eq!(
+        read_version(&db, id).unwrap().state,
+        Some(STANDARD.encode([1, 2]))
+    );
+}
+
+#[test]
+fn mobile_baseline_proof_is_rechecked_before_committing_resources() {
+    let (mut db, mut scope) = fixture();
+    scope.include_baseline = true;
+    let key = format!("base:{:x}", Sha256::digest([1, 2]));
+    db.execute("INSERT INTO content_history_versions(id,document_id,sequence,version_key,checkpoint,metadata,state)
+        SELECT json_array(document_id,?1),document_id,2,?1,1,metadata,state FROM content_history_versions WHERE sequence=0",[&key]).unwrap();
+    db.execute("INSERT INTO content_history_versions(id,document_id,sequence,version_key,checkpoint,metadata,state)
+        SELECT json_array(document_id,'mobile-base:original'),document_id,3,'mobile-base:original',1,metadata,state FROM content_history_versions WHERE sequence=0",[]).unwrap();
+    let proof = request(&db, &scope, r#"["document","mobile-base:original"]"#);
+    db.execute(
+        "UPDATE content_history_versions SET state=x'0103' WHERE version_key=?",
+        [&key],
+    )
+    .unwrap();
+    assert!(commit(&mut db, &proof)
+        .unwrap_err()
+        .contains("CONTENT_HISTORY_CONFLICT"));
+    assert!(!db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM content_history_resources)",
+            [],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap());
+}
+
+#[test]
 fn legacy_checkpoint_proof_rejects_a_baseline_changed_after_read() {
     let (mut db, mut scope) = fixture();
     db.execute(

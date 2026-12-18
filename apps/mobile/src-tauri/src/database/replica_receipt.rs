@@ -33,6 +33,8 @@ pub struct Request {
     pub(super) save: Option<String>,
     #[serde(default)]
     pub(super) partial: bool,
+    #[serde(default)]
+    pub(super) blocked: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -188,7 +190,7 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
             owner,
             &request.scope,
             &request.id,
-            (!saving || request.partial).then_some(request.expected.as_str()),
+            ((!saving && !request.blocked) || request.partial).then_some(request.expected.as_str()),
         )
     };
     let capture = check()?;
@@ -199,9 +201,30 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
     let key = receipt_key(&request.scope)?;
     let anchor = directory.join(&key);
     let progress = anchor.with_extension("audit");
-    let path = if request.partial { &progress } else { &anchor };
+    let failure = anchor.with_extension("blocked");
+    let path = if request.blocked {
+        if capture
+            || request.partial
+            || !matches!(
+                request.save.as_deref(),
+                None | Some(
+                    "" | "REPLICA_CONTENT_HISTORY_HASH_MISMATCH"
+                        | "REPLICA_CONTENT_LEGACY_PROOF_MISSING"
+                )
+            )
+        {
+            return Err(INVALID.into());
+        }
+        &failure
+    } else if request.partial {
+        &progress
+    } else {
+        &anchor
+    };
     // 前缀使用单独的摘要域，永远不能当作已核验的事实回执。
-    let domain = if request.partial {
+    let domain = if request.blocked {
+        "tau-history-block-1"
+    } else if request.partial {
         "tau-page-audit-1"
     } else {
         "tau-page-receipt"
@@ -257,6 +280,14 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
         .map_err(|_| INVALID)?;
     if !inactive {
         return Err(INVALID.into());
+    }
+    if request.blocked && saving && receipt.material.is_empty() {
+        match fs::remove_file(&failure) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err(INVALID.into()),
+        }
+        return Ok(json!({"status":"saved","bytes":0}));
     }
     let revision = tx
         .query_row(
@@ -318,7 +349,12 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
     } else {
         None
     };
-    let mut cache = verified::VerifiedPages::new(&tx, &stamp, &receipt.context, size, count);
+    // 失败记录永远不签发核验凭据，也不启用捕获尾段。
+    let mut cache = if request.blocked {
+        None
+    } else {
+        verified::VerifiedPages::new(&tx, &stamp, &receipt.context, size, count)
+    };
     let extended = if saving {
         cache.as_mut().and_then(|current| {
             if let Some(hashes) = pages::unchanged_hashes(&request.id, &stamp, count) {
@@ -413,8 +449,10 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
         if let Some(current) = cache {
             current.publish(Some((&request.id, &stamp)));
         }
-        tail::activate(&reader, &anchor, revision);
-        if !request.partial {
+        if !request.blocked {
+            tail::activate(&reader, &anchor, revision);
+        }
+        if !request.partial && !request.blocked {
             let _ = fs::remove_file(progress);
         }
         Ok(json!({"status":"saved","bytes":bytes,"fullScan":extended.is_none(),"rootPages":count}))
@@ -422,7 +460,9 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
         if let Some(current) = cache {
             current.publish((!capture).then_some((&request.id, &stamp)));
         }
-        tail::activate(&reader, &anchor, revision);
+        if !request.blocked {
+            tail::activate(&reader, &anchor, revision);
+        }
         Ok(json!({"status":"hit","bytes":bytes,"material":prefix.unwrap_or(receipt.material)}))
     } else {
         Ok(json!({"status":"miss","bytes":bytes,"reason":"receipt-image-changed"}))

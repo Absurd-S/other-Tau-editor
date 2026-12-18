@@ -6,6 +6,36 @@ export type ReplicaWorkOutcome = "done" | "idle" | "retry" | "busy" | "stale";
 type Wake = { owner: string; id: string; upload: boolean };
 const plugin = "replica-work";
 
+type ExitStage =
+  | "transfer"
+  | "audit"
+  | "replay"
+  | "projection"
+  | "commit"
+  | "attachments"
+  | "idle"
+  | "waiting"
+  | "error"
+  | "stopped"
+  | "worker-error";
+let previousStage: string | undefined;
+
+export function recordReplicaStage(stage: ExitStage, round = "local") {
+  if (
+    typeof navigator === "undefined" ||
+    !/Android/i.test(navigator.userAgent) ||
+    !("__TAURI_INTERNALS__" in globalThis)
+  )
+    return;
+  const key = round + "/" + stage;
+  if (previousStage === key) return;
+  previousStage = key;
+  void invoke("plugin:replica-work|diagnose", { stage, round }).catch(() => {
+    if (previousStage === key) previousStage = undefined;
+    console.warn("[replica] 无法保存退出诊断阶段");
+  });
+}
+
 /** 任务只携带本次宿主身份，资料库和插件凭据仍由当前受管会话解析。 */
 export function bindMobileReplicaWork(host: MobileReplicaHost) {
   if (typeof navigator === "undefined" || !("__TAURI_INTERNALS__" in globalThis))
@@ -97,7 +127,25 @@ export function bindMobileReplicaWork(host: MobileReplicaHost) {
     );
     if (closed) return wake.unregister();
     listeners.push(wake);
-    const stopStatus = host.onStatus(configure);
+    const stopStatus = host.onStatus(status => {
+      if (!ios) {
+        const step = status.progress?.stage;
+        const stage =
+          status.phase !== "syncing"
+            ? status.phase
+            : step === "verifying-facts"
+              ? "audit"
+              : step === "applying"
+                ? (status.progress?.applyStep ?? "replay")
+                : step === "writing-changes"
+                  ? "commit"
+                  : step === "syncing-resources"
+                    ? "attachments"
+                    : "transfer";
+        recordReplicaStage(stage, status.roundId ?? host.diagnostics.context().syncRound);
+      }
+      configure();
+    });
     const stopPreparation = host.onPreparationChanged(configure);
     const stopVisibility = observeMobileLifecycle(onVisibility);
     unsubscribe = () => {

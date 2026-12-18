@@ -1,3 +1,4 @@
+import { diagnoseReplicaDatabase, replicaDiagnosticId } from "../diagnostics";
 import { readDocumentState } from "@tau/collaboration";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import type Database from "better-sqlite3";
@@ -293,8 +294,22 @@ export function contentReplicaProjection(
               issue === "REPLICA_CONTENT_HISTORY_HASH_MISMATCH")
           )
             continue;
-          if (issue)
-            throw new Error(`${issue}: 正文 ${contentId} 完整结构或稳定身份不匹配，原输入保留`);
+          if (issue) {
+            const error = new Error(`${issue}: 正文完整结构或稳定身份不匹配，原输入保留`);
+            diagnoseReplicaDatabase(
+              db,
+              "apply",
+              "unconfirmed",
+              {
+                table: "content_document_states",
+                reason: "history-proof",
+                documentHash: replicaDiagnosticId(row.document_id),
+                rowHash: hash,
+              },
+              error
+            );
+            throw error;
+          }
           const snapshot = readNodeDocument(doc);
           const contracts = doc.getMap("node-tree:contracts").toJSON() as ContentContractDictionary;
           if (!pending)

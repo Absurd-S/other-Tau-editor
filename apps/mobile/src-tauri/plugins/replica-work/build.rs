@@ -1,6 +1,7 @@
 fn main() {
     tauri_plugin::Builder::new(&[
         "configure",
+        "diagnose",
         "claim",
         "finish",
         "register_listener",

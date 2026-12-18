@@ -338,7 +338,8 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return value.retryRejectedInputs(request.input);
     case "reconcile":
       await value.reconcile(
-        throttleReplicaProgress(progress => post({ type: "progress", id: request.id, progress }))
+        throttleReplicaProgress(progress => post({ type: "progress", id: request.id, progress })),
+        request.input
       );
       // 首轮协调补齐收件和投影证明，进入下一步网络传输前完成签发尝试。
       if (firstReconcile) {

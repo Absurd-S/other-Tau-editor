@@ -126,7 +126,7 @@ export interface WorkerReplicaCalls extends PeerCalls, HistoryGcCalls {
     output: readonly ("known" | "incompatible" | "invalid")[];
   };
   retryRejectedInputs: { input: ReplicaInputRetryMode; output: ReplicaInputRetry };
-  reconcile: { input: undefined; output: void };
+  reconcile: { input: { force: boolean; target: string } | undefined; output: void };
   retentionRoots: { input: string; output: ReplicaRetentionRoots };
   fieldOriginal: { input: ReplicaFieldOriginalRequest; output: ReplicaFieldOriginal | undefined };
   resourceGcScope: { input: undefined; output: ReplicaResourceGcScope };

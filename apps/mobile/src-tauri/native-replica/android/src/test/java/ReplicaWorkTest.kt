@@ -1,5 +1,7 @@
 package app.tauri.replica_work
 
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.os.Looper
 import android.webkit.WebView
 import androidx.activity.ComponentActivity
@@ -15,11 +17,41 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.shadows.ShadowActivityManager.ApplicationExitInfoBuilder
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class ReplicaWorkTest {
+  @Test
+  fun `退出摘要记录上次的系统原因并丢弃描述和缺失的内存采样`() {
+    val app = org.robolectric.RuntimeEnvironment.getApplication()
+    val manager = app.getSystemService(ActivityManager::class.java)
+    val record = ApplicationExitInfoBuilder.newBuilder()
+      .setPid(7).setTimestamp(150).setProcessName(app.packageName)
+      .setReason(ApplicationExitInfo.REASON_ANR).setProcessStateSummary("previous".toByteArray())
+      .setDescription("private").setRss(2048).build()
+    shadowOf(manager).addApplicationExitInfo(record)
+    val result = ReplicaExit.previousExit(app, 7, 100, 200, "previous")
+    assertEquals(ApplicationExitInfo.REASON_ANR, result.getInt("reason"))
+    assertEquals(2048L, result.getLong("rssKiB"))
+    assertFalse(result.has("pssKiB"))
+    assertFalse(result.toString().contains("private"))
+    assertEquals(ApplicationExitInfo.REASON_UNKNOWN, ReplicaExit.previousExit(app, 7, 160, 200, "previous").getInt("reason"))
+  }
+
+  @Test
+  fun `只认回上次应用进程，排除同 PID 旧记录、其他进程和启动身份冲突`() {
+    fun matches(time: Long, name: String = "tau", session: String? = null) =
+      ReplicaExit.matchesExit("tau", 7, 100, 200, "previous", name, 7, time, session?.toByteArray())
+    assertTrue(matches(150, session = "previous"))
+    assertTrue(matches(150))
+    assertFalse(matches(99))
+    assertFalse(matches(201))
+    assertFalse(matches(150, "tau:worker"))
+    assertFalse(matches(150, session = "another"))
+  }
+
   @Test
   fun `任务结束必须先撤销原生网络且不能被迟到的领取复活`() {
     val events = mutableListOf<Pair<String, String>>()

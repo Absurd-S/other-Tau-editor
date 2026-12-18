@@ -19,7 +19,8 @@ type ReceiptPort = (
   expected: string,
   context: string,
   save?: string,
-  partial?: boolean
+  partial?: boolean,
+  blocked?: boolean
 ) => Promise<{
   reason?: string;
   status: "saved" | "hit" | "miss" | "stale";
@@ -29,6 +30,20 @@ type ReceiptPort = (
   rootPages?: number;
 }>;
 const receiptPorts = new WeakMap<object, ReceiptPort>();
+export async function mobileHistoryFailure(
+  driver: ReplicaDriver,
+  token: string,
+  context: string,
+  save?: string
+) {
+  const port = receiptPorts.get(driver.pages?.lease ?? driver);
+  if (!port) return;
+  const result = await port(token, context, save, false, true);
+  if (result.status === "hit") return result.material;
+  // 过期记录只做一次完整映像比对，后续协调不再重复读取旧文件。
+  if (result.status === "miss" && result.reason !== "receipt-absent") return "";
+}
+
 const reads = new WeakMap<object, { count: number; bytes: number; durationMs: number }>();
 export function pageReads(driver: ReplicaDriver) {
   const stats = reads.get(driver.pages?.lease ?? driver);
@@ -458,7 +473,7 @@ export async function openMobileReplicaFileSnapshot(
     );
     reads.set(driver.pages?.lease ?? driver, usage);
     if (lease.receipt) {
-      const port: ReceiptPort = async (expected, context, save, partial) => {
+      const port: ReceiptPort = async (expected, context, save, partial, blocked) => {
         check();
         const run = (id: string) => {
           const command = "replica_snapshot_receipt";
@@ -470,7 +485,8 @@ export async function openMobileReplicaFileSnapshot(
                 expected,
                 context,
                 partial,
-                save: save && hints && !partial ? hints.include(save) : save,
+                blocked,
+                save: save && hints && !partial && !blocked ? hints.include(save) : save,
               },
             }),
             command
@@ -479,7 +495,7 @@ export async function openMobileReplicaFileSnapshot(
         if (partial || save === undefined || (purpose === "receive" && !closed)) {
           if (closed) throw new Error("REPLICA_PAGES_STALE");
           const reply = await run(id);
-          if (!partial && reply.status === "hit" && typeof reply.material === "string")
+          if (!blocked && !partial && reply.status === "hit" && typeof reply.material === "string")
             hints?.restore(reply.material);
           return reply;
         }

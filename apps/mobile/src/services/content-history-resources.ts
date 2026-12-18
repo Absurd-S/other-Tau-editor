@@ -107,7 +107,16 @@ export async function calculateHistoryResourceCandidate(
   };
 }
 
+export interface HistoryFailureDetail {
+  mismatch?: string;
+  keyKind?: string;
+  index?: number;
+  length?: number;
+  checkpoint?: boolean;
+}
+
 export interface HistoryResourceMetrics {
+  failure?: HistoryFailureDetail;
   resourceTarget?: string;
   stage?: "read" | "baseline" | "replay" | "commit";
   versions: number;
@@ -159,9 +168,18 @@ export async function prepareHistoryResources(
             (state.length / 4) * 3 - (state.endsWith("==") ? 2 : state.endsWith("=") ? 1 : 0);
       }
     }
-    return measure("replay", () =>
-      (access.calculate ?? calculateHistoryResourceCandidate)(candidate, access.check)
-    );
+    return measure("replay", async () => {
+      try {
+        return await (access.calculate ?? calculateHistoryResourceCandidate)(
+          candidate,
+          access.check
+        );
+      } catch (error) {
+        if (metrics && error instanceof Error && "historyDetail" in error)
+          metrics.failure = error.historyDetail as HistoryFailureDetail;
+        throw error;
+      }
+    });
   };
   for (let index = 0; index <= limit; index++) {
     access.check();

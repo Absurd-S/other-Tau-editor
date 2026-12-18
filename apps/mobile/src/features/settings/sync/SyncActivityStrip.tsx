@@ -5,6 +5,7 @@ import {
   formatRoundSummary,
   type ReplicaActivityProps,
 } from "@tau/database-replication/activity";
+import { historyReplayBlocked } from "@tau/database-replication/diagnostics";
 import { formatElapsedClock } from "@tau/shared/space-optimization";
 import { ChevronRight } from "lucide-react";
 import { useState } from "react";
@@ -22,6 +23,9 @@ export function SyncActivityStrip(props: ReplicaActivityProps) {
   );
   const progress =
     view.activityMode === "active" && view.macroStep !== "check" ? view.progress : undefined;
+  const activeLabel = progress?.applyStep
+    ? t(`activity.${progress.applyStep}`)
+    : progress && t(`progress.${progress.stage}`);
   const verification = describeLocalVerification(progress, { t, locale });
   const step =
     progress && view.stepIndex
@@ -64,7 +68,7 @@ export function SyncActivityStrip(props: ReplicaActivityProps) {
               role="status"
               className="text-ink-1 text-tau-sm min-w-0 truncate font-semibold tabular-nums"
             >
-              {progress ? t(`progress.${progress.stage}`) : lead}
+              {activeLabel ?? lead}
             </span>
             <span
               className={`text-tau-micro min-w-0 truncate text-right font-semibold tabular-nums ${
@@ -184,7 +188,9 @@ export function SyncActivityStrip(props: ReplicaActivityProps) {
                       item.status === "pending" ? "text-ink-3" : "text-ink-1 font-medium"
                     }`}
                   >
-                    {t(`activity.step.${item.step}`)}
+                    {item.step === "transfer" && item.status === "active" && activeLabel
+                      ? activeLabel
+                      : t(`activity.step.${item.step}`)}
                   </span>
                   <span className="text-tau-micro text-ink-3 shrink-0 tabular-nums">
                     {t(`activity.stepStatus.${item.status}`)}
@@ -216,7 +222,9 @@ export function SyncActivityStrip(props: ReplicaActivityProps) {
                         {t(`activity.trigger.${round.trigger}`)}
                       </span>
                       <span className="text-ink-1 min-w-0 [overflow-wrap:anywhere]">
-                        {round.error || formatRoundSummary(round, t)}
+                        {round.error && historyReplayBlocked(round.error.split(":", 1)[0])
+                          ? t("automatic.historyTitle")
+                          : round.error || formatRoundSummary(round, t)}
                       </span>
                     </div>
                     <span className="text-ink-3 shrink-0">{formatDuration(round.durationMs)}</span>

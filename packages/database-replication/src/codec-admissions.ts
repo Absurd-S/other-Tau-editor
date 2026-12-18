@@ -237,23 +237,33 @@ export class CodecRowAdmissions {
       return;
     // 沿前驱键反查，不依赖写后的分区。原件删除或换分区时也要找到旧后继。
     const roots = new Set<string>();
+    const partitions = new Set<string>();
     for (const address of changed) {
       const value = address.key[0];
       if (value.kind !== "integer" && value.kind !== "text") return;
+      const partition = readChain.externalPartition?.(value);
+      if (partition !== undefined) partitions.add(partition);
       if (value.kind.toUpperCase() !== type || value.value.includes("\0")) return;
       roots.add(value.value);
     }
+    // 旁证键可独立删除，必须从键本身还原受影响的分区。
+    const parameters = [JSON.stringify([...roots])];
+    const extra = partitions.size
+      ? `UNION SELECT ${key} FROM ${name} WHERE ${q(readChain.partition)} IN (SELECT value FROM json_each(?))`
+      : "";
+    if (partitions.size) parameters.push(JSON.stringify([...partitions]));
     return this.db
       .prepare(`
         WITH RECURSIVE affected(id) AS (
           SELECT CAST(value AS ${type}) FROM json_each(?)
+          ${extra}
           UNION SELECT v.${key} FROM affected a CROSS JOIN ${name} v ON v.${previous}=a.id
         )
         SELECT ${columns} FROM ${q(owner)} WHERE ${columns} IN (SELECT id FROM affected)
       `)
       .safeIntegers(true)
       .raw()
-      .iterate(JSON.stringify([...roots])) as Iterable<NativeScalar[]>;
+      .iterate(...parameters) as Iterable<NativeScalar[]>;
   }
   private read(address: ReplicaRowAddress, projection?: readonly string[]) {
     const table = this.profile.tables.find(table => table.name === address.table);

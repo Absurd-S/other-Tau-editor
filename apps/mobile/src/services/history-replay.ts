@@ -37,7 +37,11 @@ export class HistoryReplay {
         this.idle = setTimeout(() => this.stop(), 30_000);
         if ("result" in data) resolve(data.result);
         else
-          reject(data.error === "baseline" ? new HistoryBaselineRequired() : new Error(data.error));
+          reject(
+            data.error === "baseline"
+              ? new HistoryBaselineRequired()
+              : Object.assign(new Error(data.error), { historyDetail: data.detail })
+          );
       };
       try {
         worker.postMessage(candidate);

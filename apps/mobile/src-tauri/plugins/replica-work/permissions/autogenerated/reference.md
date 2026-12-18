@@ -5,6 +5,7 @@
 #### This default permission set includes the following:
 
 - `allow-configure`
+- `allow-diagnose`
 - `allow-claim`
 - `allow-finish`
 - `allow-register-listener`
@@ -66,6 +67,32 @@ Enables the configure command without any pre-configured scope.
 <td>
 
 Denies the configure command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`replica-work:allow-diagnose`
+
+</td>
+<td>
+
+Enables the diagnose command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`replica-work:deny-diagnose`
+
+</td>
+<td>
+
+Denies the diagnose command without any pre-configured scope.
 
 </td>
 </tr>

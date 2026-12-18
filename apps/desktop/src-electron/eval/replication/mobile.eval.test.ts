@@ -26,7 +26,7 @@ import { standardReplicaCodecs } from "@tau/collaboration/replication";
 it("Rust 持久连接一起提交事实和派生表，派生失败不通知且原收件可重试", async () => {
   const extra = "CREATE TABLE note_projection(id INTEGER PRIMARY KEY,title TEXT NOT NULL);",
     declaration = { ...policies, note_projection: { scope: "projection" as const } },
-    control = { fail: false, suffix: "" };
+    control = { fail: false, suffix: "", history: false };
   const options: ReplicaStoreOptions = {
     projector: db => ({
       tables: ["note_projection"],
@@ -40,6 +40,7 @@ it("Rust 持久连接一起提交事实和派生表，派生失败不通知且�
           )
           .run(control.suffix).changes;
         if (control.fail) throw new Error("native-projection-failure");
+        if (control.history) throw new Error("REPLICA_CONTENT_HISTORY_HASH_MISMATCH");
         return changes ? ["note_projection"] : [];
       },
     }),
@@ -106,6 +107,25 @@ it("Rust 持久连接一起提交事实和派生表，派生失败不通知且�
   ]);
   expect(await phone.frames()).toEqual(frames);
   expect(phone.diagnostics.snapshots).toBe(before);
+  // 推送检查可能跨过退避期限。输入未变时即使投影已可运行，也须等手动重试或新收件。
+  const replay = async (force = false) => phone.reconcile(undefined, { force, target: "same" });
+  for (const manual of [true, false]) {
+    const title = manual ? "retry" : "blocked";
+    pc.write(db => db.prepare("UPDATE notes SET title=?").run(title));
+    for (const frame of pc.frames()) await phone.receive(frame);
+    control.history = true;
+    await expect(replay()).rejects.toThrow("REPLICA_CONTENT_HISTORY_HASH_MISMATCH");
+    control.history = false;
+    await expect(replay()).rejects.toThrow("REPLICA_CONTENT_HISTORY_HASH_MISMATCH");
+    if (!manual) {
+      pc.write(db => db.exec("UPDATE notes SET title='next'"));
+      for (const frame of pc.frames()) await phone.receive(frame);
+    }
+    await replay(manual);
+    expect(await phone.rows("SELECT title FROM notes")).toEqual([
+      { title: manual ? "retry" : "next" },
+    ]);
+  }
 });
 
 it("Rust 持久进程合并 JSON 例外的独立属性，重开后仍保留原属性版本和删除", async () => {

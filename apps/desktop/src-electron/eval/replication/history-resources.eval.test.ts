@@ -671,7 +671,16 @@ it("移动升级确认旧捕获时，未就绪正文和后续关联修改都留�
   expect(resumed.frames()).toEqual([]);
 });
 
-it.each(["stable", "legacy", "unverified"])(
+const proofCases = [
+  "stable",
+  "legacy",
+  "unverified",
+  "mobile-only",
+  "concurrent",
+  "unproven-delete",
+  "missing-branch",
+];
+it.each(proofCases)(
   "配对提交时还原卡片正文，旧会话须有同一正文的完整历史证明（%s）",
   async kind => {
     // 曾只安装正文的协同状态，卡片列表为空且编辑器因 revision 为空拒绝打开。
@@ -702,6 +711,49 @@ it.each(["stable", "legacy", "unverified"])(
     VALUES(?,'card-body',?,1,'{"kind":"baseline"}',?)`).run(version, key, archived);
     new HistoryResourceSets(db).prepareVersion(version);
     if (kind === "unverified") doc.getMap("meta").set("documentId", `local:${"b".repeat(64)}`);
+    let mobileBase: string | undefined;
+    if (["mobile-only", "concurrent", "unproven-delete", "missing-branch"].includes(kind)) {
+      const source = db.prepare("SELECT source_id FROM library_identity").pluck().get();
+      const mobileKey =
+        "observed-mobile-base:" +
+        JSON.stringify([JSON.stringify([source, "card-body"]), "initial", '{"kind":"baseline"}']);
+      mobileBase = JSON.stringify(["card-body", mobileKey]);
+      db.prepare(`INSERT INTO content_history_versions(id,document_id,version_key,checkpoint,metadata,state)
+        VALUES(?,'card-body',?,1,'{"kind":"baseline"}',?)`).run(mobileBase, mobileKey, archived);
+      new HistoryResourceSets(db).prepareVersion(mobileBase);
+    }
+    if (mobileBase && kind !== "mobile-only") {
+      // 两条真实编辑各有清单，合并状态没有独立历史条目。
+      const vector = Y.encodeStateVector(doc);
+      for (const title of ["左", "右"]) {
+        const branch = new Y.Doc({ gc: false });
+        Y.applyUpdate(branch, archived);
+        const tree = new NodeTree(branch);
+        tree.insertText("p", 1, title, null);
+        const delta = Y.encodeStateAsUpdate(branch, vector);
+        tree.dispose();
+        branch.destroy();
+        Y.applyUpdate(doc, delta);
+        if (kind === "missing-branch" && title === "右") continue;
+        const key = "op:" + title;
+        const id = JSON.stringify(["card-body", key]);
+        db.prepare(`INSERT INTO content_history_versions(id,document_id,version_key,previous_id,checkpoint,metadata,state)
+          VALUES(?,'card-body',?,?,0,'{"kind":"edit","sealed":true}',?)`).run(
+          id,
+          key,
+          title === "右" ? mobileBase : version,
+          delta
+        );
+        new HistoryResourceSets(db).prepareVersion(id);
+      }
+      if (kind === "unproven-delete") {
+        const tree = new NodeTree(doc);
+        const before = Y.encodeStateVector(doc);
+        tree.deleteText("p", 0, 1, null);
+        tree.dispose();
+        expect(Y.encodeStateVector(doc)).toEqual(before);
+      }
+    }
     db.prepare("INSERT INTO content_document_states VALUES(42,'','',?)").run(
       Buffer.from(Y.encodeStateAsUpdate(doc))
     );
@@ -718,10 +770,24 @@ it.each(["stable", "legacy", "unverified"])(
       desktopReplicaCodecs
     );
     cleanup.push(() => owner.close());
+    if (kind === "mobile-only") {
+      // 旧移动键没有 previous_id 指向旁证，移除旁证自己的清单也不能使其逃过复核。
+      expect(() =>
+        owner.write(tx => {
+          tx.prepare("DELETE FROM content_history_resources WHERE version_id=?").run(version);
+          tx.prepare("DELETE FROM content_history_versions WHERE id=?").run(version);
+        })
+      ).toThrow(/基线/);
+      expect(
+        db.prepare("SELECT state FROM content_history_versions WHERE id=?").pluck().get(version)
+      ).toEqual(archived);
+    }
     const target = new Database(":memory:");
     ensureMainSchema(target);
     try {
-      const mobile = kind === "legacy" ? await WasmReplicaRuntime.create() : undefined;
+      const mobile = ["legacy", "concurrent", "unproven-delete"].includes(kind)
+        ? await WasmReplicaRuntime.create()
+        : undefined;
       const pairing = prepareDriverReplicaJoin(
         new ReplicaDriver({}, target),
         {
@@ -747,7 +813,7 @@ it.each(["stable", "legacy", "unverified"])(
             mobile ? mobile.open(image) : new ReplicaDriver({}, Buffer.from(image)),
         }
       );
-      if (kind === "unverified") {
+      if (["unverified", "unproven-delete", "missing-branch"].includes(kind)) {
         await expect(pairing).rejects.toThrow("稳定身份不匹配");
         expect(target.prepare("SELECT 1 FROM cards").get()).toBeUndefined();
         expect(target.prepare("SELECT 1 FROM replica_state").get()).toBeUndefined();

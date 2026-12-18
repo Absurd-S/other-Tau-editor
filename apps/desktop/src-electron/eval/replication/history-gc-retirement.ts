@@ -224,6 +224,8 @@ export async function verifyHistoryGcRetirement(input: {
         expect(
           store.driver.db.prepare("SELECT id FROM replica_events ORDER BY id").pluck().all()
         ).toEqual(committed ? ["a#1", "a#2"] : ["a#1"]);
+        // 授权迟于原件送达时，已结束的回收不能仍在等待本机核准。
+        expect(store.backlog().waiting).toBe(false);
         expect(
           Number(
             store.driver.db

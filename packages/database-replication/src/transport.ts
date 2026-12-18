@@ -33,6 +33,8 @@ import {
   type CheckpointPartEncoder,
 } from "./checkpoint-transfer";
 import {
+  historyReplayBlocked,
+  replicaDiagnosticError,
   replicaDiagnosticId,
   ReplicaDiagnostics,
   type ReplicaDiagnosticPhase,
@@ -209,8 +211,11 @@ export interface ReplicaEndpoint
     frames: readonly Uint8Array[],
     sourceProtocolEpoch: number
   ): Promise<readonly ("known" | "invalid" | "incompatible")[]>;
-  reconcile(progress?: ReplicaProgressListener): void | Promise<void>;
-  reconcileRemote?(options?: { retryFailed?: boolean }): Promise<void>;
+  reconcile(
+    progress?: ReplicaProgressListener,
+    replay?: { force: boolean; target: string }
+  ): void | Promise<void>;
+  reconcileRemote?(options?: { retryFailed?: boolean; forceHistory?: boolean }): Promise<void>;
   refreshProjections?(): void | Promise<void>;
   resourceCollectionHeld?(): boolean | Promise<boolean>;
   admitMaintenancePublication?(
@@ -400,6 +405,7 @@ export class AutomaticReplicaSync {
   #failureError: string | undefined;
   #blockedInput?: RejectedReplicaInput;
   #replayError?: Error;
+  #forceHistory = false;
   #nextInputCheck = 0;
   #rebuiltCursors = new Set<ReplicaIndex["rebuild"] | "frames" | "changes">();
   #pendingLocal = false;
@@ -776,6 +782,7 @@ export class AutomaticReplicaSync {
       if (
         enriched.stage !== "downloading-changes" &&
         enriched.stage !== "verifying-facts" &&
+        !enriched.applyStep &&
         enriched.stage !== "writing-changes" &&
         enriched.stage !== "publishing-rollup" &&
         enriched.stage !== "verifying-rollup" &&
@@ -1323,7 +1330,8 @@ export class AutomaticReplicaSync {
             if (!this.#replayError || this.#retryAt === undefined) {
               // 未知规则在条件不变时无法靠快速重试恢复。
               const delay =
-                this.#blockedInput && !this.#recovery.more
+                (this.#blockedInput && !this.#recovery.more) ||
+                historyReplayBlocked(replicaDiagnosticError(this.#replayError))
                   ? Math.min(this.pollMilliseconds, 300_000)
                   : replicaSyncRetryMilliseconds(this.#failures, this.pollMilliseconds);
               this.#failures++;
@@ -1392,6 +1400,7 @@ export class AutomaticReplicaSync {
         this.#localQueuedAt = this.#pushQueuedAt = undefined;
         this.#trigger = "follow-up";
         this.#activeTrigger = trigger;
+        this.#forceHistory = trigger === "manual" || trigger === "flush";
         this.#roundStartedAt = started;
         this.#captureFailure = undefined;
         this.#roundUploaded = 0;
@@ -2168,7 +2177,9 @@ export class AutomaticReplicaSync {
         }
         if (this.#rollupScan && this.#receivingCoverage) this.#dirty = true;
       } catch (error) {
-        if (!(error instanceof ReplicaFieldWaiting)) throw error;
+        // 快照内的正文可能依赖稍后抵达的普通事件。继续收件，保留未接纳的快照和水位。
+        if (historyReplayBlocked(replicaDiagnosticError(error))) this.#rollupPending = true;
+        else if (!(error instanceof ReplicaFieldWaiting)) throw error;
         rollupReady = false;
       }
     }
@@ -2589,15 +2600,24 @@ export class AutomaticReplicaSync {
     this.#replayError = undefined;
     this.progress({ stage: "applying" });
     try {
-      await this.observe("reconcile", () =>
-        this.endpoint.reconcileRemote
-          ? this.endpoint.reconcileRemote({ retryFailed: true })
-          : this.endpoint.reconcile(this.progress)
-      );
+      await this.observe("reconcile", () => this.reconcileReceived());
     } catch (error) {
       if (error instanceof Error) this.#replayError = error;
       throw error;
     }
+  }
+  private async reconcileReceived(): Promise<void> {
+    const force = this.#forceHistory;
+    this.#forceHistory = false;
+    if (this.endpoint.reconcileRemote)
+      await this.endpoint.reconcileRemote({ retryFailed: true, forceHistory: force });
+    else
+      await this.endpoint.reconcile(this.progress, {
+        force,
+        target: bytesHash(
+          Buffer.from(canonicalJson([this.dataScope, this.provider.targetIdentity ?? null]))
+        ),
+      });
   }
   private async drainResources(): Promise<void> {
     if (!this.#running || !this.syncResources) return;
@@ -2834,7 +2854,8 @@ export class AutomaticReplicaSync {
         material,
         revision,
         check,
-        union ? undefined : { provider, progress, confirm }
+        union ? undefined : { provider, progress, confirm },
+        () => this.reconcileReceived()
       );
     };
     // 两侧的原事件可能已分别裁剪，只能从各水位的滚动原包补齐并集。
