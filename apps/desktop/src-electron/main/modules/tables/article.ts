@@ -369,14 +369,18 @@ export default class ArticleTable {
   ): IArticle {
     const { saved, publishTitle, related } = db.transaction(() => {
       const current = this.getArticleById(db, article.id);
-      const planned = prepareCanonicalContentTitle(db, current.contentId, article.title);
+      // 整篇保存携带的旧标题不能覆盖同一正文尚未投影的实时输入。
+      const rename = article.title !== current.title;
+      const planned = rename
+        ? prepareCanonicalContentTitle(db, current.contentId, article.title)
+        : { title: current.title };
       const saved = this.writeArticleMetadata(
         db,
         article,
         { ...ctx, broadcastOthers: () => undefined },
         planned.title
       );
-      const related = projectContentTitle(db, current.contentId, saved.title);
+      const related = rename ? projectContentTitle(db, current.contentId, saved.title) : [];
       return { saved, publishTitle: planned.publish, related };
     })();
     publishTitle?.();

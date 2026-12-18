@@ -317,6 +317,48 @@ describe("桌面编辑投影与资产保全", () => {
     });
   });
 
+  it.each(["", "原题"])("关联文章保存标签不重放项目标题，原题为「%s」", async original => {
+    const { local, localSessions, db, localId } = await setup();
+    const session = must(localSessions.get(localId), "本机会话");
+    const title = session.doc.getText("title");
+    db.exec(`INSERT INTO articles(id,title,create_time,update_time,content_id) VALUES(1,'',1,1,7);
+      INSERT INTO project_item(id,title,create_time,update_time,content_id,project_item_type)
+      VALUES(2,'',1,1,7,'document')`);
+    if (original) title.insert(0, original);
+    await local.project(session);
+    const article = ArticleTable.getArticleById(db, 1);
+    title.insert(0, "看看");
+    ArticleTable.updateArticle(db, { ...article, tags: ["阅读"] });
+    expect(title.toString()).toBe("看看" + original);
+    await local.project(session);
+    expect(ProjectTable.getProjectItem(db, 2)?.title).toBe("看看" + original);
+    expect(ArticleTable.getArticleById(db, 1)).toMatchObject({
+      title: "看看" + original,
+      tags: ["阅读"],
+    });
+  });
+
+  it("项目改名与未投影的输入重叠时不重复插入，也不恢复随后删除的文字", async () => {
+    const { local, localSessions, db, localId } = await setup();
+    const session = must(localSessions.get(localId), "本机会话");
+    const title = session.doc.getText("title");
+    db.exec(`INSERT INTO project_item(id,title,create_time,update_time,content_id,project_item_type)
+      VALUES(1,'',1,1,7,'document')`);
+    title.insert(0, "【动机】");
+    await local.project(session);
+    title.insert(3, "旧版");
+    ProjectTable.updateProjectItemMetadata(db, { id: 1, title: "【动机旧版】" });
+    title.delete(3, 2);
+    await local.project(session);
+    expect(title.toString()).toBe("【动机】");
+    expect(ProjectTable.getProjectItem(db, 1)?.title).toBe("【动机】");
+    title.insert(3, "新版");
+    ProjectTable.updateProjectItemMetadata(db, { id: 1, title: "【动机新版】!" });
+    expect(title.toString()).toBe("【动机新版】!");
+    await local.project(session);
+    expect(ProjectTable.getProjectItem(db, 1)?.title).toBe("【动机新版】!");
+  });
+
   it("投影期间的新输入与落库失败不会被当成本轮已保存", async () => {
     const { local, localSessions, localAssets, db, localId } = await setup();
     const session = must(localSessions.get(localId), "localSessions.get(localId)");

@@ -8,7 +8,7 @@ import {
 } from "react";
 import * as Y from "yjs";
 import { replaceText, type ContentSessionTarget, type SharedContent } from "@tau/collaboration";
-import type { ContentCollaborationBinding } from "@tau/editor-collab";
+import { holdRemoteDocumentUpdates, type ContentCollaborationBinding } from "@tau/editor-collab";
 import { EditText, type EditTextHandle } from "@tau/ui";
 import useContentSession from "@/hooks/useContentSession";
 import useCollaborationDocument from "@/hooks/useCollaborationDocument";
@@ -71,26 +71,40 @@ export const CollaborativeTitleField = forwardRef<EditTextHandle, FieldProps>(
     const presence = useCollaborationPresence(binding, !props.contentEditable || frozen);
     const container = useRef<HTMLSpanElement>(null);
     const input = useRef<EditTextHandle | null>(null);
-    const composing = useRef(false);
+    const releaseUpdates = useRef<(() => void) | undefined>(undefined);
     const selection = useRef<{ anchor: Y.RelativePosition; focus: Y.RelativePosition } | undefined>(
       undefined
     );
     const callback = useRef(onChange);
     callback.current = onChange;
-    const commitTitle = (title: string) => {
+    const readInput = useCallback(() => {
+      const value = input.current?.getValue() ?? "";
+      // Chromium 清空可编辑区域后会留下占位的 <br>。
       if (
-        composing.current ||
-        !binding ||
-        frozen ||
-        !props.contentEditable ||
-        title === binding.doc.getText("title").toString()
+        value === "\n" &&
+        container.current?.querySelector("[contenteditable]")?.innerHTML === "<br>"
       )
+        return "";
+      return value;
+    }, []);
+    const commitTitle = useCallback(() => {
+      if (releaseUpdates.current || !binding || frozen || !props.contentEditable || !input.current)
         return;
-      binding.doc.transact(
-        () => replaceText(binding.doc.getText("title"), title.slice(0, 500)),
-        binding.origin
-      );
-    };
+      const title = readInput().slice(0, 500);
+      const text = binding.doc.getText("title");
+      if (title !== text.toString())
+        binding.doc.transact(() => replaceText(text, title), binding.origin);
+    }, [binding, frozen, props.contentEditable, readInput]);
+    const finishComposition = useCallback(() => {
+      const release = releaseUpdates.current;
+      if (!release) return;
+      releaseUpdates.current = undefined;
+      try {
+        commitTitle();
+      } finally {
+        release();
+      }
+    }, [commitTitle]);
     useEffect(() => {
       if (!binding) return;
       const before = (transaction: Y.Transaction) => {
@@ -124,26 +138,22 @@ export const CollaborativeTitleField = forwardRef<EditTextHandle, FieldProps>(
         };
       };
       binding.doc.on("beforeTransaction", before);
-      binding.flushLocal = () => {
-        if (!composing.current) return;
-        composing.current = false;
-        binding.doc.transact(
-          () =>
-            replaceText(
-              binding.doc.getText("title"),
-              (input.current?.getValue() || "").slice(0, 500)
-            ),
-          binding.origin
-        );
+      const flush = binding.flushLocal;
+      const flushInputs = () => {
+        finishComposition();
+        flush?.();
       };
+      binding.flushLocal = flushInputs;
       return () => {
         binding.doc.off("beforeTransaction", before);
-        binding.flushLocal = undefined;
+        if (binding.flushLocal === flushInputs) binding.flushLocal = flush;
+        releaseUpdates.current?.();
+        releaseUpdates.current = undefined;
       };
-    }, [binding]);
+    }, [binding, finishComposition]);
     useEffect(() => {
       if (!binding || title === undefined) return;
-      if (input.current?.getValue() !== title) {
+      if (readInput() !== title) {
         input.current?.setValue(title);
         const text = container.current?.querySelector("[contenteditable]")?.firstChild;
         if (selection.current && text?.nodeType === Node.TEXT_NODE) {
@@ -168,7 +178,7 @@ export const CollaborativeTitleField = forwardRef<EditTextHandle, FieldProps>(
       }
       selection.current = undefined;
       callback.current?.(title);
-    }, [binding, title]);
+    }, [binding, title, readInput]);
     return (
       <span
         ref={container}
@@ -177,16 +187,12 @@ export const CollaborativeTitleField = forwardRef<EditTextHandle, FieldProps>(
         onFocusCapture={presence.onFocus}
         onBlurCapture={presence.onBlur}
         onInputCapture={event => {
-          if (!(event.nativeEvent as InputEvent).isComposing)
-            commitTitle(input.current?.getValue() || "");
+          if (!(event.nativeEvent as InputEvent).isComposing) commitTitle();
         }}
         onCompositionStartCapture={() => {
-          composing.current = true;
+          if (binding) releaseUpdates.current ??= holdRemoteDocumentUpdates(binding.doc);
         }}
-        onCompositionEndCapture={() => {
-          composing.current = false;
-          commitTitle(input.current?.getValue() || "");
-        }}
+        onCompositionEndCapture={finishComposition}
       >
         <EditText
           {...props}
@@ -196,7 +202,6 @@ export const CollaborativeTitleField = forwardRef<EditTextHandle, FieldProps>(
             else if (ref) ref.current = value;
           }}
           contentEditable={props.contentEditable && Boolean(binding) && !frozen}
-          onChange={commitTitle}
         />
       </span>
     );

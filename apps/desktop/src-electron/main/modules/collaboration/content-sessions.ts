@@ -270,7 +270,6 @@ export function prepareCanonicalContentTitle(
     session.info.leaving
   )
     return { title: previous || undefined };
-  if (previous === title) return { title };
   return {
     title,
     publish: () => {
@@ -288,11 +287,23 @@ export function prepareCanonicalContentTitle(
         const candidate = ContentDocumentStateTable.restore(checkpoint);
         try {
           applyContentTitleIntents(candidate, checkpoint.hash, intents);
-          Y.applyUpdate(session.doc, Y.encodeStateAsUpdate(candidate), "content-title-rename");
+          // 同一段输入可能同时存在于实时文档和基于旧检查点的改名中。保留意图的结构身份，
+          // 合并后再落实本次完整标题，避免把中间的重复文字广播给输入框。
+          Y.applyUpdate(
+            candidate,
+            Y.encodeStateAsUpdate(session.doc, Y.encodeStateVector(candidate))
+          );
+          replaceText(candidate.getText("title"), title);
+          Y.applyUpdate(
+            session.doc,
+            Y.encodeStateAsUpdate(candidate, Y.encodeStateVector(session.doc)),
+            "content-title-rename"
+          );
         } finally {
           candidate.destroy();
         }
-      } else session.doc.transact(() => replaceText(text, title), "content-title-rename");
+      } else if (previous !== title)
+        session.doc.transact(() => replaceText(text, title), "content-title-rename");
     },
   };
 }

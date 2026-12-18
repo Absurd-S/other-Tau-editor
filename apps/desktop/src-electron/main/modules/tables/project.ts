@@ -420,9 +420,15 @@ export default class ProjectTable {
     item: UpdateProjectItem,
     ctx: CommandContext = fallbackCommandContext
   ): ProjectItem | null {
-    const { saved, publishTitle } = db.transaction(() =>
-      this.writeProjectItemMetadata(db, item, ctx, item.title)
-    )();
+    const { saved, publishTitle } = db.transaction(() => {
+      const stored = db.prepare("SELECT title FROM project_item WHERE id=?").pluck().get(item.id);
+      return this.writeProjectItemMetadata(
+        db,
+        item,
+        ctx,
+        stored === item.title ? undefined : item.title
+      );
+    })();
     publishTitle?.();
     return saved;
   }

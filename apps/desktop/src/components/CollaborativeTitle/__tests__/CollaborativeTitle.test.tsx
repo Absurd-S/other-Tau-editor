@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import * as Y from "yjs";
 import { Awareness } from "y-protocols/awareness";
-import type { ContentCollaborationBinding } from "@tau/editor-collab";
+import { applyRemoteDocumentUpdate, type ContentCollaborationBinding } from "@tau/editor-collab";
 import type { EditTextHandle } from "@tau/ui";
 
 vi.mock("@/hooks/useContentSession", () => ({ default: vi.fn() }));
@@ -93,6 +93,29 @@ it("输入法选词期间 DOM 变化不提交拼音，确认后只插入一次",
     expect(title.toString()).toBe("【第七章 动机旧版】");
     expect(selection.anchorNode).toBe(input.firstChild);
     expect(selection.anchorOffset).toBe("【第七章 动机旧版".length);
+
+    const other = new Y.Doc();
+    try {
+      Y.applyUpdate(other, Y.encodeStateAsUpdate(doc));
+      other.getText("title").insert(0, "新");
+      await act(async () => {
+        input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+        input.innerText = "【第七章 动机旧版zhu】";
+        selection.collapse(input.firstChild, "【第七章 动机旧版zhu".length);
+        applyRemoteDocumentUpdate(doc, Y.encodeStateAsUpdate(other), "ipc");
+      });
+      expect(input.innerText).toBe("【第七章 动机旧版zhu】");
+      await act(async () => {
+        input.innerText = "【第七章 动机旧版注】";
+        selection.collapse(input.firstChild, "【第七章 动机旧版注".length);
+        input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+      });
+      expect(title.toString()).toBe("新【第七章 动机旧版注】");
+      expect(input.innerText).toBe(title.toString());
+      expect(selection.anchorOffset).toBe("新【第七章 动机旧版注".length);
+    } finally {
+      other.destroy();
+    }
   } finally {
     await act(async () => root.unmount());
     host.remove();

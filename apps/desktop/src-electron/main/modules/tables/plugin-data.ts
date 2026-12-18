@@ -682,7 +682,10 @@ export default class PluginDataTable {
           );
         } else if (request.entity === "article") {
           const article = ArticleTable.getArticleById(db, request.id);
-          const title = prepareCanonicalContentTitle(db, article.contentId, patch.title);
+          const title =
+            patch.title === undefined
+              ? { title: article.title }
+              : prepareCanonicalContentTitle(db, article.contentId, patch.title);
           ArticleTable.writeArticleMetadata(
             db,
             {
