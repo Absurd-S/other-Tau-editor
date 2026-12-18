@@ -9,6 +9,7 @@ import {
   type ContentWriteContext,
 } from "./content-write-context";
 import { closeBeforeLibraryReplacement, databaseReplacementState } from "./database-runtime";
+import { isMobileForeground } from "./mobile-lifecycle";
 import type { MobileReplicaHost } from "./replica-host";
 
 type Stop = () => Promise<void>;
@@ -194,6 +195,14 @@ export async function syncMobileReplicaBackgroundNow(
   assertContentWriteContext(context);
   if (current !== owner || current.lease?.closed) throw new Error("DATABASE_REPLACED");
 }
+export async function restoreMissingMobileSession(database: string, id: string) {
+  const current = owner;
+  if (!current?.context || current.database !== database || current.lease?.closed) return false;
+  assertContentWriteContext(current.context);
+  const restored = await current.host?.restoreMissingSession(id);
+  assertContentWriteContext(current.context);
+  return restored && owner === current && !current.lease?.closed;
+}
 export async function resolveMobileReplicaResource(
   context: ContentWriteContext,
   reference: string
@@ -244,6 +253,15 @@ export async function cancelMobileReplicaCollection(
   assertContentWriteContext(context);
   if (owner !== current || current.lease?.closed) throw new Error("DATABASE_REPLACED");
 }
+function loadReplicaModules() {
+  return Promise.all([
+    import("./replica-registration"),
+    import("./replica-registration-storage"),
+    import("./replica-host"),
+    import("../app/plugins/replica"),
+  ]);
+}
+
 export function startMobileReplicaBackground(
   database: string,
   registry?: RendererSyncRegistry,
@@ -266,7 +284,13 @@ export function startMobileReplicaBackground(
       return subscribeReplicaNotices(context);
     },
     async connect(check) {
-      if (!registry) return;
+      if (!registry) {
+        // 插件启动期间预载同步代码，登记与网络仍等待当前资料库的提供方就绪。
+        void loadReplicaModules().catch(() =>
+          console.warn("[replica] 同步模块预载未完成，就绪时重试")
+        );
+        return;
+      }
       if (!context) throw new Error("DATABASE_REPLACED: 同步后台尚未取得资料库上下文");
       const current = context;
       const active = () => {
@@ -278,12 +302,7 @@ export function startMobileReplicaBackground(
         { mobileReplicaRegistrations },
         { bindMobileReplicaLifecycle },
         { openMobileReplicaProvider, supportsReplicaBackground },
-      ] = await Promise.all([
-        import("./replica-registration"),
-        import("./replica-registration-storage"),
-        import("./replica-host"),
-        import("../app/plugins/replica"),
-      ]);
+      ] = await loadReplicaModules();
       active();
       const host = await restoreMobileReplicaRegistration({
         preparation,
@@ -311,14 +330,39 @@ export function startMobileReplicaBackground(
       currentOwner.diagnostics = host.diagnostics;
       currentOwner.host = host;
       let stopCaptured: (() => void) | undefined;
+      let wakeTimer: ReturnType<typeof setTimeout> | undefined;
+      let stopWaiting: (() => void) | undefined;
+      const clearWake = () => {
+        clearTimeout(wakeTimer);
+        wakeTimer = undefined;
+        stopWaiting?.();
+        stopWaiting = undefined;
+      };
+      const wake = () => {
+        clearWake();
+        if (!lease.closed && owner === currentOwner) host.localCommitted();
+      };
+      const captured = () => {
+        if (lease.closed || owner !== currentOwner) return;
+        if (!preparation || !isMobileForeground() || host.status.phase === "syncing") return wake();
+        if (wakeTimer !== undefined) return;
+        // 原生提交事件可能先于正文保存回执。让正文和紧随其后的历史、资源一起进入捕获。
+        wakeTimer = setTimeout(() => {
+          const work = preparation();
+          if (!work?.subscribe || !work.pending()) return wake();
+          wakeTimer = setTimeout(wake, 2000);
+          stopWaiting = work.subscribe(() => {
+            if (!work.pending()) wake();
+          });
+        }, 32);
+      };
       try {
         const { subscribeReplicaCaptured } = await import("./replica-notices");
         active();
-        stopCaptured = await subscribeReplicaCaptured(current, () => {
-          if (!lease.closed && owner === currentOwner) host.localCommitted();
-        });
+        stopCaptured = await subscribeReplicaCaptured(current, captured);
         active();
       } catch (error) {
+        clearWake();
         stopCaptured?.();
         unsubscribe();
         await host.close();
@@ -326,6 +370,7 @@ export function startMobileReplicaBackground(
       }
       const stop = bindMobileReplicaLifecycle(host);
       return async () => {
+        clearWake();
         stopCaptured?.();
         try {
           await stop();

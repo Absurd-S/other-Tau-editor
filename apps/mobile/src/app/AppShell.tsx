@@ -1,7 +1,6 @@
 import { StartupLoading } from "./StartupLoading";
 import { shellT } from "./shell.binding";
 import { cardsTranslator } from "../features/cards/i18n";
-import { waitForMobilePluginReady } from "./plugins/content";
 import { MobilePluginProvider } from "./plugins/PluginProvider";
 // AppShell：全局数据编排 + Provider 组装。导航/页面/浮层全部交给 router。
 
@@ -268,21 +267,6 @@ function AppShellInner() {
     setStartupState({ phase: "ready" });
     return true;
   });
-
-  const { refreshVersions } = bootstrap;
-  const { refreshResourceStatus } = resourceSync;
-  const syncProviderId = syncSettings.safeSetting?.sync.plugin?.id;
-  useEffect(() => {
-    if (!ready || !databaseName || !syncProviderId) return;
-    const controller = new AbortController();
-    void waitForMobilePluginReady(controller.signal, databaseName)
-      .then(async () => {
-        if (controller.signal.aborted) return;
-        await Promise.allSettled([refreshVersions(), refreshResourceStatus()]);
-      })
-      .catch(() => undefined);
-    return () => controller.abort();
-  }, [ready, databaseName, syncProviderId, refreshVersions, refreshResourceStatus]);
 
   useEffect(() => {
     if (initialized.current) return;

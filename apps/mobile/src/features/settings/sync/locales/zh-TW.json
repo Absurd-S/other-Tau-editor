@@ -380,7 +380,7 @@
   "automatic.capturePending": "本機資料仍在變動。變更已保留，請暫停編輯後重試，無需重新配對。",
   "automatic.pageIO": "讀取或寫入同步資料失敗。請檢查可用儲存空間後重試。若仍失敗，請傳送錯誤回報。",
   "automatic.errorFallbackDesc": "本次同步未能完成，本機修改已安全保留。",
-  "automatic.backgroundHint": "可以離開此頁。切換到其他應用程式會暫停同步，回到 Tau 後繼續。",
+  "automatic.backgroundHint": "可以離開此頁。切換應用程式或鎖定螢幕後，同步可能暫停。首次同步或變更較多時，建議讓 Tau 保持在前景。",
   "automatic.moreActions": "更多同步操作",
   "automatic.pauseDesc": "本機修改會保留，恢復後繼續同步",
   "automatic.diagnosticsSection": "診斷與回饋",

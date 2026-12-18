@@ -94,7 +94,7 @@ export class MobileReplicaHost {
   private needsRecovery = false;
   private recoveryFailures = 0;
   private recoveryTimer?: ReturnType<typeof setTimeout>;
-  private sessionObservations: SessionObservations = {};
+  private sessionObservations: SessionObservations = { persistent: true };
   private background?: ReturnType<typeof startBackgroundTask> & {
     system: boolean;
     workId?: string;
@@ -252,6 +252,18 @@ export class MobileReplicaHost {
       this.check();
     });
   }
+  async restoreMissingSession(id: string) {
+    const scope = this.registration.scope;
+    const check = () => {
+      this.check();
+      if (this.closed || this.optimizing || this.registration.scope !== scope)
+        throw new Error("REPLICA_CLOSED");
+    };
+    check();
+    return mobilePdfSessionSync(scope, check, this.transport, this.diagnostics, reference =>
+      this.resolveResource(reference)
+    ).restoreMissing(id);
+  }
   async resolveResource(reference: string) {
     this.check();
     const session = this.session;
@@ -287,7 +299,7 @@ export class MobileReplicaHost {
     return task;
   }
   private updateScope(scope: MobileCaptureScope): void {
-    this.sessionObservations = {};
+    this.sessionObservations = { persistent: true };
     this.registration = {
       ...this.registration,
       scope: structuredClone(scope),
@@ -912,6 +924,21 @@ export class MobileReplicaHost {
     const until = Date.now() + budgetMs;
     if (this.background && Date.now() >= this.background.until) await this.pause();
     if (!available() || Date.now() >= until) return "stale";
+    // 系统检查可能早于实时收尾结束。共用串行收发和原截止时间，避免重开资料库。
+    const drain = this.background;
+    if (drain && !drain.system && this.canPrepareInBackground && this.session) {
+      const current = () =>
+        available() && this.background === drain && Date.now() < Math.min(until, drain.until);
+      try {
+        const done = await this.session.sync.runBackgroundCheck();
+        if (!current()) return "stale";
+        return done && !this.systemUploadPending ? "done" : "retry";
+      } catch (error) {
+        if (!current()) return "stale";
+        this.diagnostics.changed("lifecycle", "resume", {}, error);
+        return "retry";
+      }
+    }
     if (this.busyForSystemWork) return "busy";
     if (this.retryState?.retryAt && Date.now() < this.retryState.retryAt) return "retry";
 

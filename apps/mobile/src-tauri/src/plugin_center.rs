@@ -532,7 +532,7 @@ pub async fn plugin_center_refresh(app: AppHandle) -> Result<Value, CenterError>
         crate::plugins::save_center_statuses(&app, &origin_name, items)
             .map_err(|message| error(500, "STORAGE_ERROR", &message))?;
     }
-    let inventory = crate::plugins::plugin_packages(app)
+    let inventory = crate::plugins::plugin_packages(app, Some(true))
         .map_err(|message| error(500, "STORAGE_ERROR", &message))?;
     Ok(
         json!({"origin":origin_name,"blockedPluginIds":inventory["packages"].as_array().into_iter().flatten().filter(|item|item["blocked"]==true).map(|item|item["id"].clone()).collect::<Vec<_>>()}),

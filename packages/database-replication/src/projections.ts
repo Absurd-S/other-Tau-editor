@@ -24,6 +24,8 @@ export interface ReplicaProjector {
   readonly tables: readonly string[];
   /** 本机表读取依赖；未声明时保守重建。 */
   readonly localInputs?: readonly string[];
+  /** 只有完整捕获行能确定影响范围时，才允许按行刷新本机依赖。 */
+  canProjectLocalChange?(change: CapturedRow): boolean;
   /** 只有完全由这些投影列组成的更新，才可在未重算时接续已完成状态。 */
   readonly ignoredUpdateColumns?: Readonly<Record<string, readonly string[]>>;
   readonly refreshDay?: (previousDay?: string) => readonly string[];
@@ -161,10 +163,16 @@ export class ReplicaProjections {
   }
   queueCaptured(changes: readonly CapturedRow[], bytes: number) {
     if (typeof this.#pending === "object" && changes.length) this.#pending = true;
-    if (!this.#projector || this.#pending) return;
+    const projector = this.#projector;
+    if (!projector || this.#pending) return;
     if (
       this.#capturedBytes + bytes > ReplicaProjections.captureLimit ||
-      this.observesLocalTables(changes.map(change => change.table))
+      !projector.localInputs ||
+      changes.some(
+        change =>
+          projector.localInputs?.includes(change.table) &&
+          !projector.canProjectLocalChange?.(change)
+      )
     )
       return this.invalidate();
     if (changes.every(change => this.ignoresUpdate(change))) return;

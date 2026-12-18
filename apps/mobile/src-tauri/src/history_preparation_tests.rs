@@ -747,7 +747,15 @@ fn configured_replica_archive_receipt_cache_seal_and_capture_roll_back_and_retry
     assert!(f.run().prepared);
     assert_eq!(f.count(), 2);
     assert!(f.cache.query_row("SELECT json_extract(metadata,'$.sealed') IS 1 FROM local_content_history WHERE operation_id='captured-edit'",[],|row|row.get::<_,bool>(0)).unwrap());
+    // 连续保存会再次归档相同的头。临时表写入曾让下一次捕获误判为未受管写入。
+    let before = crate::database::replica_commit::token(&f.db).unwrap();
     assert!(f.run().prepared);
+    let after = crate::database::replica_commit::token(&f.db).unwrap();
+    assert!(
+        before == after
+            || crate::database::capture::continuation_batches(&before, &after) == Some(vec![]),
+        "repeated archival broke the verified capture chain"
+    );
     assert_eq!(
         f.db.query_row("SELECT count(*) FROM replica_capture_batches", [], |row| {
             row.get::<_, i64>(0)

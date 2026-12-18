@@ -155,7 +155,7 @@ pub(super) fn get_meta(conn: &Connection, key: &str) -> Result<Option<String>, S
     Ok(value)
 }
 
-fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
+pub(super) fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
     let now = now_millis();
     conn.execute(
         "

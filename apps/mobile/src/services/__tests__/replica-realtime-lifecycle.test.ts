@@ -317,7 +317,14 @@ it.each(["重复隐藏", "连接中断", "系统挂起", "系统唤醒", "仅原
         return;
       }
       publish("before-expiry");
-      notify();
+      if (scenario === "系统唤醒") {
+        // 真机后台页面冻结前，系统检查必须能通过原会话补拉遗漏的推送。
+        await vi.advanceTimersByTimeAsync(20_000);
+        const signal = new AbortController().signal;
+        await expect(host.runSystemWork(false, 90_000, signal, "early")).resolves.toBe("done");
+        expect(titles()).toEqual(["before-expiry"]);
+        expect(subscriptions).toBe(1);
+      } else notify();
       if (scenario === "连接中断") disconnect();
       await vi.advanceTimersByTimeAsync(30_000);
       expect(titles()).toEqual(["before-expiry"]);

@@ -52,8 +52,25 @@ export function contentReplicaProjection(
     "UPDATE contents SET ref_count=? WHERE id=? AND ref_count IS NOT ?"
   );
   const pendingIntent = db.prepare(
-    "SELECT 1 FROM content_document_intents WHERE content_id=? LIMIT 1"
+    "SELECT kind FROM content_document_intents WHERE content_id=? ORDER BY kind='snapshot' DESC LIMIT 1"
   );
+  const intentColumns = db.prepare("PRAGMA table_info(content_document_intents)").all() as {
+    name: string;
+  }[];
+  const ownerColumn = intentColumns.findIndex(column => column.name === "content_id");
+  const intentOwner = (change: CapturedRow) => {
+    if (
+      change.table !== "content_document_intents" ||
+      change.retained ||
+      change.operation === "update"
+    )
+      return;
+    const values = change.operation === "insert" ? change.newValues : change.oldValues;
+    if (values.length !== intentColumns.length) return;
+    const id = values[ownerColumn];
+    if (typeof id !== "bigint" && typeof id !== "number") return;
+    if (Number.isSafeInteger(Number(id)) && Number(id) > 0) return Number(id);
+  };
   const entities = scope?.entities ?? entityRetentionProjection(db, profile, scope);
   const localPins = db
     .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_assistant_content_pin'")
@@ -149,6 +166,8 @@ export function contentReplicaProjection(
       );
     const ids = new Set<number>();
     for (const change of changes) {
+      const owner = intentOwner(change);
+      if (owner !== undefined) ids.add(owner);
       const indices = watched.get(change.table);
       if (!indices) continue;
       const table = profile.tables.find(table => table.name === change.table)!;
@@ -220,6 +239,7 @@ export function contentReplicaProjection(
   };
   return {
     localInputs: contentProjectionInputs,
+    canProjectLocalChange: change => intentOwner(change) !== undefined,
     tables,
     apply(changes, source, logicalTables) {
       if (!scope?.entities) entities.begin();
@@ -275,9 +295,11 @@ export function contentReplicaProjection(
             }
           | undefined;
         if (!row) continue;
+        // 快照意图保存的是尚未并入协同状态的正文，旧检查点不能回写其正文和修订。
+        const pending = pendingIntent.get(contentId) as { kind: string } | undefined;
+        if (pending?.kind === "snapshot") continue;
         const rawState = readDocumentState(row.state);
         const hash = createHash("sha256").update(rawState).digest("hex");
-        const pending = Boolean(pendingIntent.get(contentId));
         const titlePending = !pending && titleOwners.some(owner => Boolean(owner.get(contentId)));
         if (row.state_hash === hash && row.projection_revision === row.revision && !titlePending)
           continue;

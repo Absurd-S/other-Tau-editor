@@ -154,6 +154,12 @@ export function mainReplicaStoreOptions(
               localInputs: projections.every(projection => projection.localInputs !== undefined)
                 ? [...new Set(projections.flatMap(projection => projection.localInputs ?? []))]
                 : undefined,
+              canProjectLocalChange: change =>
+                projections.every(
+                  projection =>
+                    !projection.localInputs?.includes(change.table) ||
+                    projection.canProjectLocalChange?.(change) === true
+                ),
               tables: [...new Set(projections.flatMap(projection => projection.tables))],
               apply(changes, source, logicalTables) {
                 entities?.begin();

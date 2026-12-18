@@ -33,7 +33,10 @@ import type { MobileCaptureScope, ReplicaInvoke } from "./replica-capture";
 import { trackLibraryRequest } from "./ipc-requests";
 import { trimReplicaResourceCache } from "@tau/database-replication/resource-cache";
 import { replicaLocalResourceGcPlanPages } from "@tau/database-replication/resource-gc-fence";
-import { ReplicaResourceObjects } from "@tau/database-replication/resource-objects";
+import {
+  ReplicaResourceObjects,
+  type ResourceProofs,
+} from "@tau/database-replication/resource-objects";
 import type { ReplicaResourceGcInspection } from "@tau/database-replication/resource-gc-participant";
 
 type ResourceProgress = NonNullable<ReplicationStatus["resources"]>;
@@ -192,8 +195,8 @@ export class MobileReplicaResources {
       throw new Error("RESOURCE_INVALID: 原生资源状态回执无效");
     return value as { held: boolean; evicted: boolean };
   }
-  private async refreshObjects() {
-    const changed = await this.objects.refresh(this.check);
+  private async refreshObjects(noRemoteCollection = false) {
+    const changed = await this.objects.refresh(this.check, noRemoteCollection);
     // 同一插件换目录时回收标记可能完全相同，旧目录的分片回执不能沿用。
     const target = this.provider.targetIdentity;
     if (changed || target !== this.publicationTarget) this.resetPublication();
@@ -212,7 +215,8 @@ export class MobileReplicaResources {
     upload?: ReplicaResourceUpload,
     check = this.check,
     onTransfer?: ReplicaResourceSyncContext["onTransfer"],
-    shouldYield?: ReplicaResourceSyncContext["shouldYield"]
+    shouldYield?: ReplicaResourceSyncContext["shouldYield"],
+    proofs?: ResourceProofs
   ): Promise<boolean> {
     if (!requested && (await this.readSyncState(id)).evicted) return true;
     await refresh();
@@ -272,8 +276,12 @@ export class MobileReplicaResources {
         check();
         let uploaded = false;
         if (!this.published.has(this.objects.name(part.sha256))) {
-          const published = await this.objects.publish(part, bytes, check, () =>
-            this.uploads.allowWrite(id, manifest.size, !!upload)
+          const published = await this.objects.publish(
+            part,
+            bytes,
+            check,
+            () => this.uploads.allowWrite(id, manifest.size, !!upload),
+            proofs
           );
           if (!published.available && upload) return false;
           uploaded = published.uploaded;
@@ -490,7 +498,7 @@ export class MobileReplicaResources {
     let refreshed = false;
     const refresh = async () => {
       if (refreshed) return;
-      await this.refreshObjects();
+      await this.refreshObjects(context?.noRemoteCollection);
       refreshed = true;
     };
     await refresh();
@@ -505,17 +513,51 @@ export class MobileReplicaResources {
       ? await this.endpoint.rows(replicaResourcePageSql(limit, fact, page.ids))
       : [];
     page.reconcile(rows);
+    const manifests = new Map<string, ChunkManifest>();
+    const readManifest = (row: Record<string, unknown>, id: string) => {
+      const cached = manifests.get(id);
+      if (cached) return cached;
+      if (typeof row.manifest !== "string") throw new Error("RESOURCE_INVALID: 资源清单不是文本");
+      const manifest = readResourceMaterial(JSON.parse(row.manifest), bytesHash);
+      if (manifest.rootHash !== id || isUnavailableResource(manifest))
+        throw new Error("RESOURCE_INVALID");
+      manifests.set(id, manifest);
+      return manifest;
+    };
+    let proofs: ResourceProofs | undefined;
+    let confirmed = 0;
+    if (rows.length && this.provider.proveObjects && !context?.shouldYield?.()) {
+      const parts: ChunkManifest["chunks"][number][] = [];
+      for (const row of rows) {
+        try {
+          const manifest = readManifest(row, resourceReferenceId(`tau-resource:${row.id}`));
+          for (const part of manifest.chunks) {
+            if (!this.published.has(this.objects.name(part.sha256))) parts.push(part);
+            if (parts.length === 16) break;
+          }
+          if (parts.length === 16) break;
+        } catch {
+          // 坏清单仍在逐件上传时单独报告，不阻塞同页其他附件。
+          continue;
+        }
+      }
+      const verify = await this.objects.prepareProofs(parts, this.check);
+      if (verify)
+        proofs = (name, bytes) => {
+          if (!verify(name, bytes)) return false;
+          confirmed++;
+          return true;
+        };
+    }
     const withinBudget = replicaResourcePageBudget();
+    const shouldYield = () => context?.shouldYield?.(proofs ? "proofs" : undefined) ?? false;
     let examined = 0;
     for (const row of rows) {
-      if (context?.shouldYield?.() || !withinBudget(examined)) break;
+      if (shouldYield() || !withinBudget(examined)) break;
       const id = resourceReferenceId(`tau-resource:${row.id}`);
       examined++;
       try {
-        if (typeof row.manifest !== "string") throw new Error("RESOURCE_INVALID: 资源清单不是文本");
-        const manifest = readResourceMaterial(JSON.parse(row.manifest), bytesHash);
-        if (manifest.rootHash !== id || isUnavailableResource(manifest))
-          throw new Error("RESOURCE_INVALID");
+        const manifest = readManifest(row, id);
         await page.upload(id, part =>
           this.transfer(
             id,
@@ -525,7 +567,8 @@ export class MobileReplicaResources {
             part,
             this.check,
             context?.onTransfer,
-            context?.shouldYield
+            shouldYield,
+            proofs
           )
         );
         this.failures.delete(id);
@@ -535,6 +578,12 @@ export class MobileReplicaResources {
         this.failures.set(id, error instanceof Error ? error.message : String(error));
       }
     }
+    if (proofs)
+      this.diagnostics.emit("resource", "summary", {
+        tables: ["resource_blobs"],
+        count: examined,
+        checkedScopes: confirmed,
+      });
     const outstanding = page.queue.candidates;
     const pending = outstanding.size;
     const failed = [...this.failures]

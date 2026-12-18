@@ -404,14 +404,21 @@ export class LocalContentPreparation {
       stateHash: archived.stateHash ?? undefined,
     };
     try {
-      const result = await tauri.prepareContentHistory(
-        context,
-        archived,
-        trace,
-        "resources",
-        check,
-        this.replay.calculate
-      );
+      const prepare = () =>
+        tauri.prepareContentHistory(
+          context,
+          archived,
+          trace,
+          "resources",
+          check,
+          this.replay.calculate
+        );
+      let result = await prepare();
+      // 连续保存可能超过一页。已有进展时再取一页，避免同一篇正文等到下一轮。
+      if (!result.prepared && recent && !this.changedIds.has(id) && trace.resources?.versions) {
+        check();
+        result = await prepare();
+      }
       settle();
       if (!result.prepared) defer(1000);
       return { ...detail, status: "prepared", pending: !result.prepared };

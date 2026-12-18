@@ -24,6 +24,15 @@ pub fn resolve_app_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app_data_dir.join(APP_DIR_NAME))
 }
 
+// 系统数据目录可能经符号链接挂载。只解析系统前缀，库目录及文件仍由 SQLite NOFOLLOW 校验。
+pub(crate) fn resolve_maintenance_root(app: &AppHandle) -> Result<PathBuf, String> {
+    let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    Ok(base
+        .canonicalize()
+        .map_err(|e| e.to_string())?
+        .join(APP_DIR_NAME))
+}
+
 pub fn resolve_setting_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(resolve_app_dir(app)?.join("setting.json"))
 }

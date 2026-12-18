@@ -1024,6 +1024,49 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       await resumedSessions.receive();
       expect(sessionPages).toBe(stablePages);
 
+      // 冷重开不能重读所有历史，单条计数失真仍要按原件修复。
+      const storage = new Map<string, string>();
+      const reread = new Set<string>();
+      const reopen = () =>
+        mobilePdfSessionSync(
+          scope,
+          () => undefined,
+          async <T>(command: string, args: { payload: unknown }) => {
+            const request = (args.payload as { request?: { action: string; id?: string } }).request;
+            if (request?.action === "records" && request.id) reread.add(request.id);
+            return input.transport<T>(command, args);
+          },
+          undefined,
+          undefined,
+          { persistent: true }
+        );
+      vi.stubGlobal("window", {
+        localStorage: { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) },
+      });
+      try {
+        await reopen().receive();
+        expect(reread.has("live-pdf")).toBe(true);
+        expect(reread.has("pdf-session")).toBe(true);
+        reread.clear();
+        await reopen().receive();
+        expect(reread.size).toBe(0);
+        await port.request({
+          action: "unmanaged",
+          sql: "UPDATE chat_session SET message_count=0 WHERE id='live-pdf'",
+        });
+        await reopen().receive();
+        expect(reread).toEqual(new Set(["live-pdf"]));
+        expect(
+          current.prepare("SELECT message_count FROM chat_session WHERE id='live-pdf'").get()
+        ).toEqual({ message_count: 2 });
+        reread.clear();
+        for (const key of storage.keys()) storage.set(key, "[]");
+        await reopen().receive();
+        expect(reread.has("pdf-session")).toBe(true);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+
       const noChangeBefore = statSync(livePath);
       let confirmed: unknown;
       const coldReceiver = mobilePdfSessionSync(

@@ -20,8 +20,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { archiveMobileReplicaResource } from "./replica-resources";
 import type { MobileCaptureScope, ReplicaInvoke } from "./replica-capture";
 import { trackLibraryRequest } from "./ipc-requests";
+import { sessionCache, sessionStamp } from "./replica-session-cache";
 
 interface Access {
+  reuse?(id: string, target: SessionTarget): boolean;
   onMissingSession?(): void;
   diagnostics?: ReplicaDiagnostics;
   resolve?(reference: string): Promise<string | undefined>;
@@ -42,7 +44,11 @@ interface SessionPage {
   targets?: Record<string, SessionTarget>;
 }
 
-export type SessionObservations = Partial<Record<"capture" | "apply", string>>;
+export interface SessionObservations {
+  persistent?: boolean;
+  capture?: string;
+  apply?: string;
+}
 
 export function mobilePdfSessionSync(
   scope: MobileCaptureScope,
@@ -78,7 +84,7 @@ export function mobilePdfSessionSync(
   };
   const coalesce = <Args extends unknown[]>(
     phase: "capture" | "apply",
-    operation: (...args: Args) => Promise<{ count: number; retry: boolean }>
+    operation: (input: Access, ...args: Args) => Promise<{ count: number; retry: boolean }>
   ) => {
     return async (...args: Args) => {
       const previous = observations[phase];
@@ -103,11 +109,48 @@ export function mobilePdfSessionSync(
             ...detail,
             scopeHash: before === null ? undefined : replicaDiagnosticId(before),
           });
-        const result = await operation(...args);
-        if (!result.retry && before !== null && (await observe()) === before)
+        const cache =
+          observations.persistent && before !== null && typeof window !== "undefined"
+            ? sessionCache(frozen, phase)
+            : undefined;
+        const saved = cache?.read();
+        if (saved && saved.digest === before) {
           observations[phase] = before;
+          diagnostics?.emit(phase, "prepared", {
+            ...detail,
+            count: 0,
+            scopeCount: saved.entries.size,
+            checkedScopes: 0,
+            durationMs: Date.now() - started,
+          });
+          return 0;
+        }
+        const stamps = new Set<string>();
+        let total = 0,
+          reused = 0;
+        const result = await operation(
+          {
+            ...access,
+            reuse(id, target) {
+              total++;
+              const stamp = cache && sessionStamp(id, target);
+              if (!stamp) return false;
+              stamps.add(stamp);
+              if (!saved?.entries.has(stamp)) return false;
+              reused++;
+              return true;
+            },
+          },
+          ...args
+        );
+        if (!result.retry && before !== null && (await observe()) === before) {
+          observations[phase] = before;
+          cache?.save(before, stamps);
+        }
         diagnostics?.emit(phase, "prepared", {
           ...detail,
+          scopeCount: total,
+          checkedScopes: total - reused,
           count: result.count,
           waiting: Number(result.retry),
           durationMs: Date.now() - started,
@@ -142,15 +185,68 @@ export function mobilePdfSessionSync(
         transport
       ),
   };
+  const install: SessionReceiver["install"] = async (
+    id,
+    revision,
+    bytes,
+    recordsRevision,
+    unchanged
+  ) => {
+    check();
+    if (unchanged && recordsRevision !== undefined)
+      return call({
+        action: "confirm",
+        id,
+        revision,
+        ...(recordsRevision === undefined ? {} : { recordsRevision }),
+      });
+    const stage = await trackLibraryRequest(
+      transport<{ leaseId: string; uploadId: string }>("replica_pdf_sessions", {
+        payload: payload({ action: "stageOpen" }),
+      }),
+      "replica_pdf_sessions"
+    );
+    try {
+      check();
+      for (let offset = 0; offset < bytes.length; offset += 64 * 1024)
+        await call({
+          action: "stageWrite",
+          ...stage,
+          offset,
+          data: Buffer.from(bytes.subarray(offset, offset + 64 * 1024)).toString("base64"),
+        });
+      return await access.request({
+        action: "install",
+        id,
+        revision,
+        ...(recordsRevision === undefined ? {} : { recordsRevision }),
+        ...stage,
+      });
+    } finally {
+      await trackLibraryRequest(
+        transport("replica_pdf_sessions", {
+          payload: payload({ action: "stageClose", ...stage }),
+        }),
+        "replica_pdf_sessions"
+      );
+    }
+  };
   return {
-    capture: coalesce("capture", async () => ({
-      count: await prepareMobilePdfSessions(access, captured),
+    // 点击缺失的对话时只恢复这一份，仍由原生端复核文件和记录的版本。
+    async restoreMissing(id: string) {
+      const target = await call<SessionTarget>({ action: "target", id });
+      if (target.size !== null) return true;
+      const result = await receiveSession({ ...access, install }, id, target, new Map());
+      return result === "installed";
+    },
+    capture: coalesce("capture", async input => ({
+      count: await prepareMobilePdfSessions(input, captured),
       retry: false,
     })),
-    receive: coalesce("apply", (failed: readonly { id: string }[] = []) =>
+    receive: coalesce("apply", (input, failed: readonly { id: string }[] = []) =>
       receiveMobilePdfSessions(
         {
-          ...access,
+          ...input,
           // 本轮已拒绝的坏片不能在投影时立即重试。
           resolve:
             resolve &&
@@ -158,46 +254,7 @@ export function mobilePdfSessionSync(
               failed.some(item => item.id === resourceReferenceId(reference))
                 ? Promise.resolve(undefined)
                 : resolve(reference)),
-          install: async (id, revision, bytes, recordsRevision, unchanged) => {
-            check();
-            if (unchanged && recordsRevision !== undefined)
-              return call({
-                action: "confirm",
-                id,
-                revision,
-                ...(recordsRevision === undefined ? {} : { recordsRevision }),
-              });
-            const stage = await trackLibraryRequest(
-              transport<{ leaseId: string; uploadId: string }>("replica_pdf_sessions", {
-                payload: payload({ action: "stageOpen" }),
-              }),
-              "replica_pdf_sessions"
-            );
-            try {
-              check();
-              for (let offset = 0; offset < bytes.length; offset += 64 * 1024)
-                await call({
-                  action: "stageWrite",
-                  ...stage,
-                  offset,
-                  data: Buffer.from(bytes.subarray(offset, offset + 64 * 1024)).toString("base64"),
-                });
-              return await access.request({
-                action: "install",
-                id,
-                revision,
-                ...(recordsRevision === undefined ? {} : { recordsRevision }),
-                ...stage,
-              });
-            } finally {
-              await trackLibraryRequest(
-                transport("replica_pdf_sessions", {
-                  payload: payload({ action: "stageClose", ...stage }),
-                }),
-                "replica_pdf_sessions"
-              );
-            }
-          },
+          install,
         },
         received
       )
@@ -286,16 +343,75 @@ async function sessionBytes(access: Access, id: string, revision: string, size: 
   return result;
 }
 
+type SessionReceiver = Access & {
+  install(
+    id: string,
+    revision: string,
+    bytes: Uint8Array,
+    recordsRevision: string | undefined,
+    unchanged: boolean
+  ): Promise<{ applied: boolean; revision?: string; changed?: boolean }>;
+};
+
+async function receiveSession(
+  access: SessionReceiver,
+  id: string,
+  { size, revision, recordsRevision, recordsProof, resourcesReady }: SessionTarget,
+  cache: Map<string, string>
+) {
+  if (resourcesReady === false && !access.resolve) {
+    return "unchanged";
+  }
+  const witnessed =
+    recordsRevision === undefined ? undefined : canonicalJson({ revision, recordsRevision });
+  if (witnessed !== undefined && cache.get(id) === witnessed) {
+    return "unchanged";
+  }
+  const log = await sessionRecords(access, id, revision, recordsRevision, recordsProof);
+  if (size === null && !Object.keys(log).length) {
+    // 没有可投影的历史，等目录、文件或记录变化后再检查。
+    if (witnessed !== undefined) cache.set(id, witnessed);
+    return "unchanged";
+  }
+  const stamp = (value: string) =>
+    recordsRevision === undefined
+      ? bytesHash(
+          new TextEncoder().encode(canonicalJson({ revision: value, ids: Object.keys(log).sort() }))
+        )
+      : canonicalJson({ revision: value, recordsRevision });
+  if (cache.get(id) !== stamp(revision)) {
+    const before = size === null ? undefined : await sessionBytes(access, id, revision, size);
+    const bytes = await projectSessionLog(id, log, before, "", {
+      onBranches: branches =>
+        access.diagnostics?.emit("plan", "prepared", {
+          branches,
+          chat: 1,
+          scopeHash: replicaDiagnosticId(id),
+          tables: ["chat_session_records"],
+        }),
+      check: access.check,
+      read: reference => readSessionResource(access, reference),
+    });
+    if (bytes) {
+      const unchanged =
+        before !== undefined &&
+        before.length === bytes.length &&
+        bytes.every((value, index) => before[index] === value);
+      const result = await access.install(id, revision, bytes, recordsRevision, unchanged);
+      if (result.applied) {
+        if (typeof result.revision !== "string" || typeof result.changed !== "boolean")
+          throw new Error("PDF 对话接收缺少文件见证");
+        cache.set(id, stamp(result.revision));
+        return result.changed ? "installed" : "unchanged";
+      }
+    }
+    return "retry";
+  }
+  return "unchanged";
+}
+
 async function receiveMobilePdfSessions(
-  access: Access & {
-    install(
-      id: string,
-      revision: string,
-      bytes: Uint8Array,
-      recordsRevision: string | undefined,
-      unchanged: boolean
-    ): Promise<{ applied: boolean; revision?: string; changed?: boolean }>;
-  },
+  access: SessionReceiver,
   cache = new Map<string, string>()
 ): Promise<{ count: number; retry: boolean }> {
   let after: string | null = null,
@@ -307,65 +423,13 @@ async function receiveMobilePdfSessions(
     if (!ids.length) break;
     for (const id of ids) {
       seen.add(id);
-      const { size, revision, recordsRevision, recordsProof, resourcesReady } =
-        targets?.[id] ??
-        (await access.request<SessionTarget>({
-          action: "target",
-          id,
-        }));
-      if (resourcesReady === false && !access.resolve) {
-        after = id;
-        continue;
-      }
-      const witnessed =
-        recordsRevision === undefined ? undefined : canonicalJson({ revision, recordsRevision });
-      if (witnessed !== undefined && cache.get(id) === witnessed) {
-        after = id;
-        continue;
-      }
-      const log = await sessionRecords(access, id, revision, recordsRevision, recordsProof);
-      if (size === null && !Object.keys(log).length) {
-        // 没有可投影的历史，等目录、文件或记录变化后再检查。
-        if (witnessed !== undefined) cache.set(id, witnessed);
-        after = id;
-        continue;
-      }
-      const stamp = (value: string) =>
-        recordsRevision === undefined
-          ? bytesHash(
-              new TextEncoder().encode(
-                canonicalJson({ revision: value, ids: Object.keys(log).sort() })
-              )
-            )
-          : canonicalJson({ revision: value, recordsRevision });
-      if (cache.get(id) !== stamp(revision)) {
-        const before = size === null ? undefined : await sessionBytes(access, id, revision, size);
-        const bytes = await projectSessionLog(id, log, before, "", {
-          onBranches: branches =>
-            access.diagnostics?.emit("plan", "prepared", {
-              branches,
-              chat: 1,
-              scopeHash: replicaDiagnosticId(id),
-              tables: ["chat_session_records"],
-            }),
-          check: access.check,
-          read: reference => readSessionResource(access, reference),
-        });
-        if (bytes) {
-          const unchanged =
-            before !== undefined &&
-            before.length === bytes.length &&
-            bytes.every((value, index) => before[index] === value);
-          const result = await access.install(id, revision, bytes, recordsRevision, unchanged);
-          if (result.applied) {
-            if (typeof result.revision !== "string" || typeof result.changed !== "boolean")
-              throw new Error("PDF 对话接收缺少文件见证");
-            cache.set(id, stamp(result.revision));
-            if (result.changed) installed++;
-          } else retry = true;
-        } else retry = true;
-      }
+      const target =
+        targets?.[id] ?? (await access.request<SessionTarget>({ action: "target", id }));
       after = id;
+      if (access.reuse?.(id, target)) continue;
+      const result = await receiveSession(access, id, target, cache);
+      if (result === "installed") installed++;
+      if (result === "retry") retry = true;
     }
   }
   for (const id of cache.keys()) if (!seen.has(id)) cache.delete(id);
@@ -400,7 +464,8 @@ export async function prepareMobilePdfSessions(
         after = id;
         continue;
       }
-      if (observed && cache?.get(id) === observed.revision) {
+      const stamp = observed && sessionStamp(id, observed);
+      if (observed && (access.reuse?.(id, observed) || (stamp && cache?.get(id) === stamp))) {
         after = id;
         continue;
       }
@@ -408,8 +473,7 @@ export async function prepareMobilePdfSessions(
         action: "begin",
         id,
       });
-      if (!current && observed) cache?.set(id, observed.revision);
-      if (!current || cache?.get(id) === current.revision) {
+      if (!current) {
         after = id;
         continue;
       }
@@ -475,7 +539,8 @@ export async function prepareMobilePdfSessions(
         prepared += result.prepared;
         index = end;
       }
-      cache?.set(id, revision);
+      if (stamp && observed?.revision === revision && !records.length) cache?.set(id, stamp);
+      else cache?.delete(id);
       after = id;
     }
   }

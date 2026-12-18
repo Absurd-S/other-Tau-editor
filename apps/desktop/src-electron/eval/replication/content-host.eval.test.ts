@@ -232,6 +232,32 @@ it("真实正文检查点的离线并发输入合并后，两端可读投影、�
   expect(left.outcomes().every(outcome => outcome.status === "applied")).toBe(true);
 });
 
+it("手机正文已落库但快照还没归档时，刷新不能把它改回上一个检查点", async () => {
+  const store = await peer("phone");
+  await create(store, "pending");
+  const contentId = id(store, "pending");
+  const db = store.driver.db.defaultSafeIntegers(false);
+  const before = ContentDocumentTable.read(db, contentId)!;
+  const checkpoint = ContentDocumentStateTable.read(db, contentId)!;
+  // 真机的原生保存和协同归档分两次提交，期间可收到同步投影刷新。
+  const saved = db.transaction(() => {
+    const after = ContentDocumentTable.commit(
+      db,
+      contentId,
+      { ...before, content: [{ ...before.content[0], children: [{ text: "手机新增内容" }] }] },
+      { expectedRevision: before.revision, projection: true, count: 6 }
+    );
+    db.prepare(
+      "INSERT INTO content_document_intents(intent_id,content_id,base_hash,kind,payload) VALUES('pending',?,?,'snapshot',?)"
+    ).run(contentId, checkpoint.hash, JSON.stringify({ before, after }));
+    return after;
+  })();
+  const projection = contentReplicaProjection(db, store.profile);
+  db.transaction(() => projection.apply(undefined))();
+  expect(ContentDocumentTable.read(db, contentId)).toEqual(saved);
+  expect(ContentDocumentStateTable.read(db, contentId)?.projectionRevision).toBe(before.revision);
+});
+
 it("卡片与文章共用正文，删除其中一个入口后仍能跨端编辑，最后释放保留恢复原件", async () => {
   const left = await peer("a"),
     right = await peer("b", left.checkpoint());

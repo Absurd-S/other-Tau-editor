@@ -1,10 +1,15 @@
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { replicaDiagnosticError } from "@tau/database-replication/diagnostics";
-import { subscribeContentUpdateAll } from "../features/cards/contentSyncBus";
+import {
+  subscribeContentPreparation,
+  subscribeContentUpdateAll,
+} from "../features/cards/contentSyncBus";
+import { useKeepScreenAwake } from "../hooks/useKeepScreenAwake";
 import { captureContentWriteContext } from "../services/content-write-context";
 import {
   canPrepareReplicaChanges,
   startMobileReplicaBackground,
+  subscribeMobileReplicaProgress,
 } from "../services/replica-background";
 import { isMobileForeground, observeMobileLifecycle } from "../services/mobile-lifecycle";
 import { observePreparationTasks } from "../utils/perf";
@@ -28,10 +33,18 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
   const replacement = useSyncExternalStore(subscribeDatabaseReplacement, () =>
     databaseReplacementState(database)
   );
+  const [syncing, setSyncing] = useState(false);
+  useKeepScreenAwake(syncing && !replacement.active);
   useEffect(() => {
+    setSyncing(false);
     if (!database || replacement.active) return;
+    const unsubscribe = subscribeMobileReplicaProgress((context, status) => {
+      if (context.database === database && context.version === replacement.version)
+        setSyncing(status.phase === "syncing" && !status.quietCheck);
+    });
     const lease = startMobileReplicaBackground(database, sync, () => preparation.current);
     return () => {
+      unsubscribe();
       void lease.close().catch(error =>
         console.warn("[replica] 同步后台关闭未完成", {
           errorName: error instanceof Error ? error.name : "Error",
@@ -47,6 +60,10 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
     const earlyChanges = new Set<number>();
     let stopNotices: (() => void) | undefined;
     let wake = false;
+    let firstChange: number | undefined;
+    let lastChange = 0;
+    const changeDelay = () =>
+      Math.max(0, Math.min(lastChange + 180, (firstChange ?? lastChange) + 1000) - Date.now());
     let failureDelay = 0;
     let task: Promise<void> | undefined;
     const hidden = () => !isMobileForeground();
@@ -63,7 +80,9 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
       };
       if (!canRun() || task || (hidden() && !earlyChanges.size && !worker?.hasChanges)) return;
       clearTimeout(timer);
+      const editing = wake;
       wake = false;
+      firstChange = undefined;
       preparingChanges = !!(earlyChanges.size || worker?.hasChanges);
       task = (async () => {
         const context = await captureContentWriteContext(database);
@@ -82,7 +101,10 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
         for (const id of earlyChanges) worker.changed(id);
         earlyChanges.clear();
         const finish = observePreparationTasks();
-        const results = await worker.flush(context, check, hidden).finally(finish);
+        // 保存触发的准备只看已知正文，旧缓存和历史缺口仍由空闲轮次发现。
+        const results = await worker
+          .flush(context, check, () => editing || hidden())
+          .finally(finish);
         failureDelay = 0;
         const failed = results.filter(result => result.status === "failed");
         if (failed.length)
@@ -112,7 +134,10 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
           preparingChanges = false;
           if (!disposed) changed();
           if (canRun() && (!hidden() || wake || worker?.hasChanges))
-            timer = setTimeout(run, wake ? 250 : failureDelay || worker?.nextDelay || 1000);
+            timer = setTimeout(
+              run,
+              wake ? changeDelay() : failureDelay || worker?.nextDelay || 1000
+            );
         });
     };
     // 系统唤醒不触发 visibilitychange，直接接续当前库已知的正文任务。
@@ -133,17 +158,23 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
         checkWork();
       },
     };
-    const unsubscribe = subscribeContentUpdateAll(({ contentId, sourceId }) => {
-      if (sourceId === "local-content-preparation") return;
+    const schedule = (contentId: number) => {
       if (worker) worker.changed(contentId);
       else earlyChanges.add(contentId);
-      if (!wake && !task) {
+      // 连续保存等到短暂停顿再准备同一篇正文，持续输入也要定期归档。
+      lastChange = Date.now();
+      firstChange ??= lastChange;
+      if (!task) {
         clearTimeout(timer);
-        timer = setTimeout(run, 250);
+        timer = setTimeout(run, changeDelay());
       }
       wake = true;
       if (task) preparingChanges = true;
       changed();
+    };
+    const stopRequests = subscribeContentPreparation(database, schedule);
+    const unsubscribe = subscribeContentUpdateAll(({ contentId, sourceId }) => {
+      if (sourceId !== "local-content-preparation") schedule(contentId);
     });
     const onVisibility = () => {
       clearTimeout(timer);
@@ -156,6 +187,7 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
     return () => {
       disposed = true;
       preparation.current = undefined;
+      stopRequests();
       unsubscribe();
       clearTimeout(timer);
       stopVisibility();

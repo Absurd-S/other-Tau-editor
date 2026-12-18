@@ -126,6 +126,52 @@ pub(super) fn receipt_matches(
     )
 }
 
+// 只复用同一连接、同一提交水位上从头核对过的空队列。续页和指定资源必须重新读。
+pub(super) fn read_current_page(
+    conn: &mut super::main_connection::MainConnection,
+    payload: &ContentPreparationPagePayload,
+) -> Result<ContentPreparationPage, String> {
+    static EMPTY: std::sync::Mutex<Option<(String, i64)>> = std::sync::Mutex::new(None);
+    let generation = super::schema::database_generation(conn)?;
+    let token = |db: &Connection| -> Result<(String, i64), String> {
+        let temp = db
+            .query_row("PRAGMA temp.schema_version", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        Ok((super::replica_commit::token(db)?, temp))
+    };
+    let before = (payload.pending_only
+        && payload.after == 0
+        && (1..=64).contains(&payload.limit)
+        && payload.resource_content_ids.is_empty()
+        && payload.waiting_resources.is_empty()
+        && generation == payload.expected_generation
+        && conn.is_autocommit())
+    .then(|| token(conn))
+    .transpose()?;
+    if let Some(key) = &before {
+        if EMPTY.lock().is_ok_and(|saved| saved.as_ref() == Some(key)) {
+            return Ok(ContentPreparationPage {
+                content_ids: vec![],
+                history: vec![],
+                after: 0,
+                has_more: false,
+                total: None,
+            });
+        }
+    }
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let result = read_page(&tx, payload)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    if let Some(key) = before {
+        if result.content_ids.is_empty() && token(conn)? == key {
+            if let Ok(mut saved) = EMPTY.lock() {
+                *saved = Some(key);
+            }
+        }
+    }
+    Ok(result)
+}
+
 pub(super) fn read_page(
     conn: &Connection,
     payload: &ContentPreparationPagePayload,
@@ -364,6 +410,31 @@ mod tests {
         )
         .unwrap();
         assert!(!read_page(&db, &request).unwrap().content_ids.contains(&id));
+    }
+
+    #[test]
+    fn empty_queue_never_hides_a_new_intent_or_a_different_generation() {
+        let mut db = super::super::main_connection::MainConnection::new(database());
+        let mut request = payload(&db);
+        db.execute_batch("DELETE FROM content_document_intents")
+            .unwrap();
+        for _ in 0..2 {
+            assert!(read_current_page(&mut db, &request)
+                .unwrap()
+                .content_ids
+                .is_empty());
+        }
+        request.expected_generation.push('x');
+        assert!(read_current_page(&mut db, &request)
+            .unwrap_err()
+            .contains("DATABASE_REPLACED"));
+        request.expected_generation.pop();
+        db.execute_batch(r#"INSERT INTO content_document_intents(intent_id,content_id,base_hash,kind,payload)
+            VALUES('12345678123456781234567812345678',7,'initial:["source","doc-7"]','title','{"before":"","after":"new"}')"#).unwrap();
+        assert_eq!(
+            read_current_page(&mut db, &request).unwrap().content_ids,
+            [7]
+        );
     }
 
     #[test]

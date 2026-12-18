@@ -149,6 +149,52 @@ fn daily_actor_settlement_is_captured_and_replay_has_only_the_declared_effects()
 }
 
 #[test]
+fn repeated_document_edits_and_daily_settlement_keep_the_capture_chain() {
+    // 真机上同一正文第二次保存后，单独清除活动标记曾打断后续历史版本的增量捕获。
+    let mut source = database();
+    let mut scope = configuration();
+    scope.tables.push("operation_daily_actor_counts".into());
+    scope.tables.sort();
+    configure(&mut source, &scope).unwrap();
+    let before = super::super::replica_commit::token(&source).unwrap();
+    for label in ["first edit", "second edit"] {
+        let tx = transaction(&source).unwrap();
+        tx.execute("UPDATE facts SET label=?1 WHERE id=1", [label])
+            .unwrap();
+        tx.execute("INSERT INTO operation(operation_time,operation_id,operation_content_type) VALUES(1796986800000,1,'content')", []).unwrap();
+        tx.commit().unwrap();
+        super::super::operation_counts::maintain(&source, 1796986800010, false).unwrap();
+    }
+    let after = super::super::replica_commit::token(&source).unwrap();
+    let chain = continuation_batches(&before, &after).expect("活动维护不能打断受管写入");
+    assert_eq!(chain.len() as i64, count(&source));
+    let target = database();
+    target.execute_batch("BEGIN IMMEDIATE").unwrap();
+    for id in chain {
+        let applied = super::super::replica_native::apply(&target, &batch(&source, id)).unwrap();
+        assert_eq!(applied.status, rusqlite::ffi::SQLITE_OK);
+    }
+    target.execute_batch("COMMIT").unwrap();
+    assert_eq!(
+        target
+            .query_row("SELECT label FROM facts WHERE id=1", [], |r| r
+                .get::<_, String>(0))
+            .unwrap(),
+        "second edit"
+    );
+    assert_eq!(
+        target
+            .query_row(
+                "SELECT SUM(count) FROM operation_daily_actor_counts",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
 fn transaction_and_fragment_journal_commit_atomically_and_replay_original_types() {
     let mut source = database();
     let target = database();

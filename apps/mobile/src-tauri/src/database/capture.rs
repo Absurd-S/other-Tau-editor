@@ -525,6 +525,13 @@ impl CapturedTransaction<'_> {
                             "REPLICA_CAPTURE_MIGRATION_REQUIRED: 业务事务改变了捕获结构",
                         ));
                     }
+                    if expected
+                        .tables
+                        .iter()
+                        .any(|name| name == "operation_daily_actor_counts")
+                    {
+                        super::operation_counts::settle_captured(&transaction)?;
+                    }
                     transaction.execute("INSERT INTO replica_capture_batches(transaction_id,configuration,byte_length,part_count,payload_hash)VALUES(?1,?2,0,0,?3)",params![uuid::Uuid::new_v4().to_string(),capture.configuration,"0".repeat(64)])?;
                     let batch = transaction.last_insert_rowid();
                     let mut sink = Parts {

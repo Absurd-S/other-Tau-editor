@@ -387,7 +387,7 @@
   "automatic.capturePending": "Local data is still changing. Your edits are saved. Pause editing and retry without pairing again.",
   "automatic.pageIO": "Sync could not read or write data. Check available storage and retry. If the problem persists, send an error report.",
   "automatic.errorFallbackDesc": "Sync could not finish. Local edits are safely kept.",
-  "automatic.backgroundHint": "You can leave this page. Sync pauses when you switch apps and resumes when you return to Tau.",
+  "automatic.backgroundHint": "You can leave this page. Switching apps or locking your screen may pause sync. Keep Tau open for the first sync or when you have many changes.",
   "automatic.moreActions": "More sync actions",
   "automatic.pauseDesc": "Local edits stay safe until resumed",
   "automatic.diagnosticsSection": "Diagnostics & feedback",

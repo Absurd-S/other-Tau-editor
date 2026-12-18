@@ -10,6 +10,7 @@ export interface ReplicaIndexCursor {
 export interface ReplicaTransferReceipt extends ReplicaIndexCursor {
   readonly frameCursor: string;
   readonly maintenance: boolean;
+  readonly archive?: { readonly id: string; readonly names: string; readonly collection: boolean };
 }
 
 export interface ReplicaIndex {
@@ -22,8 +23,12 @@ export interface ReplicaIndex {
   readonly pages?: number;
 }
 
-export function sealTransferReceipt(value: ReplicaTransferReceipt) {
-  return { value, hash: createHash("sha256").update(canonicalJson(value)).digest("hex") };
+const digest = (input: unknown) => createHash("sha256").update(canonicalJson(input)).digest("hex");
+
+export function sealTransferReceipt({ archive, ...value }: ReplicaTransferReceipt) {
+  const hash = digest(value);
+  // 旧客户端仍能读取原游标。附加摘要失效只需重新检查归档目录。
+  return archive ? { value, hash, archive, archiveHash: digest([hash, archive]) } : { value, hash };
 }
 
 export function readTransferReceipt(input: unknown): ReplicaTransferReceipt | undefined {
@@ -43,5 +48,20 @@ export function readTransferReceipt(input: unknown): ReplicaTransferReceipt | un
   )
     return;
   const receipt = { binding, cursor, frameCursor, maintenance };
-  if (sealTransferReceipt(receipt).hash === Reflect.get(input, "hash")) return receipt;
+  const hash = digest(receipt);
+  if (hash !== Reflect.get(input, "hash")) return;
+  const archive: unknown = Reflect.get(input, "archive");
+  if (maintenance && archive && typeof archive === "object") {
+    const { id, names, collection } = archive as Record<string, unknown>;
+    if (
+      typeof id === "string" &&
+      /^[a-f0-9]{64}$/.test(id) &&
+      typeof names === "string" &&
+      /^[a-f0-9]{64}$/.test(names) &&
+      typeof collection === "boolean" &&
+      digest([hash, { id, names, collection }]) === Reflect.get(input, "archiveHash")
+    )
+      return { ...receipt, archive: { id, names, collection } };
+  }
+  return receipt;
 }

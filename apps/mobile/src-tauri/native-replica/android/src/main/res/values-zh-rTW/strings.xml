@@ -1,0 +1,4 @@
+<resources>
+    <string name="replica_channel">背景同步</string>
+    <string name="replica_notification">Tau 正在同步</string>
+</resources>

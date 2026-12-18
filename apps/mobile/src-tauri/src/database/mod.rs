@@ -892,11 +892,7 @@ pub async fn read_content_preparation_page(
         if conn.database_name() != payload.expected_database_name {
             return Err("DATABASE_REPLACED: 资料库已切换".into());
         }
-        schema::database_generation(&conn)?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
-        let result = content_preparation::read_page(&tx, &payload)?;
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(result)
+        content_preparation::read_current_page(&mut conn, &payload)
     })
     .await
     .map_err(|_| "CONTENT_PREPARATION_FAILED: 正文准备分页读取中断".to_owned())?

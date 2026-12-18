@@ -86,8 +86,8 @@ class ReplicaWorkTest {
     val plugin = ReplicaWorkPlugin(activity.get())
     plugin.network = { _, _, _ -> }
     plugin.load(WebView(activity.get()))
-    fun configure(owner: String, enabled: Boolean) {
-      val args = """{"owner":"$owner","enabled":$enabled,"pending":true}"""
+    fun configure(owner: String, enabled: Boolean, pending: Boolean = true) {
+      val args = """{"owner":"$owner","enabled":$enabled,"pending":$pending}"""
       plugin.configure(Invoke(0, "configure", 1, 2, { _, _ -> }, args, ObjectMapper()))
       shadowOf(Looper.getMainLooper()).idle()
     }
@@ -95,12 +95,15 @@ class ReplicaWorkTest {
       .get().filterNot { it.state.isFinished }.map { it.id }.toSet()
 
     try {
-      configure("first", true)
+      configure("first", true, pending = false)
       assertTrue(scheduled().isEmpty())
       activity.pause().stop()
       shadowOf(Looper.getMainLooper()).idle()
       val previous = scheduled()
       assertTrue(previous.isNotEmpty())
+      // 首次检查前收到电脑推送，收发状态翻转不能给同一时段再排一轮。
+      configure("first", true)
+      assertEquals(previous, scheduled())
       configure("next", true)
       val next = scheduled()
       assertTrue(next.isNotEmpty())

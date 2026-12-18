@@ -254,7 +254,17 @@ export class MobileAiService {
     },
     get: async (ref: AiSessionRef): Promise<MobileAiSessionSnapshot> => {
       this.assertOpen(ref.databaseName);
-      return this.action(ref.databaseName, async () => this.snapshot(await this.readStored(ref)));
+      return this.action(ref.databaseName, async () => {
+        try {
+          return this.snapshot(await this.readStored(ref));
+        } catch (error) {
+          if (errorOf(error).code !== "AI_SESSION_FILE_MISSING") throw error;
+          const { restoreMissingMobileSession } = await import("../replica-background");
+          if (!(await restoreMissingMobileSession(ref.databaseName, ref.sessionId))) throw error;
+          this.assertOpen(ref.databaseName);
+          return this.snapshot(await this.readStored(ref));
+        }
+      });
     },
     list: async (databaseName: string, filter: SessionFilter = {}) => {
       this.assertOpen(databaseName);

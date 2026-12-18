@@ -86,6 +86,13 @@ export function readDevelopmentPluginSource(text: string): PluginInstallSource {
 }
 
 export const applyPendingMobilePlugins = () => invoke<void>("plugin_apply_pending");
+export async function readBlockedMobilePluginIds() {
+  const { packages } = await invoke<{ packages: { id: string; blocked: boolean }[] }>(
+    "plugin_packages",
+    { statusOnly: true }
+  );
+  return packages.filter(item => item.blocked).map(item => item.id);
+}
 export async function readMobilePlugins(): Promise<MobilePluginInventory> {
   const inventory = await invoke<MobilePluginInventory>("plugin_packages");
   return {

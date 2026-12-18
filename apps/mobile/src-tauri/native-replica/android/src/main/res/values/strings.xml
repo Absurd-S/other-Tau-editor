@@ -1,0 +1,4 @@
+<resources>
+    <string name="replica_channel">Background sync</string>
+    <string name="replica_notification">Tau is syncing</string>
+</resources>

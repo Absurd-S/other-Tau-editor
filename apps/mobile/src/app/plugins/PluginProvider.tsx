@@ -26,6 +26,7 @@ import {
   MOBILE_PLUGIN_QUERY,
   pluginManagerKey,
   pluginInventoryKey,
+  readBlockedMobilePluginIds,
   readMobilePlugins,
   applyPendingMobilePlugins,
   mobilePluginStorage,
@@ -103,13 +104,19 @@ export function MobilePluginProvider({
       await previous;
       if (cancelled) return;
       const batch = store.committed();
-      await applyPendingMobilePlugins();
-      const data = await client.fetchQuery({
-        queryKey: [...MOBILE_PLUGIN_QUERY, "startup", database, sessionId, generation],
-        queryFn: readMobilePlugins,
-        staleTime: 0,
-        gcTime: 0,
-      });
+      // 只并行加载宿主代码，插件包仍在待安装项提交后读取并逐一验证。
+      const [data, { mobileSharedPluginModules }] = await Promise.all([
+        applyPendingMobilePlugins().then(() =>
+          client.fetchQuery({
+            queryKey: [...MOBILE_PLUGIN_QUERY, "startup", database, sessionId, generation],
+            queryFn: readMobilePlugins,
+            staleTime: 0,
+            gcTime: 0,
+          })
+        ),
+        import("./shared-modules"),
+        import("@tau/plugins/source-editor-host"),
+      ]);
       if (cancelled) return;
       const environment = createBrowserPluginEnvironment(
         data.platform,
@@ -137,9 +144,6 @@ export function MobilePluginProvider({
       disconnectImages = installMobileImageHost(runtime);
       const safe = localStorage.getItem(STARTING_KEY) !== null;
       localStorage.setItem(STARTING_KEY, "1");
-      const { mobileSharedPluginModules } = await import("./shared-modules");
-      await import("@tau/plugins/source-editor-host");
-      if (cancelled) return;
       const [{ getMobileContentKit }, { mobileCodecComposition }, { assertUniqueEditorCodecs }] =
         await Promise.all([
           import("../../services/editorKit"),
@@ -215,11 +219,13 @@ export function MobilePluginProvider({
           return;
         checking = true;
         try {
-          await refreshMobileCenterInstallations().catch(() => undefined);
-          const inventory = await readMobilePlugins();
+          const blocked = await refreshMobileCenterInstallations().then(
+            result => result.blockedPluginIds,
+            () => readBlockedMobilePluginIds()
+          );
           if (cancelled || !activeRuntime.isAvailable) return;
-          for (const item of inventory.packages.filter(item => item.blocked)) {
-            const disposal = activeRuntime.blockFromCenter(item.id);
+          for (const id of blocked) {
+            const disposal = activeRuntime.blockFromCenter(id);
             activeRuntime.elementSupport.forEach((value, type) =>
               mobilePluginElementSupport.set(type, value)
             );

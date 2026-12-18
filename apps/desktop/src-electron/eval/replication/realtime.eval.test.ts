@@ -643,6 +643,30 @@ it("后台先触发重绑时，停在旧目标检查之后的前台写入不能�
   expect(store.driver.db.prepare("SELECT title FROM folders").pluck().get()).toBe("kept");
 });
 
+it("订阅就绪时用完在途的附件证明并补收连接前的编辑，真实推送仍能抢占", async () => {
+  const f = await setup();
+  await f.sync.stop();
+  const decisions: boolean[] = [];
+  const sync = new AutomaticReplicaSync(f.target, f.provider, 1, 60000, async (_, context) => {
+    if (!decisions.length) {
+      f.source.write(db => db.exec("INSERT INTO folders(title)VALUES('before')"));
+      f.remote();
+      f.state("connected");
+      decisions.push(!!context.shouldYield?.("proofs"), !!context.shouldYield?.());
+    } else if (decisions.length === 2) {
+      f.source.write(db => db.exec("INSERT INTO folders(title)VALUES('after')"));
+      f.remote();
+      f.changed();
+      decisions.push(!!context.shouldYield?.("proofs"));
+    }
+    return { examined: 0, pending: 0, failed: [] };
+  });
+  cleanup.push(() => sync.stop());
+  await sync.start();
+  expect(decisions).toEqual([false, true, true]);
+  expect(f.visible()).toEqual(["after", "before"]);
+});
+
 it("空闲整理跨过无变化的定时检查仍能继续，手动收发到达时让出", async () => {
   const f = await setup();
   await f.sync.stop();
@@ -804,6 +828,44 @@ it("移动工作线程被上一笔捕获占用时，轮次准备的等待可单�
   expect(f.sync.diagnostics.snapshot().recent).toContainEqual(
     expect.objectContaining({ step: "round-setup", durationMs: 30_000, state: "complete" })
   );
+});
+
+it("推送原件可提前读取，但本机检查完成前不接纳，损坏时下一轮仍可重收", async () => {
+  const f = await setup();
+  const changes: string[] = [];
+  f.provider.index = async (_scope, cursor) => ({
+    binding: "a".repeat(64),
+    names: changes.slice(Number(cursor?.cursor ?? 0)),
+    cursor: String(changes.length),
+    baseline: !cursor,
+  });
+  await f.sync.syncNow();
+  f.source.write(db => db.exec("INSERT INTO folders(title)VALUES('arrived')"));
+  f.remote();
+  const name = f.sync.eventsRoot + bytesHash(f.source.frames()[0]!) + ".bin";
+  changes.push(name);
+  const check = Promise.withResolvers<boolean>();
+  const reading = Promise.withResolvers<void>();
+  Object.assign(f.target, { resourceCollectionHeld: () => check.promise });
+  let damaged = true;
+  f.provider.getListed = async path => {
+    if (path !== name) return f.provider.get(path);
+    reading.resolve();
+    return damaged ? new Uint8Array([0]) : f.provider.get(path);
+  };
+  try {
+    f.changed();
+    await vi.advanceTimersByTimeAsync(32);
+    await reading.promise;
+    expect(f.visible()).toEqual([]);
+  } finally {
+    check.resolve(false);
+  }
+  await vi.waitFor(() => expect(f.sync.status.phase).toBe("error"));
+  expect(f.visible()).toEqual([]);
+  damaged = false;
+  await f.sync.syncNow();
+  expect(f.visible()).toEqual(["arrived"]);
 });
 
 it("目录请求未返回时先整理本机捕获，发布仍等待远端检查", async () => {

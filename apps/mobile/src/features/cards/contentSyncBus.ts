@@ -13,6 +13,26 @@ type ContentUpdatedPayload = {
 const EVENT_NAME = "mobile-content-updated";
 const eventTarget = new EventTarget();
 
+// 新建和非编辑器保存只唤醒归档，不能用保存回执覆盖其他编辑器的草稿。
+const preparationEvent = "mobile-content-preparation";
+type PreparationRequest = { database: string; contentId: number };
+
+export function requestContentPreparation(database: string, contentId: number | null) {
+  if (contentId == null) return;
+  eventTarget.dispatchEvent(
+    new CustomEvent<PreparationRequest>(preparationEvent, { detail: { database, contentId } })
+  );
+}
+
+export function subscribeContentPreparation(database: string, onRequest: (id: number) => void) {
+  const handle = (event: Event) => {
+    const request = (event as CustomEvent<PreparationRequest>).detail;
+    if (request.database === database) onRequest(request.contentId);
+  };
+  eventTarget.addEventListener(preparationEvent, handle);
+  return () => eventTarget.removeEventListener(preparationEvent, handle);
+}
+
 export function createContentSyncSourceId(): string {
   return `mobile-content-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }

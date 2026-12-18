@@ -1036,7 +1036,7 @@ pub fn plugin_uninstall(app: AppHandle, id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn plugin_packages(app: AppHandle) -> Result<Value, String> {
+pub fn plugin_packages(app: AppHandle, status_only: Option<bool>) -> Result<Value, String> {
     let platform = if cfg!(target_os = "android") {
         "android"
     } else if cfg!(target_os = "ios") {
@@ -1066,6 +1066,11 @@ pub fn plugin_packages(app: AppHandle) -> Result<Value, String> {
         );
         let source = read_json(&slot.join(".source.json")).unwrap_or(Value::Null);
         let blocked = source_rejection(&source).or_else(|| center_block_reason(&app, &source));
+        // 撤回检查只依赖来源和中心状态，不再重复装载全部插件代码和样式。
+        if status_only == Some(true) {
+            packages.push(json!({"id":id,"blocked":blocked.is_some()}));
+            continue;
+        }
         let manifest = read_json(&slot.join("manifest.json")).unwrap_or(Value::Null);
         let current_version = read_json(&directory.join("current/manifest.json"))
             .ok()

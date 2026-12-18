@@ -280,6 +280,55 @@ async function fixture(
   };
 }
 
+it("同页附件仅复用本轮匹配的证明，坏片回读失败也不覆盖原件", async () => {
+  const first = Buffer.from("first");
+  const second = Buffer.from("second");
+  const parts = [first, second].map(bytes => ({ size: bytes.length, sha256: hash(bytes) }));
+  const remote = new Map<string, Uint8Array>();
+  const reads: string[] = [];
+  const objects = new ReplicaResourceObjects(
+    { source: "library", epoch: "epoch" },
+    {
+      list: async () => ({ names: [] }),
+      async get(name) {
+        reads.push(name);
+        return remote.get(name);
+      },
+      async putImmutable() {
+        throw new Error("禁止覆盖已有原件");
+      },
+      async proveObjects(challenges) {
+        return challenges.map(({ name, nonce }) =>
+          createHash("sha256")
+            .update(`tau-object-v1\n${nonce}\n${name}\n`)
+            .update(required(remote.get(name)))
+            .digest("hex")
+        );
+      },
+    },
+    () => false
+  );
+  const check = () => undefined;
+  await objects.refresh(check);
+  const [left, right] = parts.map(part => objects.name(part.sha256));
+  remote.set(left, first);
+  remote.set(right, Buffer.from("broken"));
+  const batch = await objects.prepareProofs(parts, check);
+  await expect(objects.publish(parts[0], first, check, undefined, batch)).resolves.toMatchObject({
+    available: true,
+    uploaded: false,
+  });
+  expect(reads).toEqual([]);
+  await expect(objects.publish(parts[1], second, check, undefined, batch)).rejects.toThrow(
+    "REPLICA_RESOURCES_INVALID"
+  );
+  expect(reads).toEqual([right]);
+  remote.set(left, Buffer.from("other"));
+  await expect(objects.publish(parts[0], first, check, undefined, batch)).rejects.toThrow(
+    "REPLICA_RESOURCES_INVALID"
+  );
+});
+
 it("远端原件晚于清单时仅前台补读，损坏与切库立即终止，原件一直缺失仍可退出", async () => {
   const bytes = Buffer.from("original");
   const part = { sha256: hash(bytes), size: bytes.length };

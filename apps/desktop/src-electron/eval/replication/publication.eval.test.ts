@@ -221,8 +221,8 @@ it("本机捕获的独立完成状态直接封组，保留已有历史且与冷�
   expect(source.outcomes()).toEqual(cold.outcomes());
 });
 
-// 活动计数可能在正文写完后、后台核验完成前独立结算。
-it.each(["写入期间", "延迟封组前"])(
+// 真机新建文章时，活动计数穿插在待封的正文和历史之间，曾导致桌面端整库重放。
+it.each(["写入期间", "延迟封组前", "延迟封组时穿插"])(
   "正文%s结算独立计数，收件保持增量并与完整重放一致",
   async timing => {
     let sealed = false;
@@ -246,13 +246,13 @@ it.each(["写入期间", "延迟封组前"])(
     owned.push(source, target);
     source.write(db => db.exec("INSERT INTO notes(title,body)VALUES('title','initial')"));
     const settle = () => source.write(db => db.exec("INSERT INTO counts VALUES('today',1)"));
-    if (timing === "写入期间") {
+    if (timing !== "延迟封组前") {
       settle();
-      sealed = true;
+      sealed = timing === "写入期间";
     }
     source.write(db => db.exec("UPDATE notes SET body='final'"));
     if (!sealed) {
-      settle();
+      if (timing === "延迟封组前") settle();
       sealed = true;
       source.flushPublications();
       source.reconcile();
@@ -260,7 +260,7 @@ it.each(["写入期间", "延迟封组前"])(
     }
     expect(source.publications().map(group => group.events)).toContainEqual([
       "writer#1",
-      timing === "写入期间" ? "writer#3" : "writer#2",
+      timing === "延迟封组前" ? "writer#2" : "writer#3",
     ]);
     for (const frame of source.frames()) await target.receive(frame);
     target.reconcile();

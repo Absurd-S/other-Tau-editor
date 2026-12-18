@@ -151,6 +151,7 @@ static RECONCILE_STATE: OnceLock<Mutex<ReconcileState>> = OnceLock::new();
 
 struct ReconcileStats {
     scanned: usize,
+    reused: usize,
     indexed: usize,
     removed_empty: usize,
     removed_stale: usize,
@@ -161,7 +162,8 @@ struct IndexableRow {
     prefixed_id: String,
     update_time: i64,
     title: String,
-    content: String,
+    content_raw: Option<String>,
+    extra: String,
     type_name: &'static str,
 }
 
@@ -237,24 +239,67 @@ fn make_indexable_row(
     content_raw: Option<String>,
     extra: impl Into<String>,
 ) -> IndexableRow {
-    let title = title.into();
-    let body = content_raw
-        .as_deref()
-        .map(extract_plain_text)
-        .unwrap_or_default();
-    let extra = extra.into();
-    let searchable = [body, extra]
-        .into_iter()
-        .filter(|part| !part.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
     IndexableRow {
         prefixed_id,
         update_time,
-        title: segment_text(&title),
-        content: segment_text(&searchable),
+        title: title.into(),
+        content_raw,
+        extra: extra.into(),
         type_name,
     }
+}
+
+impl IndexableRow {
+    fn tokenize(self) -> (String, String) {
+        let body = self
+            .content_raw
+            .as_deref()
+            .map(extract_plain_text)
+            .unwrap_or_default();
+        let searchable = [body, self.extra]
+            .into_iter()
+            .filter(|part| !part.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (segment_text(&self.title), segment_text(&searchable))
+    }
+
+    fn input_digest(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(self.update_time.to_le_bytes());
+        for text in [
+            &self.prefixed_id,
+            &self.title,
+            self.content_raw.as_deref().unwrap_or_default(),
+            &self.extra,
+        ] {
+            hash.update((text.len() as u64).to_be_bytes());
+            hash.update(text.as_bytes());
+        }
+        hash.finalize().into()
+    }
+}
+
+// 分词规则改变时换版本。原文和实际索引结果必须同时匹配，单靠更新时间会漏掉同时间戳的改动。
+const SEARCH_PROOFS: &str = "mobile-fts:inputs:v1";
+const MAX_PROOFS: usize = 32768;
+fn proof(input: &[u8; 32], output: Option<&[u8; 32]>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new_with_prefix(input);
+    if let Some(output) = output {
+        hash.update(output);
+    }
+    format!("{:x}", hash.finalize())
+}
+fn output_digest(kind: &str, title: &str, content: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for text in [kind, title, content] {
+        hash.update((text.len() as u64).to_be_bytes());
+        hash.update(text.as_bytes());
+    }
+    hash.finalize().into()
 }
 
 fn load_indexable_rows(
@@ -607,6 +652,7 @@ fn apply_indexable_rows(
 ) -> Result<ReconcileStats, String> {
     let mut stats = ReconcileStats {
         scanned: 0,
+        reused: 0,
         indexed: 0,
         removed_empty: 0,
         removed_stale: 0,
@@ -614,12 +660,29 @@ fn apply_indexable_rows(
     };
 
     // FTS 的业务键不是普通索引，逐条按键查找会把一次全库对账放大为平方级扫描。
+    let persist = scope.full
+        && indexable_rows.len() <= MAX_PROOFS
+        && index_conn
+            .table_exists(None, "index_meta")
+            .map_err(|e| e.to_string())?;
+    let saved = if persist {
+        index_db::get_meta(index_conn, SEARCH_PROOFS)?
+    } else {
+        None
+    };
+    let previous: HashSet<&str> = saved
+        .as_deref()
+        .unwrap_or_default()
+        .split_whitespace()
+        .take(MAX_PROOFS)
+        .collect();
+    let mut next = Vec::new();
     let mut indexed = HashMap::new();
     let mut lookup = index_conn
         .prepare(if scope.full {
-            "SELECT prefixed_id,update_time,rowid FROM content_fts"
+            "SELECT prefixed_id,update_time,rowid,type,title,content FROM content_fts"
         } else {
-            "SELECT prefixed_id,update_time,rowid FROM content_fts WHERE content_fts MATCH ?1"
+            "SELECT prefixed_id,update_time,rowid,type,title,content FROM content_fts WHERE content_fts MATCH ?1"
         })
         .map_err(|e| e.to_string())?;
     let read = |row: &rusqlite::Row<'_>| {
@@ -627,13 +690,21 @@ fn apply_indexable_rows(
             row.get::<_, String>(0)?,
             row.get::<_, f64>(1)? as i64,
             row.get::<_, i64>(2)?,
+            match (
+                row.get_ref(3)?.as_str(),
+                row.get_ref(4)?.as_str(),
+                row.get_ref(5)?.as_str(),
+            ) {
+                (Ok(kind), Ok(title), Ok(content)) => Some(output_digest(kind, title, content)),
+                _ => None,
+            },
         ))
     };
     let mut collect = |args: &[&dyn rusqlite::ToSql]| -> Result<(), String> {
         for row in lookup.query_map(args, read).map_err(|e| e.to_string())? {
-            let (key, time, rowid) = row.map_err(|e| e.to_string())?;
+            let (key, time, rowid, digest) = row.map_err(|e| e.to_string())?;
             if scope.includes(&key) {
-                indexed.insert(key, (time, rowid));
+                indexed.insert(key, (time, rowid, digest));
             }
         }
         Ok(())
@@ -668,27 +739,42 @@ fn apply_indexable_rows(
 
     for indexable in indexable_rows {
         stats.scanned += 1;
-        let IndexableRow {
-            prefixed_id,
-            update_time,
-            title,
-            content,
-            type_name,
-        } = indexable;
-        let indexed_update_time = indexed.remove(&prefixed_id);
-
+        let indexed_row = indexed.remove(&indexable.prefixed_id);
+        let input = persist.then(|| indexable.input_digest());
+        if let Some(input) = &input {
+            let old = match indexed_row {
+                Some((time, _, Some(digest))) if time >= indexable.update_time => {
+                    Some(proof(input, Some(&digest)))
+                }
+                None => Some(proof(input, None)),
+                _ => None,
+            };
+            if let Some(stamp) = old.filter(|stamp| previous.contains(stamp.as_str())) {
+                next.push(stamp);
+                stats.reused += 1;
+                stats.skipped_up_to_date += 1;
+                continue;
+            }
+        }
+        let prefixed_id = indexable.prefixed_id.clone();
+        let update_time = indexable.update_time;
+        let type_name = indexable.type_name;
+        let (title, content) = indexable.tokenize();
         if content.trim().is_empty() && title.trim().is_empty() {
-            if let Some((_, rowid)) = indexed_update_time {
+            if let Some((_, rowid, _)) = indexed_row {
                 stats.removed_empty += delete_stmt.execute([rowid]).map_err(|e| e.to_string())?;
+            }
+            if let Some(input) = input {
+                next.push(proof(&input, None));
             }
             continue;
         }
-
-        if let Some((time, rowid)) = indexed_update_time {
-            if time >= update_time && index_conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM content_fts WHERE rowid=?1 AND type=?2 AND title=?3 AND content=?4)",
-                params![rowid,type_name,title,content],|row|row.get::<_,bool>(0),
-            ).map_err(|e|e.to_string())? {
+        let digest = output_digest(type_name, &title, &content);
+        if let Some(input) = input {
+            next.push(proof(&input, Some(&digest)));
+        }
+        if let Some((time, rowid, old)) = indexed_row {
+            if time >= update_time && old == Some(digest) {
                 stats.skipped_up_to_date += 1;
                 continue;
             }
@@ -706,8 +792,15 @@ fn apply_indexable_rows(
         stats.indexed += 1;
     }
 
-    for (_, rowid) in indexed.values() {
+    for (_, rowid, _) in indexed.values() {
         stats.removed_stale += delete_stmt.execute([rowid]).map_err(|e| e.to_string())?;
+    }
+    if persist {
+        next.sort_unstable();
+        let stamps = next.join(" ");
+        if saved.as_deref() != Some(stamps.as_str()) {
+            index_db::set_meta(index_conn, SEARCH_PROOFS, &stamps)?;
+        }
     }
     Ok(stats)
 }
@@ -755,7 +848,7 @@ fn run_reconcile(app: &AppHandle, db_name: &str, mut scope: IndexScope) -> Resul
     let reconcile_result = (|| {
         let rows = load_indexable_rows(&snapshot, &scope)?;
         drop(snapshot);
-        // 只在正文准备好后锁定索引库，避免扫描期间其他提交令读快照无法升级。
+        // 读完主库后再锁定索引库，对同一份索引内容核验摘要并提交更新。
         let tx = index_conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
@@ -771,9 +864,10 @@ fn run_reconcile(app: &AppHandle, db_name: &str, mut scope: IndexScope) -> Resul
     match reconcile_result {
         Ok(stats) => {
             crate::logger::info(format!(
-                "[mobile-reconcile] run done: db={}, rebuild_state=ready, scanned={}, indexed={}, removed={}, removed_empty={}, removed_stale={}, skipped_up_to_date={}, elapsed_ms={}",
+                "[mobile-reconcile] run done: db={}, rebuild_state=ready, scanned={}, reused={}, indexed={}, removed={}, removed_empty={}, removed_stale={}, skipped_up_to_date={}, elapsed_ms={}",
                 db_name,
                 stats.scanned,
+                stats.reused,
                 stats.indexed,
                 stats.removed_total(),
                 stats.removed_empty,
@@ -874,6 +968,42 @@ fn reconcile_content_indexes(
 #[cfg(test)]
 mod plugin_entity_tests {
     use super::*;
+    #[test]
+    fn unchanged_rows_reuse_tokens_but_equal_timestamp_edits_and_damaged_index_are_repaired() {
+        let main = Connection::open_in_memory().unwrap();
+        super::super::migrator::ensure_main_schema(&main).unwrap();
+        main.execute_batch("INSERT INTO todo_group(id,title,create_time,update_time) VALUES(1,'group',1,1);
+            INSERT INTO todo_item(id,group_id,title,create_time,update_time) VALUES(1,1,'first',1,1),(2,1,'second',1,1),(3,1,'stable',1,1);").unwrap();
+        let index = Connection::open_in_memory().unwrap();
+        index.execute_batch("CREATE VIRTUAL TABLE content_fts USING fts5(prefixed_id,update_time,content,type,title,chunk_index);
+            CREATE TABLE index_meta(key TEXT PRIMARY KEY,value TEXT,updated_at INTEGER);").unwrap();
+        let reconcile = || reconcile_content_indexes(&IndexScope::all(), &main, &index).unwrap();
+        reconcile();
+        assert_eq!(reconcile().reused, 3);
+        main.execute("UPDATE todo_item SET title='updated' WHERE id=1", [])
+            .unwrap();
+        index
+            .execute(
+                "UPDATE content_fts SET title='damaged' WHERE prefixed_id='todo:2'",
+                [],
+            )
+            .unwrap();
+        let result = reconcile();
+        assert_eq!((result.indexed, result.reused), (2, 1));
+        for term in ["updated", "second", "stable"] {
+            assert_eq!(
+                index
+                    .query_row(
+                        "SELECT count(*) FROM content_fts WHERE content_fts MATCH ?1",
+                        [term],
+                        |row| row.get::<_, i64>(0)
+                    )
+                    .unwrap(),
+                1
+            );
+        }
+    }
+
     #[test]
     fn plugin_index_tracks_title_body_and_delete_without_hiding_orphans() {
         let conn = Connection::open_in_memory().unwrap();
@@ -1028,8 +1158,9 @@ mod task_index_tests {
             let started = Instant::now();
             let stats = reconcile_content_indexes(&changes, &main, &index).unwrap();
             println!(
-                "{label}: scanned={} indexed={} elapsed={:?}",
+                "{label}: scanned={} reused={} indexed={} elapsed={:?}",
                 stats.scanned,
+                stats.reused,
                 stats.indexed,
                 started.elapsed()
             );

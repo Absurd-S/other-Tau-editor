@@ -462,7 +462,7 @@ pub async fn replica_compact_batch(
 
 fn run_batch(app: tauri::AppHandle, payload: Request, epoch: u64) -> Result<&'static str, String> {
     let name = &payload.scope.database;
-    let root = crate::setting::resolve_app_dir(&app)?;
+    let root = crate::setting::resolve_maintenance_root(&app)?;
     let _lease = super::replica_library_lock::acquire(&root, name)?;
     if activity() != epoch
         || crate::setting::get_active_database_name(&crate::setting::load_or_init_setting(&app)?)

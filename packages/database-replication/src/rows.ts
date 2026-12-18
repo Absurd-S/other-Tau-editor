@@ -537,9 +537,12 @@ export class ReplicaRows {
     }
     const deletions = new Map<string, RowReference>();
     const incoming = new Set<string>();
+    const births = new Set<string>();
     for (const event of events)
       for (const mutation of event.mutations) {
         enqueue(mutation.row);
+        if (useReferenceIndex && mutation.kind === "create" && mutation.row.birth === event.id)
+          births.add(referenceKey(mutation.row));
         if (mutation.kind === "create" || mutation.kind === "restore")
           incoming.add(referenceKey(mutation.row));
         if (mutation.kind === "delete") deletions.set(referenceKey(mutation.row), mutation.row);
@@ -607,7 +610,13 @@ export class ReplicaRows {
       const ref = queue[index];
       if (!ref) continue;
       const local = this.byReference(ref);
-      for (const owner of validationOwners(ref, local)) enqueue(owner.ref);
+      // 已核验的旧行不能强引用尚未出现的生命期。同批引用已入队，旧生命期仍分别核对。
+      if (
+        local ||
+        !births.has(referenceKey(ref)) ||
+        this.records.get(ref, "COALESCE(materialized,baseline)")
+      )
+        for (const owner of validationOwners(ref, local)) enqueue(owner.ref);
       if (local) {
         const id = referenceKey(ref);
         bindings.set(id, local);

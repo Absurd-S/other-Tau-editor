@@ -147,16 +147,23 @@ fn capture_inner(
         if !crate::database::capture::replica_writes_allowed(&tx, CAPTURE_TABLES)? {
             return Err("CONTENT_HISTORY_MIGRATION_REQUIRED: 历史捕获尚未接管旧复制日志".into());
         }
+        let before = tx.total_changes();
+        let cache_schema = || {
+            tx.query_row("PRAGMA history_cache.schema_version", [], |row| {
+                row.get::<_, i64>(0)
+            })
+        };
+        let original_schema = cache_schema().map_err(|e| trace.sql(e))?;
         if let Some(payload) = publication {
             if !crate::history_preparation::attached_guard(&tx, payload, trace)? {
                 tx.rollback().map_err(|e| trace.sql(e))?;
                 return Ok(false);
             }
         }
-        let capture = (|| -> rusqlite::Result<()> {
+        let capture = (|| -> rusqlite::Result<bool> {
             trace.step = "history-recover";
             tx.execute_batch(archive_sql!("documents"))?;
-            tx.execute(archive_sql!("select-documents"), [document])?;
+            let temporary = tx.execute(archive_sql!("select-documents"), [document])?;
             crate::history_payload::prepare_backup(&tx)?;
             tx.execute_batch(archive_sql!("retirements-backup"))?;
             tx.execute_batch(archive_sql!("recover-retirements"))?;
@@ -208,11 +215,17 @@ fn capture_inner(
                 save_receipt(&tx, payload)?;
             }
             tx.execute_batch("DROP TABLE temp.history_documents")?;
-            Ok(())
+            // SQLite 也计入临时表写入。仅临时选区有变化时显式回滚，保留主库连续性证明。
+            Ok(tx.total_changes() == before + temporary as u64
+                && cache_schema()? == original_schema)
         })();
-        capture.map_err(|e| trace.sql(e))?;
+        let temporary_only = capture.map_err(|e| trace.sql(e))?;
         trace.step = "history-commit";
-        tx.commit().map_err(|e| trace.sql(e))?;
+        if temporary_only {
+            tx.rollback().map_err(|e| trace.sql(e))?;
+        } else {
+            tx.commit().map_err(|e| trace.sql(e))?;
+        }
         Ok(true)
     })();
     let detach = db.execute_batch("DETACH DATABASE history_cache");

@@ -3,6 +3,7 @@ package app.tauri.replica_work
 import android.app.Activity
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.webkit.WebView
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
@@ -25,6 +26,7 @@ import java.util.concurrent.TimeUnit
 
 private const val PERIODIC = "tau.replica.periodic"
 private const val UPLOAD = "tau.replica.upload"
+private const val FIRST_CHECK_SECONDS = 35L
 
 @TauriPlugin
 class ReplicaWorkPlugin(private val activity: Activity) : Plugin(activity), DefaultLifecycleObserver {
@@ -39,12 +41,14 @@ class ReplicaWorkPlugin(private val activity: Activity) : Plugin(activity), Defa
   private var owner: String? = null
   private var pending = false
   private var period: String? = null
-  private var uploadScheduled = false
   private var active: ReplicaRequest? = null
+  private var runtime = WeakReference<WebView>(null)
+  private var servicePeriod: String? = null
 
   override fun load(webView: WebView) {
     current.get()?.cancel()
     current = WeakReference(this)
+    runtime = WeakReference(webView)
     ReplicaExit.record(activity, "start", "local")
     (activity as LifecycleOwner).lifecycle.addObserver(this)
   }
@@ -54,6 +58,8 @@ class ReplicaWorkPlugin(private val activity: Activity) : Plugin(activity), Defa
     network("background", "", 0L)
     stopped = true
     schedule()
+    if (!activity.isFinishing && !activity.isChangingConfigurations)
+      period?.let { ReplicaSyncService.start(activity, it) }
   }
 
   override fun onStart(owner: LifecycleOwner) {
@@ -98,37 +104,54 @@ class ReplicaWorkPlugin(private val activity: Activity) : Plugin(activity), Defa
   }
 
   private fun schedule() {
-    if (!stopped || owner == null || current.get() !== this) return
-    val tag = period ?: UUID.randomUUID().toString()
+    // 本轮的推送也会更新 pending，不能再给同一轮排第二次检查。
+    if (!stopped || owner == null || current.get() !== this || period != null) return
+    val tag = UUID.randomUUID().toString()
     val data = Data.Builder().putString("period", tag)
     val constraints = Constraints.Builder()
       .setRequiredNetworkType(NetworkType.UNMETERED)
       .setRequiresBatteryNotLow(true)
       .build()
-    if (period == null) {
-      period = tag
-      val check = PeriodicWorkRequest.Builder(ReplicaWorker::class.java, 15, TimeUnit.MINUTES)
-        .setInitialDelay(15, TimeUnit.MINUTES)
-        .setConstraints(constraints).setInputData(data.build()).build()
-      work.enqueueUniquePeriodicWork(PERIODIC, ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE, check)
-    }
-    if (pending && active == null && !uploadScheduled) {
-      uploadScheduled = true
-      // 先让前台宿主完成离开时的一分钟收尾。
+    period = tag
+    // WebView 隐藏约一分钟后可能冻结，首次检查需留出合并时间。
+    val check = PeriodicWorkRequest.Builder(ReplicaWorker::class.java, 15, TimeUnit.MINUTES)
+      .setInitialDelay(if (pending) 900L else FIRST_CHECK_SECONDS, TimeUnit.SECONDS)
+      .setConstraints(constraints).setInputData(data.build()).build()
+    work.enqueueUniquePeriodicWork(PERIODIC, ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE, check)
+    if (pending) {
       val upload = OneTimeWorkRequest.Builder(ReplicaWorker::class.java)
-        .setInitialDelay(90, TimeUnit.SECONDS)
+        .setInitialDelay(FIRST_CHECK_SECONDS, TimeUnit.SECONDS)
         .setConstraints(constraints).setInputData(data.putBoolean("upload", true).build()).build()
       work.enqueueUniqueWork(UPLOAD, ExistingWorkPolicy.REPLACE, upload)
     }
   }
 
   private fun cancel() {
-    if (period == null) return
+    val tag = period ?: return
+    endService(tag)
+    ReplicaSyncService.stop(activity)
     period = null
-    uploadScheduled = false
     active?.let { stop(it) }
     work.cancelUniqueWork(UPLOAD)
     work.cancelUniqueWork(PERIODIC)
+  }
+
+  internal fun owns(tag: String) =
+    stopped && owner != null && current.get() === this && period == tag
+
+  // Activity 暂停了 WebView。只有同步服务或系统任务在途时才恢复宿主执行，页面仍不可见。
+  internal fun startServicePeriod(tag: String) {
+    if (!owns(tag)) return
+    servicePeriod = tag
+    runtime.get()?.onResume()
+  }
+
+  internal fun endService(tag: String) {
+    if (servicePeriod != tag) return
+    servicePeriod = null
+    val request = active
+    if (request != null) stop(request)
+    else if (stopped) runtime.get()?.onPause()
   }
 
   internal fun begin(request: ReplicaRequest) {
@@ -146,14 +169,22 @@ class ReplicaWorkPlugin(private val activity: Activity) : Plugin(activity), Defa
       return
     }
     active = request
+    if (servicePeriod == null) runtime.get()?.onResume()
+    Log.i("TauReplica", "work dispatched")
     trigger("run", JSObject().put("owner", key).put("id", request.id).put("upload", request.upload))
   }
 
   internal fun stop(request: ReplicaRequest) {
     if (active !== request) return
-    active = null
+    releaseWork()
     request.complete("stopped")
     trigger("cancel", JSObject().put("id", request.id))
+  }
+
+  private fun releaseWork() {
+    active = null
+    if (stopped && servicePeriod == null) runtime.get()?.onPause()
+    ReplicaSyncService.stop(activity)
   }
 
   @Command
@@ -161,7 +192,9 @@ class ReplicaWorkPlugin(private val activity: Activity) : Plugin(activity), Defa
     val id = invoke.getArgs().getString("id")
     main.post {
       val request = active
-      invoke.resolveObject(if (request?.id == id) request.claim() else 0L)
+      val deadline = if (request?.id == id) request.claim() else 0L
+      if (deadline > 0) Log.i("TauReplica", "work claimed")
+      invoke.resolveObject(deadline)
     }
   }
 
@@ -172,7 +205,7 @@ class ReplicaWorkPlugin(private val activity: Activity) : Plugin(activity), Defa
       val request = active
       if (request != null && request.id == args.getString("id") && request.claimed) {
         if (request.live()) {
-          active = null
+          releaseWork()
           request.complete(args.getString("outcome"))
         } else stop(request)
       }

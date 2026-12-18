@@ -380,7 +380,7 @@
   "automatic.capturePending": "本机数据仍在变化。更改已保留，请暂停编辑后重试，无需重新配对。",
   "automatic.pageIO": "读取或写入同步数据失败。请检查可用存储空间后重试。若仍失败，请发送错误反馈。",
   "automatic.errorFallbackDesc": "本次同步未能完成，本机修改已安全保留。",
-  "automatic.backgroundHint": "可以离开此页。切换到其他应用会暂停同步，回到 Tau 后继续。",
+  "automatic.backgroundHint": "可以离开此页。切换应用或锁屏后，同步可能暂停。首次同步或改动较多时，建议让 Tau 保持在前台。",
   "automatic.moreActions": "更多同步操作",
   "automatic.pauseDesc": "本机修改会保留，恢复后继续同步",
   "automatic.diagnosticsSection": "诊断与反馈",

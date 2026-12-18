@@ -794,6 +794,11 @@ export class CapturedSourcePlanner {
         bytes && !observed.nextPage && receipts.length === batches.length && proof
           ? { expected: proof.expected, bytes, batches: raw, sequences: proof.sequences }
           : undefined;
+      if (!prepared && driver.pages)
+        store.stageCaptureProjection(
+          observed.continuation?.expected,
+          bytes && !observed.nextPage && observed.sequences ? raw : []
+        );
       const verification = continuationMaterial && store.verifyCommitMaterial(continuationMaterial);
       const commitAt = Date.now();
       const commit = () =>
@@ -879,7 +884,7 @@ export class CapturedSourcePlanner {
         });
       if (!pending) {
         observed.sequences = undefined;
-        store.confirmPageFacts(committed, "capture", verification);
+        store.confirmPageFacts(committed, "capture");
       }
       // 纯本机队首不产生复制元数据。新写入抢先时保留已确认的前缀，排空后一次接续接收副本。
       observed.continuation =

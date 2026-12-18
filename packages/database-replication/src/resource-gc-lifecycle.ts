@@ -299,7 +299,8 @@ export async function loadReplicaResourceLifecycle(
   check: () => void,
   local:
     | Iterable<{ readonly id: string; readonly bytes: Uint8Array }>
-    | AsyncIterable<{ readonly id: string; readonly bytes: Uint8Array }> = []
+    | AsyncIterable<{ readonly id: string; readonly bytes: Uint8Array }> = [],
+  noRemoteCollection = false
 ): Promise<ReplicaResourceLifecycle> {
   const builder = new ResourceLifecycleBuilder(scope),
     prefix = markRoot(scope),
@@ -312,6 +313,7 @@ export async function loadReplicaResourceLifecycle(
     if (known.has(item.id)) return invalid();
     known.set(item.id, item.bytes);
   }
+  if (noRemoteCollection && !known.size) return builder.finish();
   let after: string | undefined;
   do {
     check();

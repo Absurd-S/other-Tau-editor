@@ -254,10 +254,11 @@ type Trigger = NonNullable<ReplicaDiagnosticDetail["trigger"]>;
 type SyncStep = NonNullable<ReplicaDiagnosticDetail["step"]>;
 type PayloadKind = Exclude<ReplicaDiagnosticDetail["payloadKind"], "check" | undefined>;
 export interface ReplicaResourceSyncContext {
+  readonly noRemoteCollection?: boolean;
   readonly onTransfer?: (direction: "upload" | "download", bytes: number) => void;
   readonly continuation?: boolean;
   readonly drain?: object;
-  readonly shouldYield?: () => boolean;
+  readonly shouldYield?: (work?: "proofs") => boolean;
   readonly onProgress?: ReplicaProgressListener;
   readonly configuration: ReplicaSyncConfiguration;
   canIdlePrefetch(): boolean;
@@ -417,6 +418,7 @@ export class AutomaticReplicaSync {
   #checkingIdle?: Promise<void>;
   #captureFailure?: Error;
   #extraRead?: Promise<void>;
+  readonly #pushReads = new Map<string, Promise<Uint8Array | undefined>>();
   #pushQueuedAt?: number;
   #localTimer: ReturnType<typeof setTimeout> | undefined;
   #pushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -618,7 +620,8 @@ export class AutomaticReplicaSync {
   }
   private async checkIdleCapture(): Promise<void> {
     // 提交通知可能晚于本轮排空队列。只给原会话仍未发布的编辑安排传输。
-    const generation = this.#lifecycleGeneration,
+    const started = Date.now(),
+      generation = this.#lifecycleGeneration,
       round = this.#round;
     const active = () =>
       this.#running &&
@@ -629,7 +632,7 @@ export class AutomaticReplicaSync {
     try {
       const checked = await this.checkCapturedWork();
       if (active() && (checked?.state.pending || checked?.wake !== this.#localWake))
-        this.queueLocal();
+        this.queueLocal(Date.now() - started);
     } catch (error) {
       if (active()) {
         this.diagnostics.changed("capture", "unconfirmed", {}, error);
@@ -639,7 +642,7 @@ export class AutomaticReplicaSync {
       this.#checkingIdle = undefined;
     }
   }
-  private queueLocal(): void {
+  private queueLocal(checkedMs = 0): void {
     this.#pendingLocal = true;
     if (this.#running && this.#configuration.autoSyncEnabled && this.#localQueuedAt === undefined) {
       this.#localQueuedAt = Date.now();
@@ -656,9 +659,9 @@ export class AutomaticReplicaSync {
       this.#dirty = true;
       if (this.#trigger !== "manual") this.#trigger = "local";
     } else if (this.#running) this.publishPending();
-    this.armLocalCommit();
+    this.armLocalCommit(checkedMs);
   }
-  private armLocalCommit(): void {
+  private armLocalCommit(checkedMs = 0): void {
     if (
       this.#retryAt !== undefined &&
       Date.now() < this.#retryAt &&
@@ -673,10 +676,13 @@ export class AutomaticReplicaSync {
       (this.#pushAvailable || this.#replayError || this.#backgroundUntil !== undefined) &&
       !this.#localTimer
     ) {
-      this.#localTimer = setTimeout(() => {
-        this.#localTimer = undefined;
-        this.schedule("local");
-      }, 150);
+      this.#localTimer = setTimeout(
+        () => {
+          this.#localTimer = undefined;
+          this.schedule("local");
+        },
+        Math.max(0, 150 - Math.max(0, checkedMs))
+      );
       this.#localTimer.unref?.();
       // 合并等待期间可以转换已提交的本机事务，不提前发送或确认任何原件。
       this.prepareLocalCapture();
@@ -1498,6 +1504,10 @@ export class AutomaticReplicaSync {
           this.diagnostics.changed(this.#activePhase, "unconfirmed", {}, error);
           throw error;
         } finally {
+          if (this.#pushReads.size) {
+            await Promise.allSettled(this.#pushReads.values());
+            this.#pushReads.clear();
+          }
           this.#quietCheck = false;
           const finishedAt = Date.now();
           const durationMs = Math.max(0, finishedAt - started);
@@ -2041,6 +2051,42 @@ export class AutomaticReplicaSync {
         this.#preparingLocal = undefined;
       });
   }
+  // 增量目录已确认来源。小批不可变原件可与本机检查并行读取，校验、接纳和水位仍由收件窗口处理。
+  private async startPushReads(index: RoundIndex) {
+    if (
+      this.#activeTrigger !== "push" ||
+      index.baseline ||
+      this.#extraRead ||
+      this.#rollupPending ||
+      this.#rollupScan ||
+      !this.provider.getListed
+    )
+      return;
+    const root = this.eventsRoot;
+    const names = new Set<string>();
+    for (const name of index.names) {
+      if (!name.startsWith(root) || this.#published.has(name)) continue;
+      if (!/^[a-f0-9]{64}\.bin$/.test(name.slice(root.length))) return;
+      names.add(name);
+      if (names.size > 4) return;
+    }
+    if (!names.size) return;
+    const hashes = [...names].map(name => name.slice(root.length, -4));
+    const known = new Set(
+      await this.observe("local-diff", () => this.endpoint.knownEncodings(hashes))
+    );
+    if (!this.#running || this.#deferredLocal) return;
+    for (const hash of hashes) {
+      const name = root + hash + ".bin";
+      if (known.has(hash)) {
+        this.rememberPublished(name);
+        continue;
+      }
+      const task = this.observe("fetch", () => this.provider.getListed!(name), hash);
+      void task.catch(() => undefined);
+      this.#pushReads.set(name, task);
+    }
+  }
   private async once(local: boolean): Promise<string | undefined> {
     const wakeAtList = this.#remoteWake;
     this.#activePhase = "transport";
@@ -2069,14 +2115,32 @@ export class AutomaticReplicaSync {
           name.startsWith(this.libraryRoot + "resources/gc/") ||
           name.startsWith(this.libraryRoot + "facts/gc/")
       );
-    // 旧回执只有一个维护标志。未见过完整基线时保守检查，不能把滚动分片当成回收指令。
+    // 旧回执没有区分归档与回收。首次重开按两个回收目录补齐依据，不能从本机无任务推断远端为空。
+    if (
+      index &&
+      !index.baseline &&
+      !collection &&
+      this.#collectionSeen === undefined &&
+      this.#receipt?.maintenance &&
+      !this.#receipt.archive &&
+      this.endpoint.rollupReceipt
+    ) {
+      const directories = await Promise.all(
+        ["resources/gc/", "facts/gc/"].map(root => this.provider.list(this.libraryRoot + root))
+      );
+      this.#collectionSeen = directories.some(page => page.names.length > 0 || !!page.next);
+    }
     this.#collectionSeen =
       collection ||
-      (!index?.baseline && (this.#collectionSeen ?? Boolean(this.#receipt?.maintenance)));
+      (!index?.baseline &&
+        (this.#collectionSeen ??
+          this.#receipt?.archive?.collection ??
+          Boolean(this.#receipt?.maintenance)));
     const rollupRoot = this.rollupRoot();
     const rollupChanged = index?.names.some(name => name.startsWith(rollupRoot + "manifests/"));
     const maintenance =
       this.#collectionSeen || Boolean(this.#receipt?.maintenance || rollupChanged);
+    if (index && !local && !rollupChanged && !collection) await this.startPushReads(index);
     this.#activePhase = "capture";
     if (this.control && this.#running && this.#peers && (this.endpoint.protocolEpoch ?? 1) >= 1) {
       this.progress({ stage: "checking-remote", detail: "diff-local" });
@@ -2150,6 +2214,25 @@ export class AutomaticReplicaSync {
     let rollupReady = true;
     // 续页时列举范围已固定，只能确认开始扫描时的游标，后到的清单留给下一轮。
     const scannedCursor = this.#rollupScan?.cursor ?? index?.cursor;
+    // 增量目录从上次完整接纳的游标续读。清单没变且本机原包索引仍在时，不再回读历史。
+    const archive = this.#receipt?.archive;
+    if (
+      archive &&
+      index &&
+      !index.baseline &&
+      !rollupChanged &&
+      this.#rollupNames === undefined &&
+      !this.#rollupScan &&
+      !this.#rollupPending &&
+      !this.#recheckArchive &&
+      peerRound?.canPublish !== false
+    ) {
+      const localArchive = await this.endpoint.rollupReceipt?.({ requireFrameIndex: true });
+      if (localArchive?.id === archive.id) {
+        this.#rollupArchive = localArchive;
+        this.#rollupNames = archive.names;
+      }
+    }
     if (
       peerRound?.canPublish !== false &&
       (!index ||
@@ -2501,6 +2584,15 @@ export class AutomaticReplicaSync {
     // 发布组未封口、成员尚未到齐或已有下一轮时，暂不发布中间水位，也不授予回收资格。
     const deferWatermark =
       (this.#recheckArchive && (!!this.#rollupScan || !rollupReady)) ||
+      // 已接纳的历史归档本身不要求发布中间水位。缺片补推和刚到的本机编辑优先于本轮确认。
+      (this.#dirty &&
+        index !== undefined &&
+        !index.baseline &&
+        !this.#collectionSeen &&
+        !rollupChanged &&
+        !this.#rollupPending &&
+        !this.#rollupScan &&
+        (this.#backlog.waiting || this.#localQueuedAt !== undefined)) ||
       (!maintenance && (this.#dirty || this.#waitingForPreparation || this.#backlog.waiting));
     const peers = this.#peers;
     const publishedThrough = peerRound?.canPublish ? peerRound.publishedSequence : undefined;
@@ -2524,6 +2616,20 @@ export class AutomaticReplicaSync {
             cursor: scannedCursor ?? index.cursor,
             frameCursor: this.#frameCursor,
             maintenance,
+            ...(maintenance &&
+            this.#rollupNames &&
+            this.#rollupArchive &&
+            !this.#rollupUnion &&
+            !this.#rollupPending &&
+            !this.#recheckArchive
+              ? {
+                  archive: {
+                    id: this.#rollupArchive.id,
+                    names: this.#rollupNames,
+                    collection: this.#collectionSeen,
+                  },
+                }
+              : {}),
           }
         : undefined;
     // 基线目录可能已过时；先用原游标追平并发改动，再开始附件和维护。
@@ -2642,8 +2748,17 @@ export class AutomaticReplicaSync {
             this.transferred("attachments", direction, bytes);
           },
           drain,
+          noRemoteCollection: this.#collectionSeen === false && this.#activeTrigger !== "manual",
           continuation: Number.isFinite(previousPending),
-          shouldYield: () => this.#dirty || !this.#running,
+          // 订阅就绪仍要补拉，但只收到连接状态时先用完本页的一次性附件证明。
+          shouldYield: work =>
+            !this.#running ||
+            (this.#dirty &&
+              (work !== "proofs" ||
+                this.#trigger !== "connected" ||
+                this.#localQueuedAt !== undefined ||
+                this.#pushQueuedAt !== undefined ||
+                this.#deferredLocal)),
           canIdlePrefetch: () =>
             this.#backgroundUntil === undefined &&
             this.#running &&
@@ -2950,10 +3065,13 @@ export class AutomaticReplicaSync {
         checkedTotal: records.length,
       });
     }
+    const unchecked = candidates.filter(record => !this.#pushReads.has(record.name));
     const known = new Set(
-      await this.observe("local-diff", () =>
-        this.endpoint.knownEncodings(candidates.map(record => record.hash))
-      )
+      unchecked.length
+        ? await this.observe("local-diff", () =>
+            this.endpoint.knownEncodings(unchecked.map(record => record.hash))
+          )
+        : []
     );
     check();
     if (candidates.length) {
@@ -2996,7 +3114,9 @@ export class AutomaticReplicaSync {
     let frameBytes = 0;
     const read = async (name: string, hash: string) => {
       const get = () => this.provider.getListed?.(name) ?? this.provider.get(name);
-      const first = get();
+      const early = this.#pushReads.get(name);
+      this.#pushReads.delete(name);
+      const first = early ?? this.observe("fetch", get, hash);
       if (missing.length < 3 || missing.length > 4 || outstandingRead) return first;
       // 只对小批中唯一迟迟不返回的不可变原件补读。正常缺失、错误和整批拥塞均不触发重试。
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -3035,7 +3155,7 @@ export class AutomaticReplicaSync {
       }
     };
     const fetchFrame = async ({ name, hash }: (typeof missing)[number]) => {
-      const frame = await this.observe("fetch", () => read(name, hash), hash);
+      const frame = await read(name, hash);
       check();
       if (!frame) throw new Error("已列出的同步对象不可读取");
       if (eventsRoot === this.eventsRoot && frame.byteLength > frameLimit)

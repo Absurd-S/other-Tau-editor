@@ -120,6 +120,7 @@ import type {
 import { logPerf } from "../utils/perf";
 import type { ReplicaInvoke } from "./replica-capture";
 import { invalidateCalendarAfterMutation } from "../features/calendar/cache";
+import { requestContentPreparation } from "../features/cards/contentSyncBus";
 import { notifyReminderSourceChanged, publishReminderChange } from "../features/reminders/changes";
 import type { ContextEntity, EntityContext, PendingRefBatch } from "../features/context/types";
 import {
@@ -724,13 +725,15 @@ export async function createQuickCard(
   const value = await prepareCreatedContent(params.content, params.contracts, context);
   // 创建是非幂等操作：超时只代表放弃等待，后端事务可能仍会提交，
   // 引导用户确认而非盲目重试，避免产生重复卡片
-  return withTimeout(
+  const card = await withTimeout(
     trackedInvoke<CardDetailResponse>("create_quick_card", {
       payload: { ...params, ...value, count: mobileContentMetrics.count(value.content) },
     }),
     CARD_INVOKE_TIMEOUT_MS,
     `CARD_INVOKE_TIMEOUT: 创建卡片超时（${CARD_INVOKE_TIMEOUT_MS / 1000} 秒），请返回列表确认是否已创建，勿直接重试`
   );
+  requestContentPreparation(value.resourceScope.expectedDatabaseName, card.contentId);
+  return card;
 }
 
 export async function updateContent(params: {
@@ -796,6 +799,8 @@ export async function updateContent(params: {
   );
   assertContentWriteContext(context);
   await snapshot?.assertCommitted(result);
+  if (!snapshot && !("contentChanged" in result && result.contentChanged === false))
+    requestContentPreparation(context.database, result.contentId);
   return result;
 }
 
@@ -2077,9 +2082,11 @@ export async function articleCreate(
     params.contracts,
     context
   );
-  return trackedInvoke<ArticleDetail>("article_create", {
+  const article = await trackedInvoke<ArticleDetail>("article_create", {
     payload: { ...params, ...document, count: mobileContentMetrics.count(document.content) },
   });
+  requestContentPreparation(document.resourceScope.expectedDatabaseName, article.contentId);
+  return article;
 }
 
 export async function articleUpdate(

@@ -5,7 +5,9 @@ import {
   type ReplicaResourceLifecycle,
   type VerifiedReplicaResourceGcMark,
 } from "./resource-gc-lifecycle";
-import type { ReplicaObjectProvider } from "./transport";
+import { ReplicaProviderSessionChanged, type ReplicaObjectProvider } from "./transport";
+import { createHash } from "./crypto";
+import { Buffer } from "./bytes";
 import type { ReplicaLocalResourceGcPlan } from "./resource-gc-fence";
 import type { ReplicaResourceGcInspection } from "./resource-gc-participant";
 
@@ -13,6 +15,7 @@ interface Part {
   readonly sha256: string;
   readonly size: number;
 }
+export type ResourceProofs = (name: string, bytes: Uint8Array) => boolean;
 const invalid = (): never => {
   throw new Error("REPLICA_RESOURCES_INVALID: 资源分片校验失败，原件保留");
 };
@@ -28,8 +31,14 @@ export class ReplicaResourceObjects {
       | Iterable<ReplicaLocalResourceGcPlan>
       | AsyncIterable<ReplicaLocalResourceGcPlan> = () => []
   ) {}
-  async refresh(check: () => void): Promise<boolean> {
-    const next = await loadReplicaResourceLifecycle(this.provider, this.scope, check, this.local());
+  async refresh(check: () => void, noRemoteCollection = false): Promise<boolean> {
+    const next = await loadReplicaResourceLifecycle(
+      this.provider,
+      this.scope,
+      check,
+      this.local(),
+      noRemoteCollection && !this.lifecycle?.marks.length
+    );
     const known = new Set(next.marks.map(item => item.id));
     if (this.lifecycle?.marks.some(item => !known.has(item.id)))
       throw new Error("REPLICA_RESOURCE_GC_INVALID: 已知退役标记缺失，保留原件等待恢复");
@@ -150,17 +159,73 @@ export class ReplicaResourceObjects {
       }
     }
   }
+  /** 仅供本页发布前确认原件。响应一次性消费，不能作为回收或下一轮发布的依据。 */
+  async prepareProofs(
+    parts: Iterable<Part>,
+    check: () => void
+  ): Promise<ResourceProofs | undefined> {
+    if (!this.provider.proveObjects) return;
+    const lifecycle = this.current();
+    const target = this.provider.targetIdentity;
+    const names = new Set<string>();
+    let remaining = 8 * 1024 * 1024;
+    for (const part of parts) {
+      const name = this.name(part.sha256);
+      if (names.has(name)) continue;
+      if (names.size === 16 || part.size > remaining) break;
+      names.add(name);
+      remaining -= part.size;
+    }
+    if (!names.size || (await this.held())) return;
+    check();
+    const challenges = [...names].map(name => ({
+      name,
+      nonce: Buffer.from(globalThis.crypto.getRandomValues(new Uint8Array(32))).toString("hex"),
+    }));
+    const proofs = await this.provider.proveObjects(challenges).catch(error => {
+      if (
+        error instanceof ReplicaProviderSessionChanged ||
+        (error instanceof DOMException && error.name === "AbortError")
+      )
+        throw error;
+      return null;
+    });
+    check();
+    if (!proofs || proofs.length !== challenges.length) return;
+    const pending = new Map(
+      challenges.map(({ name, nonce }, index) => [name, { nonce, proof: proofs[index] }])
+    );
+    return (name, bytes) => {
+      const item = pending.get(name);
+      pending.delete(name);
+      if (
+        !item?.proof ||
+        this.current() !== lifecycle ||
+        this.provider.targetIdentity !== target ||
+        this.provider.isCurrent?.() === false
+      )
+        return false;
+      return (
+        createHash("sha256")
+          .update(`tau-object-v1\n${item.nonce}\n${name}\n`)
+          .update(bytes)
+          .digest("hex") === item.proof
+      );
+    };
+  }
   async publish(
     part: Part,
     bytes: Uint8Array,
     check: () => void,
-    allowWrite?: () => Promise<boolean>
+    allowWrite?: () => Promise<boolean>,
+    proofs?: ResourceProofs
   ): Promise<{ readonly name: string; readonly available: boolean; readonly uploaded: boolean }> {
     this.verify(part, bytes);
     check();
     const name = this.name(part.sha256);
     if (await this.held()) return { name, available: false, uploaded: false };
     check();
+    if (proofs?.(name, bytes)) return { name, available: true, uploaded: false };
     let existing = await this.provider.get(name),
       uploaded = false;
     check();

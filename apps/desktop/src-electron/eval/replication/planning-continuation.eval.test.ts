@@ -1072,6 +1072,36 @@ it.each(["进程内", "重启后"])("确认计数时多次追加，%s重开只�
   expect(await next.frames()).toEqual([]);
 });
 
+it("真实编辑分批确认后仍能定向刷新，后到的投影修复不会丢失", async () => {
+  // 手机正文归档时资源记录抢先提交，首批已经产生发件，不能只接续纯本机前缀。
+  const { f, projector } = await chatProjectionFixture(false);
+  let ready = false;
+  const endpoint = await f.openEndpoint({
+    verificationScope: () => "today",
+    projector(db, profile, scope) {
+      const chat = projector(db, profile, scope);
+      return {
+        ...chat,
+        apply(changes, source, tables) {
+          if (ready && !changes) throw new Error("连续提交不应重建全部投影");
+          return chat.apply(changes, source, tables);
+        },
+      };
+    },
+  });
+  await endpoint.reconcile();
+  ready = true;
+  f.write("UPDATE chat_session SET title='edited' WHERE id='test'");
+  f.raceCaptureCommits("UPDATE chat_session SET session_file='' WHERE id='test'");
+  await endpoint.prepareLocal();
+  await endpoint.reconcile();
+  expect(f.native.db.prepare("SELECT title,session_file FROM chat_session").get()).toEqual({
+    title: "edited",
+    session_file: "test.jsonl",
+  });
+  expect(await endpoint.frames()).toHaveLength(1);
+});
+
 // 没有生成发件也可能需要修复投影，空文件名不能随完整回执被永久确认。
 it.each(["进程内", "重启后"])("会话文件名被清空，%s仍按会话身份恢复且不生成发件", async restart => {
   const { f, session, projector } = await chatProjectionFixture(true);

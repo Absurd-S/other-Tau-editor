@@ -23,6 +23,7 @@ import { actorClockConflict } from "@tau/database-replication/inputs";
 import { readReplicaAppliedHorizon } from "@tau/database-replication/applied-horizon";
 import { ReplicaEventWindow } from "@tau/database-replication/event-window";
 import { contentReplicaProjection } from "@tau/database-replication/main/content-projection";
+import { ReplicaProjections } from "@tau/database-replication/projections";
 import { createHash } from "node:crypto";
 import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import { ReplicaStore } from "@tau/database-replication/store";
@@ -152,6 +153,58 @@ function meter(runtime: WasmReplicaRuntime, db: Database.Database) {
     }
   };
 }
+
+it("正文意图创建和归档只访问所属正文，缺少所属地址时保留完整刷新", async () => {
+  // 手机保存一行曾在创建、删除意图时各重建一次整库投影。
+  const runtime = await WasmReplicaRuntime.create();
+  const driver = runtime.open(seed(3));
+  const db = driver.db;
+  try {
+    const { policies } = auditMainReplicationCatalog(readReplicationCatalog(db));
+    const profile = await databaseProfile(db, { ...policies, ...replicaMetadataPolicies });
+    const visited = new Set<number>();
+    const projections = new ReplicaProjections(
+      driver,
+      profile,
+      policies,
+      (database, schema) =>
+        contentReplicaProjection(
+          database,
+          schema,
+          { count: () => 0 },
+          {
+            isLocal(table, key) {
+              if (table === "contents") visited.add(Number(key[0]));
+              return false;
+            },
+          }
+        ),
+      desktopReplicaCodecs
+    );
+    const submit = (sql: string) => {
+      visited.clear();
+      projections.complete();
+      driver.start(["content_document_intents"]);
+      db.exec(sql);
+      const bytes = driver.take();
+      driver.stop();
+      projections.queueCaptured(driver.inspect(bytes), bytes.length);
+      db.transaction(() => projections.apply([]))();
+      return [...visited].sort();
+    };
+    expect(
+      submit(
+        "INSERT INTO content_document_intents(intent_id,content_id,base_hash,kind,payload) VALUES('draft',1,'','initial','{}')"
+      )
+    ).toEqual([1]);
+    expect(
+      submit("UPDATE content_document_intents SET payload='[1]' WHERE intent_id='draft'")
+    ).toEqual([1, 2, 3]);
+    expect(submit("DELETE FROM content_document_intents WHERE intent_id='draft'")).toEqual([1]);
+  } finally {
+    driver.close();
+  }
+});
 
 it("无关日记、发布范围与应用历史增长时，固定窗口和单行操作不重扫旧记录", async () => {
   const runtime = await WasmReplicaRuntime.create();

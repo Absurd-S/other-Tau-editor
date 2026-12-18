@@ -100,6 +100,16 @@ fn load(path: &Path) -> Option<Receipt> {
     (receipt.digest.len() == 64 && receipt.material.len() <= LIMIT).then_some(receipt)
 }
 
+// Android 的 std::fs::File::try_lock 返回 Unsupported，写入和回收须共用同一种排他锁。
+fn lock_temporary(file: &fs::File) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_ok()
+    }
+    #[cfg(not(target_os = "android"))]
+    file.try_lock().is_ok()
+}
+
 // 强杀可能留下尚未改名的临时文件。只回收本目录的旧写入，绝不触碰已发布的回执、前缀和页差。
 fn clean_interrupted_writes(directory: &Path) {
     static CLEAN: std::sync::Once = std::sync::Once::new();
@@ -125,7 +135,7 @@ fn clean_interrupted_writes(directory: &Path) {
                 continue;
             }
             if let Ok(file) = fs::File::open(&path) {
-                if file.try_lock().is_ok() {
+                if lock_temporary(&file) {
                     let _ = fs::remove_file(&path);
                 }
             }
@@ -145,7 +155,9 @@ fn save(path: &Path, receipt: &Receipt) -> Result<(), String> {
     }
     let mut file = options.open(&temporary).map_err(|_| INVALID)?;
     let result = (|| {
-        file.try_lock().map_err(|_| INVALID)?;
+        if !lock_temporary(&file) {
+            return Err(INVALID.into());
+        }
         let bytes = serde_json::to_vec(receipt).map_err(|_| INVALID)?;
         if bytes.len() > LIMIT * 2 {
             return Err(INVALID.into());

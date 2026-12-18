@@ -368,14 +368,18 @@ pub async fn space_inspect(
     tauri::async_runtime::spawn_blocking(move || {
         let settings = crate::setting::load_or_init_setting(&app)?;
         check(crate::setting::get_active_database_name(&settings) == database)?;
-        let path = crate::setting::resolve_database_path(&app, &database)?;
+        let root = crate::setting::resolve_maintenance_root(&app)?;
+        let path = crate::setting::resolve_database_path_at(&root, &database)?;
         let db = sql(Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW))?;
         let file = db.path().ok_or(FAILED)?;
         let token:Option<String> = sql(db.query_row("SELECT value FROM schema_meta WHERE key='local_generation'", [], |r| r.get(0)).optional())?;
         let last:Option<i64> = sql(db.query_row("SELECT updated_at FROM schema_meta WHERE key=?1",[STAMP],|r|r.get(0)).optional())?;
         let (required,available) = if precheck {space(&db)?}else{(0,0)};
         let reclaimable = if precheck {number(&db,"page_size")?*number(&db,"freelist_count")?}else{0};
-        let busy=precheck && (token.is_none() || !eligible(&db)? || replica_snapshot::pages::receiving(&database) || RUN.lock().map_err(|_|FAILED)?.is_some());
+        // 空闲接收租约可由暂停同步释放，真正写入前仍须确认接收租约已全部退出。
+        let busy = precheck && (token.as_deref().is_none_or(|generation|
+            replica_snapshot::pages::planning(&database, generation))
+            || !eligible(&db)? || RUN.lock().map_err(|_|FAILED)?.is_some());
         Ok(json!({
            "token":token.unwrap_or_default(),"currentBytes":size(file)?,"lastOptimizedAt":last,
            "reclaimableBytes":reclaimable,"requiredTempBytes":required,"availableDiskBytes":available,
@@ -401,7 +405,7 @@ pub async fn space_run(
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
         let _switch = crate::ai::lifecycle::begin_switch()?;
-        let root = crate::setting::resolve_app_dir(&app)?;
+        let root = crate::setting::resolve_maintenance_root(&app)?;
         let lock = super::replica_library_lock::acquire(&root, &request.database)?;
         let path = crate::setting::resolve_database_path_at(&root, &request.database)?;
         let active = schema::open_active_database(&app)?;

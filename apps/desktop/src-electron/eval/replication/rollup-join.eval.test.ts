@@ -506,6 +506,26 @@ it.each(["会话内重试", "重启后续传", "临时目录追赶"])(
       expect(reads).toContain(name);
       expect(reads.indexOf(lastName)).toBeGreaterThan(reads.indexOf(name));
       expect(provider.puts.filter(key => key.includes("/events/"))).toEqual([]);
+      if (indexed) {
+        // 冷重开时目录没有变化就不再取归档，但新的清单仍必须被发现并接纳。
+        await receiver.stop();
+        baseline = new Set(provider.values.keys());
+        const start = reads.length;
+        receiver = open();
+        await receiver.start();
+        const manifests = replicaRollupObjectRoot(rollup.manifest) + "manifests/";
+        expect(reads.slice(0, start).some(path => path.startsWith(manifests))).toBe(true);
+        expect(reads.slice(start).filter(path => path.startsWith(manifests))).toEqual([]);
+        a.write(db => db.exec("INSERT INTO entries(title)VALUES('later')"));
+        await sender.start();
+        await sender.flush();
+        const later = await publishReplicaRollup(provider, await prepareReplicaRollupSource(a, 1));
+        await receiver.flush();
+        expect(b.rollupReceipt()?.id).toBe(later.id);
+        expect(right.db.prepare("SELECT title FROM entries WHERE title='later'").get()).toEqual({
+          title: "later",
+        });
+      }
     } finally {
       await receiver.stop();
       await sender.stop();

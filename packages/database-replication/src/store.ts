@@ -233,7 +233,6 @@ const commitVerifications = new WeakMap<
     digest: string;
     replayRequired: boolean;
     window?: ReplicaEventWindow;
-    projection?: PageProjection;
     retained: boolean;
   }
 >();
@@ -644,6 +643,7 @@ export class ReplicaStore {
   #captureAudit?: Promise<void>;
   #admissionAudit?: Promise<void>;
   #capturedRetained = false;
+  #captureProjection?: { origin: PageVerification; projection: PageProjection; batches: number };
   #historyFailure?: { stamp: string; error: Error };
   #failedReplay?: { stamp: string; error: ReplicaApplyError };
   readonly #verificationScope: (() => string) | undefined;
@@ -3063,7 +3063,7 @@ export class ReplicaStore {
     }
     return true;
   }
-  /** 后台封组前可能已有独立计数结算。只允许连续成员之后紧跟已封存的独立单笔。 */
+  /** 后台封组前独立计数可能在组内或组后结算。整个尾段仍须连续且没有其他待封事务。 */
   private isPendingLocalSuffix(members: readonly string[]): boolean {
     if (
       this.#publicationReplayRequired ||
@@ -3121,7 +3121,7 @@ export class ReplicaStore {
       if (selected.has(row.id)) {
         if (row.pending !== row.id) return false;
         matched++;
-      } else if (matched || row.pending !== null) return false;
+      } else if (row.pending !== null) return false;
       suffix.push(row);
       sequence--;
       clock = row.lamport;
@@ -4198,12 +4198,39 @@ export class ReplicaStore {
     if (proof.index.current) this.#admissions.restore(proof.index.current);
     else if (proof.admissions) this.#admissions.restoreVerifiedImage();
   }
+  // 追加写入可能使原生队列分批确认。只在同一隔离观察内累积投影范围，不延用前一批的安装凭据。
+  stageCaptureProjection(expected: string | undefined, batches: readonly Uint8Array[]): void {
+    const prior = this.#captureProjection;
+    this.#captureProjection = undefined;
+    const origin = this.pageVerification();
+    if (
+      !origin?.projection ||
+      !batches.length ||
+      this.#capturedRetained ||
+      this.#publicationReplayRequired ||
+      this.#verifiedFactsStamp !== this.driver.stamp()
+    )
+      return;
+    const prefix = !expected && prior?.origin === origin ? prior : undefined;
+    if (!prefix && origin.token !== expected) return;
+    const base = prefix?.projection ?? origin.projection;
+    const count = (prefix?.batches ?? 0) + batches.length;
+    const bytes = batches.reduce((size, batch) => size + batch.length, base.bytes);
+    if (count > 256 || bytes > ReplicaProjections.captureLimit) return;
+    this.#captureProjection = {
+      origin,
+      batches: count,
+      projection: {
+        context: base.context,
+        bytes,
+        changes: [...base.changes, ...batches.flatMap(batch => this.driver.inspect(batch))],
+      },
+    };
+  }
   /** 只记录未修改的来源或已获原生成功回执的完整水位，绝不为部分捕获签发证明。 */
-  confirmPageFacts(
-    token: string,
-    purpose: "capture" | "receive",
-    verification?: ReplicaCommitVerification
-  ): void {
+  confirmPageFacts(token: string, purpose: "capture" | "receive"): void {
+    const staged = this.#captureProjection;
+    this.#captureProjection = undefined;
     const session = this.#pageSession;
     if (
       !session ||
@@ -4260,8 +4287,11 @@ export class ReplicaStore {
       window: this.#eventWindow?.fork(),
       projection: context
         ? { context, ...(captured ?? { changes: [], bytes: 0 }) }
-        : purpose === "capture" && verification
-          ? commitVerifications.get(verification)?.projection
+        : purpose === "capture" &&
+            staged &&
+            !this.#publicationReplayRequired &&
+            staged.origin === this.pageVerification()
+          ? staged.projection
           : undefined,
       token,
       scope: canonicalJson([this.configuration, this.profile.hash, this.#pageScope]),
@@ -6546,36 +6576,11 @@ export class ReplicaStore {
     const verification: ReplicaCommitVerification = Object.freeze({
       [verificationBrand]: true as const,
     });
-    // 原生页租约可能在捕获提交时失效。仅在已核验的连续前值上接续同一批投影输入。
-    const origin = this.pageVerification();
-    let projection: PageProjection | undefined;
-    if (
-      input.batches?.length &&
-      !this.#capturedRetained &&
-      !this.#publicationReplayRequired &&
-      origin?.token === input.expected &&
-      origin.projection
-    ) {
-      const bytes = input.batches.reduce(
-        (size, batch) => size + batch.length,
-        origin.projection.bytes
-      );
-      if (bytes <= ReplicaProjections.captureLimit)
-        projection = {
-          context: origin.projection.context,
-          bytes,
-          changes: [
-            ...origin.projection.changes,
-            ...input.batches.flatMap(batch => this.driver.inspect(batch)),
-          ],
-        };
-    }
     commitVerifications.set(verification, {
       scope: canonicalJson([this.configuration, this.profile.hash]),
       digest: commitMaterialDigest(input),
       replayRequired: this.#publicationReplayRequired,
       window: input.batches?.length ? this.#eventWindow?.fork() : undefined,
-      projection,
       retained: this.#capturedRetained,
     });
     this.#capturedRetained = false;
@@ -6699,14 +6704,18 @@ export class ReplicaStore {
       (inputs === undefined || (confirmed && changedTables.some(table => inputs.includes(table))));
     if (
       preserveFacts &&
-      this.#reconciledStamp === confirmed.previousStamp &&
+      (this.#reconciledStamp === confirmed.previousStamp ||
+        (this.#pageSession && this.#cleanMetadataStamp === confirmed.previousStamp)) &&
       !this.#projections.pending &&
       !this.#publicationReplayRequired &&
       !publicationAffected &&
       !this.#projections.observesLocalTables(changedTables)
     ) {
       this.#verifiedFactsStamp = this.driver.stamp();
-      this.#reconciledStamp = this.#verifiedFactsStamp;
+      // 页租约切换后仍可沿用未受本机私有写入影响的投影，但不能据此跳过待收事件的协调。
+      if (this.#reconciledStamp === confirmed.previousStamp)
+        this.#reconciledStamp = this.#verifiedFactsStamp;
+      else this.#cleanMetadataStamp = this.#verifiedFactsStamp;
       this.updateFactMirror(new Uint8Array(), projectionChanges);
       return;
     }

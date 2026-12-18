@@ -48,13 +48,14 @@ export function bindMobileReplicaWork(host: MobileReplicaHost) {
   let turn = crypto.randomUUID();
   const listeners: PluginListener[] = [];
   let closed = false;
+  let frozen = false;
   let unsubscribe: (() => void) | undefined;
   let active: { id: string; controller: AbortController } | undefined;
   let configured: { enabled: boolean; pending: boolean; drain?: string } | undefined;
   let configuring = Promise.resolve();
   const report = (error: unknown) => host.diagnostics.changed("lifecycle", "state", {}, error);
   const configure = () => {
-    const enabled = !closed && host.systemWorkEnabled;
+    const enabled = !closed && !frozen && host.systemWorkEnabled;
     const pending = enabled && host.systemUploadPending;
     const needsTime = ios && !closed && host.needsBackgroundTime;
     if (needsTime && !configured?.drain) turn = crypto.randomUUID();
@@ -81,8 +82,17 @@ export function bindMobileReplicaWork(host: MobileReplicaHost) {
     if (foreground) turn = crypto.randomUUID();
     configure();
   };
+  // 页面冻结后仍能收到原生事件，但规划线程已无法回传结果。
+  const onFreeze = () => {
+    frozen = true;
+    configure();
+  };
+  const onResume = () => {
+    frozen = false;
+    configure();
+  };
   const run = async (event: Wake) => {
-    if (closed || event.owner !== owner || active) return;
+    if (closed || frozen || event.owner !== owner || active) return;
     const controller = new AbortController();
     active = { id: event.id, controller };
     let outcome: ReplicaWorkOutcome = "stale";
@@ -148,7 +158,15 @@ export function bindMobileReplicaWork(host: MobileReplicaHost) {
     });
     const stopPreparation = host.onPreparationChanged(configure);
     const stopVisibility = observeMobileLifecycle(onVisibility);
+    if (!ios) {
+      document.addEventListener("freeze", onFreeze);
+      document.addEventListener("resume", onResume);
+    }
     unsubscribe = () => {
+      if (!ios) {
+        document.removeEventListener("freeze", onFreeze);
+        document.removeEventListener("resume", onResume);
+      }
       stopStatus();
       stopPreparation?.();
       stopVisibility();
