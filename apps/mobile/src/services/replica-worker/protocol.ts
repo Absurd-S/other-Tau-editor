@@ -3,7 +3,11 @@ import type {
   ReplicaTransferReceipt,
 } from "@tau/database-replication/transport";
 import type { ReplicaSyncProgress } from "@tau/database-replication/progress";
-import type { ReplicaBacklog } from "@tau/database-replication/backlog";
+import type {
+  ReplicaBacklog,
+  ReplicaInputRetry,
+  ReplicaInputRetryMode,
+} from "@tau/database-replication/backlog";
 import type { CapturedSourceOptions } from "@tau/database-replication/captured-source";
 import type { ReplicaCheckpointPublicationReceipt } from "@tau/database-replication/checkpoint-transfer";
 import type { ReplicaDiagnosticEvent } from "@tau/database-replication/diagnostics";
@@ -121,7 +125,7 @@ export interface WorkerReplicaCalls extends PeerCalls, HistoryGcCalls {
     input: { frames: readonly Uint8Array[]; sourceProtocolEpoch: number };
     output: readonly ("known" | "incompatible" | "invalid")[];
   };
-  retryRejectedInputs: { input: boolean; output: number };
+  retryRejectedInputs: { input: ReplicaInputRetryMode; output: ReplicaInputRetry };
   reconcile: { input: undefined; output: void };
   retentionRoots: { input: string; output: ReplicaRetentionRoots };
   fieldOriginal: { input: ReplicaFieldOriginalRequest; output: ReplicaFieldOriginal | undefined };

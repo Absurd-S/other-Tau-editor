@@ -1,4 +1,46 @@
 import localPendingSql from "@tau/db-schema/schema/replica-local-pending.sql?raw";
+import { readObject } from "@tau/db-schema/replication";
+import { decodeUtf8 } from "./bytes";
+
+export interface RejectedInput {
+  readonly reason:
+    | "profile-missing"
+    | "event-protocol"
+    | "publication-protocol"
+    | "input-scope"
+    | "invalid-input"
+    | "input-hash-mismatch"
+    | "unsupported-input";
+  readonly profileHash?: string;
+}
+export type ReplicaInputRetryMode = "restart" | "manual" | "continue";
+export interface ReplicaInputRetry {
+  readonly recovered: number;
+  readonly more: boolean;
+  readonly rejected: readonly RejectedInput[];
+}
+
+// 仅提取定位解码规则的线索，接纳仍须完整验证原件。
+export function describeRejectedInput(
+  bytes: Uint8Array,
+  scope: { source: string; epoch: string }
+): RejectedInput {
+  try {
+    const frame = readObject(JSON.parse(decodeUtf8(bytes)));
+    if (frame.kind !== undefined && (frame.kind !== "publication" || frame.protocol !== 2))
+      return { reason: "publication-protocol" };
+    const event = frame.kind === "publication" ? readObject(frame.event) : frame;
+    if (event.protocol !== 1) return { reason: "event-protocol" };
+    if (event.source !== scope.source || event.epoch !== scope.epoch)
+      return { reason: "input-scope" };
+    if (typeof event.profile === "string" && /^[0-9a-f]{64}$/.test(event.profile))
+      return { reason: "profile-missing", profileHash: event.profile };
+  } catch {
+    return { reason: "invalid-input" };
+  }
+  return { reason: "unsupported-input" };
+}
+
 export interface ReplicaBacklog {
   readonly waiting: boolean;
   readonly conflict: boolean;

@@ -25,7 +25,12 @@ export function replicaFeedbackMessage(
       errorCode: latest?.errorCode,
       suppressed,
     });
-  for (const item of [state.queues, ...events]) {
+  const recovery = events.filter(event => event.step === "schema-recovery");
+  for (const item of [
+    state.queues,
+    ...recovery,
+    ...events.filter(event => event.step !== "schema-recovery"),
+  ]) {
     const line = JSON.stringify(item);
     if (message.length + line.length + 1 > budget)
       return message.slice(0, budget).replace(/[\uD800-\uDBFF]$/, "") + "\n…";

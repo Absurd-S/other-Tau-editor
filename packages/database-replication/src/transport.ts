@@ -21,7 +21,8 @@ import {
   readObject,
   readReplicaPublicationFrame,
 } from "@tau/db-schema/replication";
-import type { ReplicaBacklog } from "./backlog";
+import type { ReplicaBacklog, ReplicaInputRetry, ReplicaInputRetryMode } from "./backlog";
+import { ReplicaSchemaRecovery, schemaDescriptorName } from "./schema-recovery";
 import { Buffer, decodeUtf8 } from "./bytes";
 import {
   publishReplicaCheckpoint,
@@ -111,6 +112,13 @@ async function confirmReplicaRollupCandidate(
   }
 }
 
+class RejectedReplicaInput extends Error {
+  readonly code: string;
+  constructor(invalid: boolean) {
+    super("同步输入已保留但不能应用，请检查损坏数据或升级到兼容软件");
+    this.code = invalid ? "REPLICA_INPUT_INVALID" : "REPLICA_INPUT_INCOMPATIBLE";
+  }
+}
 export class ReplicaProviderCursorExpired extends Error {}
 export class ReplicaProviderSessionChanged extends Error {}
 export type ReplicaWatchState = "connected" | "reconnecting" | "disconnected" | "unsupported";
@@ -191,7 +199,7 @@ export interface ReplicaEndpoint
   settleLocal?(): Promise<ReplicaLocalSettlement>;
   flushPublications?(): PublicationFlushResult | Promise<PublicationFlushResult>;
   flushPublicationsRemote?(): Promise<PublicationFlushResult>;
-  retryRejectedInputs?(manual?: boolean): number | Promise<number>;
+  retryRejectedInputs?(mode?: ReplicaInputRetryMode): Promise<ReplicaInputRetry>;
   knownEncodings(hashes: readonly string[]): readonly string[] | Promise<readonly string[]>;
   receive(
     bytes: Uint8Array,
@@ -346,6 +354,7 @@ export class AutomaticReplicaSync {
   #checkpointUploaded = false;
   #publication?: AbortController;
   #schemaHistoryUploaded = false;
+  #recovery = new ReplicaSchemaRecovery();
   #rollupUnion: Readonly<Record<string, string>> | undefined;
   #rollupNames: string | undefined;
   #rollupScan?: {
@@ -389,6 +398,7 @@ export class AutomaticReplicaSync {
   #failures = 0;
   #retryAt: number | undefined;
   #failureError: string | undefined;
+  #blockedInput?: RejectedReplicaInput;
   #replayError?: Error;
   #nextInputCheck = 0;
   #rebuiltCursors = new Set<ReplicaIndex["rebuild"] | "frames" | "changes">();
@@ -502,11 +512,13 @@ export class AutomaticReplicaSync {
     readonly failures: number;
     readonly retryAt?: number;
     readonly replayError?: string;
+    readonly waitingForRule?: boolean;
   } {
     return {
       failures: this.#failures,
       retryAt: this.#retryAt,
       replayError: this.#replayError?.message,
+      waitingForRule: this.#blockedInput?.code === "REPLICA_INPUT_INCOMPATIBLE" || undefined,
     };
   }
   restoreRetryState(value: ReturnType<AutomaticReplicaSync["retryState"]>): void {
@@ -520,6 +532,7 @@ export class AutomaticReplicaSync {
       throw new Error("REPLICA_SCHEDULE_INVALID");
     this.#failures = value.failures;
     this.#retryAt = value.retryAt;
+    if (value.waitingForRule === true) this.#blockedInput = new RejectedReplicaInput(false);
     this.#replayError = value.replayError === undefined ? undefined : new Error(value.replayError);
   }
   get configuration(): ReplicaSyncConfiguration {
@@ -1155,8 +1168,8 @@ export class AutomaticReplicaSync {
         this.armTimer();
         return;
       }
-      // 订阅恢复不能证明传输恢复。仅本机变更或补片可提前唤醒失败的回放。
-      if (!this.#replayError) return;
+      // 新输入能补齐缺片或规则，不能越过网络故障的退避。
+      if (!this.#replayError && !this.#blockedInput) return;
       if (trigger === "push" || trigger === "connected") {
         this.#pushQueuedAt ??= now;
         if (this.#task || this.#pushTimer) return;
@@ -1308,7 +1321,12 @@ export class AutomaticReplicaSync {
           if (this.#status.phase === "error") {
             // 空推送不延长原期限，否则持续唤醒会让同一批输入永远得不到重试。
             if (!this.#replayError || this.#retryAt === undefined) {
-              const delay = replicaSyncRetryMilliseconds(this.#failures++, this.pollMilliseconds);
+              // 未知规则在条件不变时无法靠快速重试恢复。
+              const delay =
+                this.#blockedInput && !this.#recovery.more
+                  ? Math.min(this.pollMilliseconds, 300_000)
+                  : replicaSyncRetryMilliseconds(this.#failures, this.pollMilliseconds);
+              this.#failures++;
               this.#retryAt = Date.now() + delay;
               this.#nextInputCheck = 0;
             }
@@ -1324,7 +1342,7 @@ export class AutomaticReplicaSync {
                   watchState: this.#watchState,
                   outcome: "error",
                 },
-                new Error(this.#status.error)
+                this.#blockedInput ?? new Error(this.#status.error)
               );
             this.#failureError = this.#status.error;
             this.statusChanged(this.#status);
@@ -1334,6 +1352,7 @@ export class AutomaticReplicaSync {
         this.#failures = 0;
         this.#retryAt = undefined;
         this.#failureError = undefined;
+        this.#blockedInput = undefined;
         if (!this.#deferredLocal) this.#lastCheckedAt = Date.now();
         if (this.#running) this.statusChanged(this.#status);
       })().finally(() => {
@@ -1552,6 +1571,7 @@ export class AutomaticReplicaSync {
         });
     } catch (error) {
       this.#dirty = false;
+      this.#blockedInput = error instanceof RejectedReplicaInput ? error : undefined;
       // 读取设备状态也会准备本机队列，不能在退避前再次触发同一批核验。
       if (pendingCapture(error)) {
         this.#pendingLocal = true;
@@ -1610,6 +1630,7 @@ export class AutomaticReplicaSync {
       this.#deleteForbidden = false;
       this.#schemaHistoryUploaded = false;
       this.#schemas.clear();
+      this.#recovery = new ReplicaSchemaRecovery();
     }
     this.#providerCursor = undefined;
     this.#frameCursor = undefined;
@@ -1696,7 +1717,7 @@ export class AutomaticReplicaSync {
       const bytes = await this.observe("schema-history", () => this.endpoint.schemaHistory?.());
       if (bytes) {
         const hash = bytesHash(bytes);
-        decodeReplicaSchemaHistory(bytes, hash, {
+        const history = decodeReplicaSchemaHistory(bytes, hash, {
           source: this.endpoint.configuration.source,
           epoch: this.endpoint.configuration.epoch,
           origin: this.dataScope,
@@ -1714,31 +1735,77 @@ export class AutomaticReplicaSync {
         }
         if (!saved || saved.byteLength !== bytes.byteLength || bytesHash(saved) !== hash)
           throw new Error("REPLICA_SCHEMA_HISTORY_INVALID: 远端规则见证损坏，原材料保留");
+        // 旧端只按独立描述发现规则，离线跨版不能省略中间版本。
+        for (const step of history.steps.slice(0, -1)) {
+          if (
+            !step.material ||
+            descriptors.includes(
+              schemaDescriptorName(
+                this.libraryRoot,
+                this.endpoint.protocolEpoch,
+                step.schemaRevision,
+                step.profile.hash
+              )
+            )
+          )
+            continue;
+          await this.publishSchema(
+            descriptors,
+            step.schemaRevision,
+            step.profile.hash,
+            step.material
+          );
+          this.diagnostics.emit("transport", "summary", {
+            step: "schema-recovery",
+            reason: "profile-published",
+            profileHash: step.profile.hash,
+            schemaRevision: step.schemaRevision,
+            protocolEpoch: this.endpoint.protocolEpoch,
+            state: "published",
+          });
+        }
       }
       this.#schemaHistoryUploaded = true;
     }
+    await this.publishSchema(descriptors, this.schemaRevision, this.endpoint.profile.hash);
+  }
+  private async publishSchema(
+    descriptors: readonly string[],
+    schemaRevision: number,
+    profile: string,
+    historical?: Uint8Array
+  ) {
     const descriptor = Buffer.from(
       canonicalJson({
         protocol: 1,
         protocolEpoch: this.endpoint.protocolEpoch,
-        schemaRevision: this.schemaRevision,
-        profile: this.endpoint.profile.hash,
-        ...(this.dataScope.schemaRevision !== this.schemaRevision ||
-        this.dataScope.profile !== this.endpoint.profile.hash
+        schemaRevision,
+        profile,
+        ...(this.dataScope.schemaRevision !== schemaRevision || this.dataScope.profile !== profile
           ? { dataScope: this.dataScope }
           : {}),
       })
     );
-    const schemaTrack = `epoch-${this.endpoint.protocolEpoch}/`;
-    const name = `${this.libraryRoot}schema/${schemaTrack}${this.schemaRevision}/${this.endpoint.profile.hash}.json`;
-    if (this.endpoint.protocolEpoch !== undefined && !descriptors.includes(name)) {
-      const schemaMaterial = this.endpoint.schemaMaterial;
-      if (!schemaMaterial) throw new Error("REPLICA_PROTOCOL_EPOCH_INVALID");
-      const profileName = `${this.libraryRoot}profiles/${this.endpoint.profile.hash}.bin`;
-      if (!(await replicaObjectExists(this.provider, profileName)))
-        await this.provider.putImmutable(profileName, await schemaMaterial.call(this.endpoint));
+    const name = schemaDescriptorName(
+      this.libraryRoot,
+      this.endpoint.protocolEpoch,
+      schemaRevision,
+      profile
+    );
+    if (!descriptors.includes(name)) {
+      const profileName = `${this.libraryRoot}profiles/${profile}.bin`;
+      if (!(await replicaObjectExists(this.provider, profileName))) {
+        const material = historical ?? (await this.endpoint.schemaMaterial?.());
+        if (!material) throw new Error("REPLICA_PROTOCOL_EPOCH_INVALID");
+        await this.provider.putImmutable(profileName, material);
+      }
+      if (historical) {
+        const saved = await this.provider.get(profileName);
+        if (!saved || bytesHash(saved) !== bytesHash(historical))
+          throw new Error("REPLICA_SCHEMA_MATERIAL_CONFLICT");
+      }
+      await this.provider.putImmutable(name, descriptor);
     }
-    if (!descriptors.includes(name)) await this.provider.putImmutable(name, descriptor);
     const saved = await this.observe(
       "schema-read",
       () => this.provider.getListed?.(name) ?? this.provider.get(name)
@@ -1748,8 +1815,8 @@ export class AutomaticReplicaSync {
     if (
       material.protocol !== 1 ||
       material.protocolEpoch !== this.endpoint.protocolEpoch ||
-      material.schemaRevision !== this.schemaRevision ||
-      material.profile !== this.endpoint.profile.hash ||
+      material.schemaRevision !== schemaRevision ||
+      material.profile !== profile ||
       canonicalJson(readDataScope(material.dataScope ?? material)) !== canonicalJson(this.dataScope)
     )
       throw new Error("REPLICA_DATA_SCOPE_CONFLICT: 远端原数据命名空间不同，原队列保留");
@@ -1761,6 +1828,8 @@ export class AutomaticReplicaSync {
       this.dataScope,
       this.schemaRevision,
       this.endpoint.profile.hash,
+      // 旧游标没有证明中间版本的规则已经发布。
+      ...(this.dataScope.profile !== this.endpoint.profile.hash ? ["schema-history-steps"] : []),
     ]);
   }
   private async remoteIndex(): Promise<RoundIndex | undefined> {
@@ -1942,7 +2011,7 @@ export class AutomaticReplicaSync {
         if (!active()) return;
         if (wake !== this.#localWake) continue;
         if (state.backlog.invalid || state.backlog.incompatible)
-          throw new Error("同步输入已保留但不能应用，请检查损坏数据或升级到兼容软件");
+          throw new RejectedReplicaInput(state.backlog.invalid);
         return { state, wake };
       } catch (error) {
         if (!pendingCapture(error)) throw error;
@@ -2059,10 +2128,6 @@ export class AutomaticReplicaSync {
       throw new Error(
         "REPLICA_DATA_SCOPE_MIGRATION_REQUIRED: 检查点与原数据命名空间不符，原队列保留"
       );
-    const recovered = await this.observe("retry-inputs", () =>
-      this.endpoint.retryRejectedInputs?.(this.#activeTrigger === "manual")
-    );
-    if (recovered && this.#replayError) this.#retryAt = undefined;
     if (this.#peers) this.progress({ stage: "checking-remote", detail: "peers" });
     const interrupted = () =>
       !this.#running ||
@@ -2372,6 +2437,24 @@ export class AutomaticReplicaSync {
     } else if (!(await this.receiveNames(eventsRoot, await this.names(eventsRoot))).complete)
       fieldsReady = false;
     this.#waitingForPreparation ||= !fieldsReady;
+    const recovered = await this.observe("retry-inputs", () =>
+      this.#recovery.retry({
+        endpoint: this.endpoint,
+        provider: this.provider,
+        libraryRoot: this.libraryRoot,
+        origin: this.dataScope,
+        schemaRevision: this.schemaRevision,
+        diagnostics: this.diagnostics,
+        descriptors: this.#schemas,
+        list: prefix => this.names(prefix),
+        check: this.maintenanceContext().check,
+        shouldYield: () =>
+          this.#deferredLocal ||
+          (this.#backgroundUntil !== undefined && Date.now() >= this.#backgroundUntil),
+        manual: this.#activeTrigger === "manual",
+      })
+    );
+    if (recovered && this.#replayError) this.#retryAt = undefined;
     await this.applyReceived();
     // 刷新投影也会协调事实，须先让新到的依赖参与回放。
     const now = new Date();
@@ -2439,12 +2522,12 @@ export class AutomaticReplicaSync {
     if (runResources && this.syncResources)
       await this.observe("resource-sync", () => this.drainResources());
     this.#backlog = await this.observe("backlog", () => this.endpoint.backlog());
-    if (this.#backlog.incompatible && !this.#backlog.invalid && recovered) {
+    if ((this.#backlog.incompatible || this.#backlog.invalid) && recovered && this.#recovery.more) {
       this.#dirty = true;
       return;
     }
     if (this.#backlog.invalid || this.#backlog.incompatible)
-      throw new Error("同步输入已保留但不能应用，请检查损坏数据或升级到兼容软件");
+      throw new RejectedReplicaInput(this.#backlog.invalid);
     if (preparation?.failed.length)
       throw new Error(`部分数据等待准备，原修改已保留: ${preparation.failed[0]?.error}`);
     if (runResources && this.#resources?.failed.length)
@@ -2605,6 +2688,7 @@ export class AutomaticReplicaSync {
         profileHash: hash,
         material,
       });
+      this.#recovery.accepted(hash);
       this.#schemas.add(name);
     }
   }

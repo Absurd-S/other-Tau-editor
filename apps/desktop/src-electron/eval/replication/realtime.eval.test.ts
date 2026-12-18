@@ -331,6 +331,21 @@ it("重建会话后重连和空推送不重算也不推迟期限，原输入到�
   expect(resumed.retryState().failures).toBe(0);
 });
 
+it("不兼容原件暂缓重试时仍接收推送的独立修改，不确认异常队列", async () => {
+  const f = await setup();
+  const bytes = Buffer.from('{"protocol":99}');
+  f.objects.set(f.sync.eventsRoot + bytesHash(bytes) + ".bin", bytes);
+  await expect(f.sync.syncNow()).rejects.toThrow();
+  const retryAt = f.sync.status.retryAt;
+  if (retryAt === undefined) throw new Error("未安排拒收原件的复查");
+  f.source.write(db => db.exec("INSERT INTO folders(title) VALUES('independent')"));
+  f.remote();
+  f.changed();
+  await vi.waitFor(() => expect(f.visible()).toEqual(["independent"]));
+  expect(Date.now()).toBeLessThan(retryAt);
+  expect(f.sync.status).toMatchObject({ phase: "error", backlog: { incompatible: true } });
+});
+
 it("回放退避期间新收件可唤醒原输入，无需等待定时重试", async () => {
   const f = await interruptedReplay();
   f.recover();

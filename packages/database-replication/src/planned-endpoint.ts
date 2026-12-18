@@ -20,7 +20,12 @@ import {
 } from "@tau/db-schema/replication";
 import type Database from "better-sqlite3";
 import { allocatorSequences, applyAllocatorSequences } from "./allocator-sequences";
-import { readReplicaBacklog, replicaBacklogSql, type ReplicaBacklog } from "./backlog";
+import {
+  readReplicaBacklog,
+  replicaBacklogSql,
+  type ReplicaBacklog,
+  type ReplicaInputRetryMode,
+} from "./backlog";
 import { Buffer, isReplicaBytes } from "./bytes";
 import type { CapturedSourceCommit } from "./captured-source";
 import { replicaCascadeTables } from "./cascade-install";
@@ -714,8 +719,8 @@ export class PlannedReplicaEndpoint {
       return outcomes;
     });
   }
-  retryRejectedInputs(manual = false): Promise<number> {
-    return this.mutate(store => store.retryRejectedInputs(manual));
+  retryRejectedInputs(mode: ReplicaInputRetryMode = "continue") {
+    return this.mutate(store => store.retryRejectedInputs(mode));
   }
   schemaHistory(): Promise<Uint8Array | undefined> {
     return this.mutate(store => store.schemaHistory());

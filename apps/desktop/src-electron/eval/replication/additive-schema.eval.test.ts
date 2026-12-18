@@ -361,11 +361,11 @@ for (const platform of ["node", "wasm"] as const)
       expect(() => latest.acceptSchema(announcement)).toThrow(/FOREIGN KEY|787/i);
       expect(right.db.prepare("SELECT * FROM replica_schema_versions").all()).toEqual([]);
       expect(await latest.receive(frame)).toBe("incompatible");
-      expect(await latest.retryRejectedInputs()).toBe(0);
+      expect((await latest.retryRejectedInputs()).recovered).toBe(0);
       expect(originals()).toEqual(before);
       right.db.exec("DROP TRIGGER fail_intermediate_material");
       latest.acceptSchema(announcement);
-      expect(await latest.retryRejectedInputs()).toBe(1);
+      expect((await latest.retryRejectedInputs()).recovered).toBe(1);
       latest.reconcile();
       const expected = [
         {
@@ -668,8 +668,7 @@ for (const platform of ["node", "wasm"] as const)
     }
   });
 
-it("正式自动收发在同epoch保持双版本实时同步、旧对象不重发且重开0 PUT，破坏性代次保留队列并停同步", async () => {
-  const { AutomaticReplicaSync } = await import("@tau/database-replication/transport");
+function memoryRelay() {
   const objects = new Map<string, Uint8Array>(),
     puts: string[] = [];
   const provider = {
@@ -687,6 +686,215 @@ it("正式自动收发在同epoch保持双版本实时同步、旧对象不重�
       return { names: [...objects.keys()].filter(name => name.startsWith(prefix)).sort() };
     },
   };
+  return { objects, puts, provider };
+}
+
+it.each([
+  ["node", "history"],
+  ["wasm", "history"],
+  ["node", "descriptor"],
+  ["node", "resume"],
+  ["node", "mixed"],
+] as const)(
+  "%s 从 %s 补齐离线跳过的规则，重放积压和依赖并保留本机修改",
+  async (platform, route) => {
+    const { AutomaticReplicaSync } = await import("@tau/database-replication/transport");
+    const { encodeReplicaSchemaHistory } = await import("@tau/database-replication/schema-history");
+    const { objects, provider } = memoryRelay();
+    const runtime = platform === "wasm" ? await WasmReplicaRuntime.create() : undefined;
+    const left = runtime ? runtime.open() : new ReplicaDriver(),
+      right = runtime ? runtime.open() : new ReplicaDriver();
+    left.db.exec(base);
+    right.db.exec(base + ";DELETE FROM entries");
+    const configuration = { source: "offline", epoch: "branch", actor: "sender" };
+    const receiver = { ...configuration, actor: "receiver" };
+    let a = await ReplicaStore.open(
+      left,
+      configuration,
+      policies,
+      undefined,
+      undefined,
+      {},
+      options
+    );
+    let b = await ReplicaStore.open(
+      right,
+      receiver,
+      policies,
+      a.checkpoint(),
+      undefined,
+      {},
+      options
+    );
+    const original = a.profile;
+    const scope = { schemaRevision: 1, profile: original.hash };
+    const sync = async (store: ReplicaStore, revision: number) => {
+      const channel = new AutomaticReplicaSync(store, provider, revision, 60000, undefined, scope);
+      try {
+        await channel.syncNow();
+      } finally {
+        await channel.stop();
+      }
+    };
+    try {
+      await sync(a, 1);
+      a.close({ keepDatabase: true });
+      b.close({ keepDatabase: true });
+      for (const driver of [left, right])
+        driver.db.exec("ALTER TABLE entries ADD COLUMN extra TEXT");
+      const resume = {
+        ...options,
+        previousProfiles: [original],
+        initialization: "resume" as const,
+      };
+      a = await ReplicaStore.open(left, configuration, policies, undefined, undefined, {}, resume);
+      const intermediate = a.profile;
+      // 旧端离线跨过一个版本，积压超过一次接纳的页长。
+      for (let i = 0; i < 70; i++)
+        a.write(db =>
+          db.prepare("INSERT INTO entries(title,extra) VALUES(?,?)").run("offline", String(i))
+        );
+      const frames = a.frames();
+      a.close({ keepDatabase: true });
+      for (const driver of [left, right])
+        driver.db.exec("CREATE INDEX entries_title ON entries(title)");
+      a = await ReplicaStore.open(
+        left,
+        configuration,
+        policies,
+        undefined,
+        undefined,
+        {},
+        {
+          ...resume,
+          previousProfiles: [original, intermediate],
+          schemaHistory: async (_db, profile) =>
+            (
+              await encodeReplicaSchemaHistory({
+                ...configuration,
+                steps: [
+                  { schemaRevision: 1, profile: original },
+                  { schemaRevision: 2, profile: intermediate },
+                  { schemaRevision: 3, profile },
+                ],
+              })
+            ).bytes,
+        }
+      );
+      b = await ReplicaStore.open(right, receiver, policies, undefined, undefined, {}, resume);
+      a.write(db => db.exec("UPDATE entries SET title='follow-up' WHERE extra='0'"));
+      await sync(a, 3);
+      const channel = new AutomaticReplicaSync(
+        b,
+        provider,
+        3,
+        60000,
+        undefined,
+        scope,
+        b.diagnostics
+      );
+      try {
+        if (route === "mixed") {
+          // 前一页的未知指纹不能挤掉后续可恢复的规则。
+          const event = a.readStoredFrame(frames[0]).event;
+          for (let i = 0; i < 64; i++) {
+            const unknown = encodeReplicaEvent({
+              ...event,
+              profile: i.toString(16).padStart(64, "0"),
+            });
+            expect(await b.receive(unknown)).toBe("incompatible");
+          }
+        }
+        for (const frame of frames) expect(await b.receive(frame)).toBe("incompatible");
+        b.write(db => db.exec("INSERT INTO entries(title) VALUES('local')"));
+        if (route !== "descriptor") {
+          // 旧客户端没有独立发布过中间版本，其他资料库的同一套规则也不能作为本库见证。
+          for (const name of objects.keys())
+            if (name.includes(intermediate.hash)) objects.delete(name);
+          const history = [...objects.entries()].find(([name]) =>
+            name.includes("/schema-history/")
+          );
+          if (!history) throw new Error("来源未发布历史");
+          objects.delete(history[0]);
+          const unrelated = await encodeReplicaSchemaHistory({
+            source: "other",
+            epoch: configuration.epoch,
+            steps: [
+              { schemaRevision: 1, profile: original },
+              { schemaRevision: 2, profile: intermediate },
+              { schemaRevision: 3, profile: a.profile },
+            ],
+          });
+          objects.set(
+            channel.libraryRoot + "schema-history/" + unrelated.hash + ".json",
+            unrelated.bytes
+          );
+          await expect(channel.start()).rejects.toThrow();
+          expect(b.backlog()).toMatchObject({ incompatible: true, waiting: true });
+          expect(
+            right.db.prepare("SELECT title FROM entries ORDER BY title").pluck().all()
+          ).toEqual(["local", "original"]);
+          expect(b.peerPosition().settled).toBe(false);
+          objects.set(...history);
+          if (route === "resume") {
+            // 暂停时传输会话被销毁，但资料库仍持有读到末尾的复查游标。
+            await channel.stop();
+            const resumed = new AutomaticReplicaSync(b, provider, 3, 60000, undefined, scope);
+            try {
+              await resumed.start();
+            } finally {
+              await resumed.stop();
+            }
+          } else if (route === "mixed") {
+            await expect(channel.flush()).rejects.toThrow();
+            expect(b.peerPosition().settled).toBe(false);
+          } else await channel.flush();
+        } else {
+          for (const name of objects.keys())
+            if (name.includes("/schema-history/")) objects.delete(name);
+          await channel.start();
+        }
+      } finally {
+        await channel.stop();
+      }
+      expect(b.backlog()).toMatchObject({
+        incompatible: route === "mixed",
+        waiting: false,
+        conflict: false,
+      });
+      const records = () =>
+        right.db
+          .prepare("SELECT title,extra FROM entries WHERE title<>'original' ORDER BY title,extra")
+          .all();
+      const expected = left.db
+        .prepare(
+          "SELECT title,extra FROM entries WHERE title<>'original' UNION ALL SELECT 'local',NULL ORDER BY title,extra"
+        )
+        .all();
+      expect(records()).toEqual(expected);
+      expect(expected).toContainEqual({ title: "follow-up", extra: "0" });
+      const known = right.db
+        .prepare("SELECT payload FROM replica_inbox WHERE status='known'")
+        .pluck()
+        .all()
+        .map(bytes => Buffer.from(bytes as Uint8Array).toString("hex"));
+      expect(known).toEqual(
+        expect.arrayContaining(frames.map(frame => Buffer.from(frame).toString("hex")))
+      );
+      b.close({ keepDatabase: true });
+      b = await ReplicaStore.open(right, receiver, policies, undefined, undefined, {}, resume);
+      b.assertOriginalReplay();
+      expect(records()).toEqual(expected);
+    } finally {
+      a.close();
+      b.close();
+    }
+  }
+);
+
+it("正式自动收发在同epoch保持双版本实时同步、旧对象不重发且重开0 PUT，破坏性代次保留队列并停同步", async () => {
+  const { AutomaticReplicaSync } = await import("@tau/database-replication/transport");
+  const { objects, provider, puts } = memoryRelay();
   const left = new ReplicaDriver(),
     right = new ReplicaDriver();
   left.db.exec(base);

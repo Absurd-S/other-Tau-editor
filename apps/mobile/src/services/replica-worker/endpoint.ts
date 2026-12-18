@@ -865,7 +865,7 @@ export async function createMobileReplicaWorker(
       receive: (bytes, sourceProtocolEpoch) => request("receive", { bytes, sourceProtocolEpoch }),
       receiveBatch: (frames, sourceProtocolEpoch) =>
         request("receiveBatch", { frames, sourceProtocolEpoch }),
-      retryRejectedInputs: (manual = false) => request("retryRejectedInputs", manual),
+      retryRejectedInputs: (mode = "continue") => request("retryRejectedInputs", mode),
       reconcile: progress => request("reconcile", undefined, progress),
       historyCollection: {
         observe: () => request("historyGcObserve", undefined),

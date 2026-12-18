@@ -187,6 +187,22 @@ export function decodeReplicaSchemaHistory(
   hash: string,
   scope: ReplicaSchemaHistoryScope
 ): ReplicaSchemaHistory {
+  return readReplicaSchemaHistory(
+    bytes,
+    hash,
+    scope,
+    target =>
+      target.schemaRevision === scope.target.schemaRevision &&
+      target.profile === scope.target.profile
+  );
+}
+
+export function readReplicaSchemaHistory(
+  bytes: Uint8Array,
+  hash: string,
+  scope: Omit<ReplicaSchemaHistoryScope, "target">,
+  acceptsTarget: (target: ReplicaDataScope) => boolean
+): ReplicaSchemaHistory {
   if (bytes.byteLength > maxMaterialBytes) throw capacity();
   if (!profileHash(hash) || digest(bytes) !== hash) throw damaged();
   try {
@@ -226,7 +242,13 @@ export function decodeReplicaSchemaHistory(
     });
     const matches = (step: ReplicaSchemaStep | undefined, expected: ReplicaDataScope) =>
       step?.schemaRevision === expected.schemaRevision && step.profile.hash === expected.profile;
-    if (!matches(steps[0], scope.origin) || !matches(steps.at(-1), scope.target)) throw damaged();
+    const last = steps.at(-1);
+    if (
+      !matches(steps[0], scope.origin) ||
+      !last ||
+      !acceptsTarget({ schemaRevision: last.schemaRevision, profile: last.profile.hash })
+    )
+      throw damaged();
     return { source: value.source, epoch: value.epoch, steps };
   } catch {
     throw damaged();

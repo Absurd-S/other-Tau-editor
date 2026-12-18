@@ -749,7 +749,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     for await (const page of publication.pages) publishedRows += page.length;
     assert(publishedRows === checkpointRows, "worker publication stream lost baseline rows");
     assert(
-      (await mobile.endpoint.retryRejectedInputs?.()) === 0,
+      (await mobile.endpoint.retryRejectedInputs?.())?.recovered === 0,
       "worker reported recovery without a rejected input"
     );
     let staleCommits = 0;

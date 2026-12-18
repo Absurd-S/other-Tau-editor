@@ -80,6 +80,7 @@ const steps = [
   "schema-check",
   "schema-accept",
   "schema-history",
+  "schema-recovery",
   "schema-read",
   "peers-list",
   "events-list",
@@ -288,6 +289,9 @@ export interface ReplicaDiagnosticDetail {
   readonly retryMs?: number;
   readonly mergeMs?: number;
   readonly packageHash?: string;
+  readonly profileHash?: string;
+  readonly schemaRevision?: number;
+  readonly protocolEpoch?: number;
   readonly dependencyHash?: string;
   readonly step?: (typeof steps)[number];
   readonly eventHash?: string;
@@ -620,6 +624,19 @@ const reasons = new Set([
   "index-schema",
   "index-incremental",
   "short-calls",
+  "profile-missing",
+  "event-protocol",
+  "publication-protocol",
+  "input-scope",
+  "invalid-input",
+  "input-hash-mismatch",
+  "unsupported-input",
+  "profile-archive",
+  "profile-history",
+  "profile-published",
+  "history-rejected",
+  "profile-unavailable",
+  "input-replay",
   "constraint",
   "declared-unique-constraint",
   "declared-hierarchy-constraint",
@@ -823,6 +840,8 @@ function detail(input: ReplicaDiagnosticDetail): ReplicaDiagnosticDetail {
   if (!input || typeof input !== "object") return {};
   const result: Record<string, number | string | readonly string[]> = {};
   for (const key of [
+    "schemaRevision",
+    "protocolEpoch",
     "uploadBytes",
     "downloadBytes",
     "atomic",
@@ -926,6 +945,7 @@ function detail(input: ReplicaDiagnosticDetail): ReplicaDiagnosticDetail {
     "scopeHash",
     "commitHash",
     "packageHash",
+    "profileHash",
     "dependencyHash",
   ] as const) {
     const value = input[key];
@@ -1015,7 +1035,16 @@ export class ReplicaDiagnostics {
       time: this.now(),
     };
     this.#events.push(event);
-    if (this.#events.length > 128) this.#events.shift();
+    if (this.#events.length > 128) {
+      // 连续轮询会覆盖最初的拒收原因，保留最近几条恢复记录供反馈使用。
+      let evict = 0;
+      if (
+        this.#events[0].step === "schema-recovery" &&
+        this.#events.filter(event => event.step === "schema-recovery").length <= 8
+      )
+        evict = this.#events.findIndex(event => event.step !== "schema-recovery");
+      this.#events.splice(evict, 1);
+    }
     try {
       this.sink(cloneEvent(event));
     } catch {
@@ -1056,6 +1085,7 @@ export class ReplicaDiagnostics {
       stable.role,
       stable.step,
       stable.packageHash,
+      stable.profileHash,
       stable.table,
       stable.scopeHash,
       stable.rowHash,

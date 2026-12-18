@@ -194,6 +194,25 @@ it.each(["Node", "WASM"] as const)(
   }
 );
 
+it("拒收原件的摘要与载荷不符时保留隔离状态，不能按新身份写入业务库", async () => {
+  const source = await peer();
+  const target = await peer(source.checkpoint());
+  owned.push(source, target);
+  source.write(db => db.exec("INSERT INTO folders(title) VALUES('unverified')"));
+  const [bytes] = source.frames();
+  const encoding = createHash("sha256").update("different").digest("hex");
+  target.driver.db
+    .prepare("INSERT INTO replica_inbox(encoding_id,payload,status) VALUES(?,?,'incompatible')")
+    .run(encoding, Buffer.from(bytes));
+  await target.retryRejectedInputs();
+  target.reconcile();
+  expect(target.driver.db.prepare("SELECT title FROM folders").all()).toEqual([]);
+  expect(target.driver.db.prepare("SELECT encoding_id,payload FROM replica_inbox").all()).toEqual([
+    { encoding_id: encoding, payload: Buffer.from(bytes) },
+  ]);
+  expect(target.peerPosition().settled).toBe(false);
+});
+
 it("解析器修复后重新接纳隔离原件，坏包与本机未确认队列继续保留", async () => {
   const source = await peer();
   owned.push(source);
@@ -221,13 +240,13 @@ it("解析器修复后重新接纳隔离原件，坏包与本机未确认队列�
   target.write(db => db.exec("INSERT INTO notes(title,body)VALUES('local','retained')"));
   const pending = target.driver.db.prepare("SELECT * FROM replica_outbox ORDER BY event_id").all();
 
-  expect(await target.retryRejectedInputs()).toBe(1);
+  expect((await target.retryRejectedInputs()).recovered).toBe(1);
   expect(payloadReads).toBeGreaterThan(0);
   payloadReads = 0;
   await target.retryRejectedInputs();
   await target.retryRejectedInputs();
   expect(payloadReads).toBe(0);
-  await target.retryRejectedInputs(true);
+  await target.retryRejectedInputs("manual");
   expect(payloadReads).toBeGreaterThan(0);
   target.reconcile();
 

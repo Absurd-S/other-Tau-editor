@@ -56,6 +56,10 @@ import {
   replicaBacklogSql,
   replicaLocalPendingSql,
   type ReplicaBacklog,
+  describeRejectedInput,
+  type RejectedInput,
+  type ReplicaInputRetry,
+  type ReplicaInputRetryMode,
 } from "./backlog";
 import { seedBootstrapSource } from "./bootstrap-source";
 import { Buffer, decodeUtf8, encodeUtf8, isReplicaBytes } from "./bytes";
@@ -3858,40 +3862,57 @@ export class ReplicaStore {
     if (before !== after) this.#rejected = { after: 0n, exhausted: false };
     if (this.#verifiedFactsStamp === before) this.#verifiedFactsStamp = after;
   }
-  async retryRejectedInputs(manual = false): Promise<number> {
+  async retryRejectedInputs(mode: ReplicaInputRetryMode = "continue"): Promise<ReplicaInputRetry> {
     if (this.driver.db.inTransaction) throw new Error("旧收件接纳不能嵌套业务事务");
     // 同一规则下自动轮询只复核新增原件。手动重试接续未读页，已到尾时从头复查。
-    if (manual && this.#rejected.exhausted) this.#rejected = { after: 0n, exhausted: false };
+    if (mode === "restart" || (mode === "manual" && this.#rejected.exhausted))
+      this.#rejected = { after: 0n, exhausted: false };
     const cursor = this.#rejected;
     const headers = this.driver.db
-      .prepare(`SELECT rowid AS position,length(payload) AS bytes FROM replica_inbox
+      .prepare(`SELECT rowid AS position,length(payload) AS bytes,encoding_id FROM replica_inbox
         WHERE status='invalid' AND rowid>?
-        UNION ALL SELECT rowid,length(payload) FROM replica_inbox
+        UNION ALL SELECT rowid,length(payload),encoding_id FROM replica_inbox
         WHERE status='incompatible' AND rowid>?
         ORDER BY position LIMIT 65`)
-      .all(cursor.after, cursor.after) as { position: bigint; bytes: bigint }[];
+      .all(cursor.after, cursor.after) as {
+      position: bigint;
+      bytes: bigint;
+      encoding_id: string;
+    }[];
     cursor.exhausted = false;
+    const rejected: RejectedInput[] = [];
     let consumed = 0,
       recovered = 0;
     for (const header of headers.slice(0, 64)) {
       const length = Number(header.bytes);
       if (length <= this.limits.maxBytes) {
-        if (consumed && consumed + length > this.limits.maxBytes) return recovered;
+        if (consumed && consumed + length > this.limits.maxBytes)
+          return { recovered, rejected, more: true };
         const bytes = this.driver.db
           .prepare(
-            "SELECT payload FROM replica_inbox WHERE rowid=? AND status IN('invalid','incompatible') AND length(payload)<=?"
+            "SELECT payload FROM replica_inbox WHERE rowid=? AND encoding_id=? AND status IN('invalid','incompatible') AND length(payload)<=?"
           )
           .pluck()
-          .get(header.position, this.limits.maxBytes) as Buffer | undefined;
-        if (bytes) {
-          if ((await this.receive(bytes)) === "known") recovered++;
-          consumed += bytes.length;
+          .get(header.position, header.encoding_id, this.limits.maxBytes) as Buffer | undefined;
+        if (bytes) consumed += bytes.length;
+        // 本机留存的原件必须仍与接收时的内容地址一致，不能按新地址引入另一条事实。
+        if (bytes && bytesHash(bytes) !== header.encoding_id)
+          rejected.push({ reason: "input-hash-mismatch" });
+        else if (bytes) {
+          const outcome = await this.receive(bytes);
+          if (outcome === "known") recovered++;
+          else
+            rejected.push(
+              outcome === "incompatible"
+                ? describeRejectedInput(bytes, this.configuration)
+                : { reason: "invalid-input" }
+            );
         }
-      }
+      } else rejected.push({ reason: "invalid-input" });
       cursor.after = header.position;
     }
     cursor.exhausted = headers.length <= 64;
-    return recovered;
+    return { recovered, rejected, more: !cursor.exhausted };
   }
   private ensureReferenceIndex(target: string | boolean = this.#history.hasFutureSchema) {
     if (!this.#referenceIndex || this.state().profile_hash !== this.profile.hash) return;

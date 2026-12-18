@@ -228,6 +228,35 @@ it("诊断线程只看已提交快照，原生超出查询预算时保留水位�
   expect(message).not.toContain("private input");
 });
 
+it("不兼容原因在多轮重试和反馈截断后仍可定位，且不包含拒收包原文", async () => {
+  const store = await peer();
+  stores.push(store);
+  const original = { protocol: 91, private: "unpublished text" };
+  await store.receive(new TextEncoder().encode(JSON.stringify(original)));
+  const relay = await startLocalReplicaRelay({ database: ":memory:" });
+  const trace = store.diagnostics;
+  const channel = new AutomaticReplicaSync(
+    store,
+    new LoopbackReplicaProvider(relay.url, relay.token),
+    1,
+    60000,
+    undefined,
+    undefined,
+    trace
+  );
+  try {
+    await expect(channel.start()).rejects.toThrow();
+    for (let i = 0; i < 160; i++) trace.emit("transport", "summary", { step: "list", count: i });
+    const message = replicaFeedbackMessage("feedback", store.diagnosticSummary(), 1800);
+    expect(message).toContain("event-protocol");
+    expect(message).not.toContain(original.private);
+    expect(store.backlog()).toMatchObject({ incompatible: true, invalid: false });
+  } finally {
+    await channel.stop();
+    await relay.close();
+  }
+});
+
 it("真实收发关联同一轮次，空闲轮询不刷日志，故障重试后恢复且摘要有界", async () => {
   const events: ReplicaDiagnosticEvent[] = [];
   const source = await peer();
