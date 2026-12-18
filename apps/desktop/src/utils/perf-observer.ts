@@ -1,5 +1,5 @@
 import {
-  currentChatMemory,
+  reportRendererHeap,
   currentPerfContext,
   flushPerfEvents,
   flushPerfPhases,
@@ -21,11 +21,6 @@ const EVENT_LOOP_THRESHOLD_MS = 120;
 const HEAP_SAMPLE_MS = 5000;
 const QUERY_RATE_MS = 60_000;
 const SLOW_INTERACTION_MS = 200;
-
-interface PerformanceMemoryLike {
-  usedJSHeapSize: number;
-  totalJSHeapSize: number;
-}
 
 interface EventTimingEntry extends PerformanceEntry {
   interactionId: number;
@@ -336,20 +331,7 @@ function watchHeap() {
   });
   const interval = window.setInterval(() => {
     reportPerfEvent({ kind: "context" });
-    const memory = (performance as unknown as { memory?: PerformanceMemoryLike }).memory;
-    if (!memory) return;
-    reportPerfEvent({
-      kind: "heap",
-      values: {
-        usedMB: Math.round(memory.usedJSHeapSize / 1024 / 1024),
-        totalMB: Math.round(memory.totalJSHeapSize / 1024 / 1024),
-        queryCount,
-        suggestionQueries,
-        suggestionObservers,
-        suggestionFetches,
-        ...currentChatMemory(),
-      },
-    });
+    reportRendererHeap({ queryCount, suggestionQueries, suggestionObservers, suggestionFetches });
     suggestionFetches = 0;
   }, HEAP_SAMPLE_MS);
   return () => {

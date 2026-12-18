@@ -1,5 +1,5 @@
 import type { PluggableList } from "unified";
-import React, { useMemo, memo, useRef, Children, cloneElement, isValidElement } from "react";
+import React, { useMemo, memo, Children, cloneElement, isValidElement } from "react";
 import { useState } from "react";
 import ReactMarkdown from "react-markdown";
 import { cn } from "@tau/ui";
@@ -151,7 +151,6 @@ const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(
     extraRemarkPlugins,
   }) => {
     const baseContext = useMarkdownContext();
-    const { cache, isVisible } = baseContext;
 
     const customComponents = useMemo(() => {
       const CustomSpanComponent = markdownComponents?.span;
@@ -232,65 +231,31 @@ const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(
       };
     }, [markdownComponents]);
 
-    const componentsVersionRef = useRef(0);
-    const componentsVersion = useMemo(() => {
-      componentsVersionRef.current += 1;
-      return componentsVersionRef.current;
-      // eslint-disable-next-line react-hooks/exhaustive-deps -- 渲染器或插件变化时必须切换缓存身份，避免复用旧 AST。
-    }, [markdownComponents, extraRemarkPlugins]);
+    // 流式消息只复用当前文本，历史前缀随组件更新释放。
+    const renderedContent = useMemo(
+      () => (
+        <ReactMarkdown
+          className={className}
+          remarkPlugins={
+            extraRemarkPlugins ? [...remarkPlugins, ...extraRemarkPlugins] : remarkPlugins
+          }
+          rehypePlugins={
+            highlightText ? [[rehypeHighlightText, highlightText], ...rehypePlugins] : rehypePlugins
+          }
+          components={customComponents}
+        >
+          {content}
+        </ReactMarkdown>
+      ),
+      [content, className, customComponents, highlightText, extraRemarkPlugins]
+    );
 
-    const metaKey = `${messageMeta?.chatId ?? "none"}-${messageMeta?.messageIndex ?? "none"}-${messageMeta?.blockIndex ?? "none"}-${messageMeta?.isStreaming ?? false}`;
-    const highlightKey = highlightText ? `${JSON.stringify(highlightText)}-` : "";
-    const cacheKey = `${highlightKey}${componentsVersion}-${metaKey}-${content}-${className || ""}-${markdownComponents ? "withComponent" : "noComponent"}`;
-
-    // 使用useMemo来缓存渲染结果
-    const renderedContent = useMemo(() => {
-      if (cache.has(cacheKey)) {
-        return cache.get(cacheKey);
-      }
-
-      const contextValue = {
-        ...baseContext,
-        messageMeta: messageMeta ?? baseContext.messageMeta,
-      };
-
-      const newRenderedContent = (
-        <MarkdownContext.Provider value={contextValue}>
-          <ReactMarkdown
-            className={className}
-            remarkPlugins={
-              extraRemarkPlugins ? [...remarkPlugins, ...extraRemarkPlugins] : remarkPlugins
-            }
-            rehypePlugins={
-              highlightText
-                ? [[rehypeHighlightText, highlightText], ...rehypePlugins]
-                : rehypePlugins
-            }
-            components={customComponents}
-          >
-            {content}
-          </ReactMarkdown>
-        </MarkdownContext.Provider>
-      );
-
-      cache.set(cacheKey, newRenderedContent);
-      return newRenderedContent;
-    }, [
-      content,
-      className,
-      customComponents,
-      cacheKey,
-      cache,
-      baseContext,
-      messageMeta,
-      highlightText,
-      extraRemarkPlugins,
-    ]);
-
-    // 如果侧边栏关闭或不应该渲染，则直接返回null
-    if (!isVisible || !shouldRender) return null;
-
-    return <>{renderedContent}</>;
+    if (!baseContext.isVisible || !shouldRender) return null;
+    return (
+      <MarkdownContext.Provider value={messageMeta ? { ...baseContext, messageMeta } : baseContext}>
+        {renderedContent}
+      </MarkdownContext.Provider>
+    );
   }
 );
 

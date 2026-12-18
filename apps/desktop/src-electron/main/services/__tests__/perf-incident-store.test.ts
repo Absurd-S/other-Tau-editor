@@ -19,6 +19,60 @@ function incident() {
   return recorder.snapshot().incidents[0];
 }
 
+// 白屏后重启，启动卡顿和旧的超长任务曾挤掉退出前的堆样本。
+it.each(["oom", "crashed"] as const)(
+  "渲染进程 %s 后重启仍能定位对应窗口的最后一次采样",
+  async reason => {
+    const store = new PerfIncidentStore(directory);
+    let now = 1000;
+    const recorder = new PerfDiagnostics("previous", {
+      now: () => now,
+      onIncident: row => void store.save(row),
+    });
+    const source = { pid: 17, type: "renderer", webContentsId: 1 };
+    recorder.record({ t: now, kind: "longtask", ms: 600 }, source);
+    recorder.record(
+      {
+        t: now - 200,
+        kind: "heap",
+        label: "chat.settle-start",
+        values: { usedMB: 3575, limitMB: 4096, messageCount: 1670 },
+      },
+      source
+    );
+    recorder.record(
+      { t: now, kind: "heap", values: { usedMB: 40 } },
+      { ...source, webContentsId: 2 }
+    );
+    now += 1500;
+    recorder.recordRendererExit(source, reason, -1);
+    await store.flush();
+    const other = incident();
+    await store.save({ ...other, reasons: [{ reason: "exception", pid: 2, count: 1 }] });
+    const current = { ...other, sessionId: "restart" };
+    const report = await store.readRecent("restart", undefined, [
+      current,
+      {
+        ...current,
+        id: "startup",
+        startedAt: current.startedAt - 1,
+        reasons: [{ reason: "window-unresponsive", pid: 3, count: 1 }],
+      },
+    ]);
+    const crash = report.incidents.find(row => row.reasons.some(item => item.pid === source.pid));
+    expect(crash?.events).toContainEqual(expect.objectContaining({ label: "chat.settle-start" }));
+    expect(report.index.find(row => row.id === crash?.id)?.rendererExit).toMatchObject({
+      reason: `renderer-${reason}`,
+      pid: 17,
+      exitCode: -1,
+      sampleAgeMs: 1700,
+      usedMB: 3575,
+      limitMB: 4096,
+      messageCount: 1670,
+    });
+  }
+);
+
 it("触发即落盘，重启后未完成片段被标为中断，完成后原子替换同一文件", async () => {
   const store = new PerfIncidentStore(directory);
   const value = incident();

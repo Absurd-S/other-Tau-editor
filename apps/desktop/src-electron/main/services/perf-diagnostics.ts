@@ -3,6 +3,7 @@ import { HIGH_CPU_CORE_PERCENT, type PerfCpuCapture } from "../../../shared/perf
 import {
   selectPerfIncidents,
   incidentSeverity,
+  isRendererCrash,
   perfEventSeverity,
 } from "./perf-incident-selection";
 import {
@@ -165,6 +166,29 @@ export class PerfDiagnostics {
     this.started = this.now();
   }
 
+  recordRendererExit(source: PerfSource, reason: "oom" | "crashed", exitCode: number) {
+    const t = this.now();
+    const last = this.rows.findLast(
+      ({ event }) =>
+        event.kind === "heap" &&
+        event.source.webContentsId === source.webContentsId &&
+        event.source.pid === source.pid
+    )?.event;
+    const values = last ? { ...last.values, sampleAgeMs: Math.max(0, t - last.t) } : undefined;
+    this.record(
+      {
+        t,
+        kind: "exception",
+        label: `renderer-${reason}`,
+        status: "error",
+        context: last?.context,
+        values: { ...values, exitCode },
+      },
+      source
+    );
+    return values;
+  }
+
   record(input: PerfInput, source: PerfSource): void {
     const now = this.now();
     this.tick(now);
@@ -261,6 +285,7 @@ export class PerfDiagnostics {
     if (event.kind === "media" && event.status === "error")
       return event.label === "video-presentation" ? "video-presentation" : "video-playback";
     if (event.kind === "unresponsive") return "window-unresponsive";
+    if (event.kind === "exception" && isRendererCrash(event.label)) return event.label;
     if (event.kind === "exception")
       return event.label === "react-loop" ? "react-loop" : "exception";
     if (

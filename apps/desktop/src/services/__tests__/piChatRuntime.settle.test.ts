@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { ChatMessage, ChatSessionMessage } from "@/types";
+import type { PerfBatch } from "../../../shared/perf-diagnostics";
 import { adoptTranscript, piChatRuntime, type PiChatRuntimeDeps } from "../piChatRuntime";
 import { usePiInteractionStore } from "../piInteractions";
 import { receivePiSessionContext, forgetPiSessionContext } from "../piSessionContexts";
@@ -185,6 +186,35 @@ describe("piChatRuntime settled 投影回写与标题", () => {
   afterEach(() => {
     piChatRuntime.disposeConversation(key);
     forgetPiSessionContext(sessionId, "process");
+  });
+
+  it("收尾读取尚未完成时先发出堆样本，回写后再上报更新后的消息数", async () => {
+    const waiting = deferred<ChatSessionMessage[]>();
+    const { container } = setup({ settle: () => waiting.promise });
+    const send = vi.fn<(channel: string, batch: PerfBatch) => void>();
+    const samples = () =>
+      send.mock.calls.flatMap(([, batch]) => batch.events).filter(event => event.kind === "heap");
+    const memory = { usedJSHeapSize: 1024 ** 2, totalJSHeapSize: 4 * 1024 ** 2 };
+    vi.stubGlobal("electron", { send });
+    Object.defineProperty(performance, "memory", { configurable: true, value: memory });
+    try {
+      settleEvent();
+      expect(samples().at(-1)).toMatchObject({
+        label: "chat.settle-start",
+        values: { usedMB: 1, messageCount: container.current.messages.length },
+      });
+      memory.usedJSHeapSize *= 2;
+      const messages = transcript().slice(0, 1);
+      waiting.resolve(messages);
+      await flush();
+      expect(samples().at(-1)).toMatchObject({
+        label: "chat.settle-end",
+        values: { usedMB: 2, messageCount: messages.length },
+      });
+    } finally {
+      Reflect.deleteProperty(performance, "memory");
+      vi.unstubAllGlobals();
+    }
   });
 
   it("用投影回写消息，但按位置沿用原 clientId（避免列表重挂载）", async () => {

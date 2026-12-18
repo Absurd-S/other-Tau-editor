@@ -15,7 +15,14 @@ function maxUiBlockedMs(incident: Pick<PerfIncident, "events" | "startedAt">) {
   return maximum;
 }
 
-export function perfEventSeverity(event: Pick<PerfEvent, "kind" | "ms">) {
+export function isRendererCrash(
+  reason: string | undefined
+): reason is "renderer-oom" | "renderer-crashed" {
+  return reason === "renderer-oom" || reason === "renderer-crashed";
+}
+
+export function perfEventSeverity(event: Pick<PerfEvent, "kind" | "ms" | "label">) {
+  if (event.kind === "exception" && isRendererCrash(event.label)) return 3;
   if (event.kind === "unresponsive" || event.kind === "exception") return 2;
   return ["event-loop", "longtask", "interaction", "frame"].includes(event.kind) &&
     (event.ms ?? 0) >= 5000
@@ -24,6 +31,7 @@ export function perfEventSeverity(event: Pick<PerfEvent, "kind" | "ms">) {
 }
 
 export function incidentSeverity(incident: Pick<PerfIncident, "events" | "reasons" | "startedAt">) {
+  if (incident.reasons.some(row => isRendererCrash(row.reason))) return 3;
   if (
     incident.reasons.some(row =>
       ["window-unresponsive", "exception", "react-loop"].includes(row.reason)
@@ -46,12 +54,19 @@ const comparePerfIncidents = (a: PerfIncident, b: PerfIncident) =>
   b.startedAt - a.startedAt;
 
 export function incidentIndex(incident: PerfIncident) {
+  const exit = incident.events.findLast(
+    event =>
+      event.receivedAt >= incident.startedAt &&
+      event.kind === "exception" &&
+      isRendererCrash(event.label)
+  );
   return {
     id: incident.id,
     sessionId: incident.sessionId,
     startedAt: incident.startedAt,
     status: incident.status,
     reasons: incident.reasons,
+    rendererExit: exit && { pid: exit.source.pid, reason: exit.label, t: exit.t, ...exit.values },
     maxUiBlockedMs: maxUiBlockedMs(incident),
     appVersion: incident.environment?.appVersion,
     cpuStatus: incident.cpu?.status,
@@ -89,9 +104,10 @@ export function selectPerfIncidents(
   const latest = recent.find(row => row.sessionId === sessionId) ?? recent[0];
   const current = ranked.find(row => row.sessionId === sessionId);
   const historical = ranked.find(row => row.sessionId !== sessionId);
+  const crash = recent.find(row => row.reasons.some(reason => isRendererCrash(reason.reason)));
   const selected: PerfIncident[] = [];
   let bytes = 0;
-  for (const row of new Set([latest, current, historical, ...ranked])) {
+  for (const row of new Set([crash, latest, current, historical, ...ranked])) {
     if (!row) continue;
     const size = Number.isFinite(maxBytes) ? Buffer.byteLength(JSON.stringify(row)) : 0;
     if (bytes + size > maxBytes) continue;

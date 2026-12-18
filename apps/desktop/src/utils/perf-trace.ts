@@ -24,7 +24,33 @@ let chatMemory: (() => Record<string, number>) | undefined;
 export function registerChatMemory(reader: () => Record<string, number>) {
   chatMemory = reader;
 }
-export const currentChatMemory = () => chatMemory?.();
+
+export function reportRendererHeap(
+  values: Record<string, number>,
+  label?: "chat.settle-start" | "chat.settle-end"
+) {
+  if (typeof window === "undefined" || !window.electron) return;
+  const { memory } = performance as Performance & {
+    memory?: { usedJSHeapSize: number; totalJSHeapSize: number; jsHeapSizeLimit?: number };
+  };
+  if (!memory) return;
+  const mib = (bytes: number) => Math.round(bytes / 1024 / 1024);
+  // 收尾时进程可能在下一次定时上报之前退出。
+  reportPerfEvent(
+    {
+      kind: "heap",
+      label,
+      values: {
+        usedMB: mib(memory.usedJSHeapSize),
+        totalMB: mib(memory.totalJSHeapSize),
+        ...(memory.jsHeapSizeLimit ? { limitMB: mib(memory.jsHeapSizeLimit) } : {}),
+        ...chatMemory?.(),
+        ...values,
+      },
+    },
+    Boolean(label)
+  );
+}
 
 function context(): PerfContext {
   return {

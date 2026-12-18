@@ -15,7 +15,7 @@
  * 无组件生命周期的引用（store action / IPC command），组件卸载后调用依然安全。
  */
 import { produce } from "immer";
-import { registerChatMemory } from "@/utils/perf-trace";
+import { registerChatMemory, reportRendererHeap } from "@/utils/perf-trace";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { ChatMessage, ChatSessionMessage, RequestMessage, ResponseMessage } from "@/types";
 // 类型导入（运行时不引入 @tau/shared，避免把编辑器包拉进测试模块图，见坑 9）
@@ -1034,6 +1034,7 @@ class PiChatRuntime {
   /** settled 收尾：重读投影回写容器，再（异步、不阻塞下一轮）生成标题 */
   private async settleFromTranscript(entry: ConversationEntry): Promise<void> {
     const snapshot = entry.chat.current;
+    reportRendererHeap({ messageCount: snapshot.messages.length }, "chat.settle-start");
     try {
       const settled = await entry.deps.settle(snapshot);
       if (![...this.conversations.values()].includes(entry)) return;
@@ -1047,6 +1048,8 @@ class PiChatRuntime {
     } catch (error) {
       console.error("[piChatRuntime] 读取会话投影失败:", error);
       return;
+    } finally {
+      reportRendererHeap({ messageCount: entry.chat.current.messages.length }, "chat.settle-end");
     }
     await this.generateTitle(entry);
   }

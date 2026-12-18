@@ -9,7 +9,7 @@ import { isDev, loadRoute, loadContentRuntime, windowContext } from "./context";
 import { registerPomodoroAudioHost } from "./pomodoro-audio";
 import { routeWindowOpen } from "./open-handler";
 import { shouldKeepBackgroundAlive } from "../services/background-preferences";
-import { recordPerf, registerPerfWindow } from "../modules/perf-record";
+import { perfDiagnostics, recordPerf, registerPerfWindow } from "../modules/perf-record";
 
 /**
  * 标题栏形态：
@@ -107,9 +107,24 @@ export function createWindow({
   const contents = win.webContents;
   const perfRole = utilityRoles.get(route) ?? document ?? role ?? "window";
   win.once("closed", registerPerfWindow(contents.id, perfRole));
+  // 进程退出后 getOSProcessId 可能已归零。
+  let rendererPid = 0;
+  contents.on("dom-ready", () => {
+    rendererPid = contents.getOSProcessId();
+  });
   contents.on("render-process-gone", (_event, details) => {
-    if (!expectedRendererExit.has(contents))
-      log.error("[window] 渲染进程已退出", { window: logSource, ...details });
+    if (expectedRendererExit.has(contents)) return;
+    const pid = rendererPid || contents.getOSProcessId();
+    rendererPid = 0;
+    const lastHeap =
+      details.reason === "oom" || details.reason === "crashed"
+        ? perfDiagnostics.recordRendererExit(
+            { pid, type: "renderer", windowId: win.id, webContentsId: contents.id, role: perfRole },
+            details.reason,
+            details.exitCode
+          )
+        : undefined;
+    log.error("[window] 渲染进程已退出", { window: logSource, ...details, pid, lastHeap });
   });
   contents.on("preload-error", (_event, preloadPath, error) => {
     log.error("[window] preload 加载失败", { window: logSource, preloadPath }, error);
