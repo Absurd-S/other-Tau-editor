@@ -11,6 +11,7 @@ import { FileQuestion } from "lucide-react";
 import { Button } from "@tau/ui";
 import { usePage, usePageBreadcrumb, usePageParams } from "@/page/PageProvider";
 import useChatSessionStore from "@/stores/useChatSessionStore";
+import { retainChatHistory } from "@/services/chatHistoryCache";
 import { blockRegistry } from "@/utils/blockRegistry";
 import type { BlockData } from "@/types/block-preview";
 import { BlockPreviewFrame } from "../components/BlockPreviewFrame";
@@ -50,7 +51,10 @@ export function BlockPreviewView() {
   const chatTitle = useChatSessionStore(s => (chatId ? s.opened[chatId]?.title : undefined));
   // 预览页可能先于对话被打开（历史记录后退回来）：按需打开对话读投影
   useEffect(() => {
-    if (chatId) void useChatSessionStore.getState().openChat(chatId);
+    if (!chatId) return;
+    const release = retainChatHistory(chatId);
+    void useChatSessionStore.getState().openChat(chatId);
+    return release;
   }, [chatId]);
   const [activeKey, setActiveKey] = useState(params.key);
   useEffect(() => setActiveKey(params.key), [params.key]);

@@ -1,5 +1,5 @@
 import type { IndexType } from "@/types/search";
-import { invoke, on, off } from "@/electron";
+import { invoke, on } from "@/electron";
 import { withModule } from "./module-init";
 import { currentPerfTrace } from "@/utils/perf-trace";
 import type { PerfTrace } from "../../shared/perf-diagnostics";
@@ -92,8 +92,7 @@ export function onEmbeddingDownloadProgress(
   callback: (progress: EmbeddingDownloadProgress) => void
 ): () => void {
   const handler = (_event: unknown, progress: EmbeddingDownloadProgress) => callback(progress);
-  on("embedding-model-download-progress", handler);
-  return () => off("embedding-model-download-progress", handler);
+  return on("embedding-model-download-progress", handler) ?? (() => {});
 }
 
 /* ── 主内容向量索引状态（卡片 / 文章 / 项目文档 / 日记 + 摘录 / PDF 标注 / 剪藏） ── */
@@ -156,6 +155,5 @@ export function onEmbeddingIndexProgress(
   callback: (progress: EmbeddingIndexProgress) => void
 ): () => void {
   const handler = (_event: unknown, progress: EmbeddingIndexProgress) => callback(progress);
-  on("embedding-index-progress", handler);
-  return () => off("embedding-index-progress", handler);
+  return on("embedding-index-progress", handler) ?? (() => {});
 }

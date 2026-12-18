@@ -153,6 +153,26 @@ describe("pi 审批工具行归约", () => {
       ])
     );
   });
+  it("整轮结束后释放执行结果，下一轮复用工具 ID 时不会带入旧输出", () => {
+    const { handle, reducer, message } = setup();
+    handle({ type: "message_start", message });
+    handle({ type: "message_end", message });
+    handle({
+      type: "tool_execution_end",
+      toolCallId: "call-1",
+      toolName: "write",
+      result: { content: [{ type: "text", text: "旧输出" }] },
+    });
+    expect(reducer.getExecutions()[0].output).toBe("旧输出");
+    handle({ type: "agent_settled" });
+    expect(reducer.getExecutions()).toEqual([]);
+    handle({ type: "agent_start" });
+    handle({ type: "message_start", message });
+    handle({ type: "message_end", message });
+    expect(reducer.getExecutions()[0].status).toBe("pending");
+    expect(reducer.getExecutions()[0].output).toBeUndefined();
+  });
+
   it("流式完成时缓存读写并入上下文输入用量", () => {
     const { handle, sink } = setup();
     const message = {

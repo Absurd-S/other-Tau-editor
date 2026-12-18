@@ -56,9 +56,10 @@ vi.mock("@/commands/piSession", () => ({
 vi.mock("@/electron", async importOriginal => ({
   ...(await importOriginal<typeof import("@/electron")>()),
   invoke: vi.fn(),
-  on: (channel: string, callback: (_event: unknown, payload: VLResourceTaskStatus) => void) =>
-    mocks.events.set(channel, callback),
-  off: (channel: string) => mocks.events.delete(channel),
+  on: (channel: string, callback: (_event: unknown, payload: VLResourceTaskStatus) => void) => {
+    mocks.events.set(channel, callback);
+    return () => mocks.events.delete(channel);
+  },
 }));
 
 import { receiveInteractions, usePiInteractionStore } from "@/services/piInteractions";

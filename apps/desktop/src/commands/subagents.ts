@@ -1,4 +1,4 @@
-import { invoke, on, off } from "@/electron";
+import { invoke, on } from "@/electron";
 import { withModule } from "./module-init";
 import type { SubagentSnapshot, SubagentDetail, SubagentParentRef } from "@/types/subagent";
 
@@ -14,6 +14,5 @@ export const cancelSubagentRun = (agentId: string, runId: string) =>
   withModule("pi-subagents", () => invoke<void>("pi-subagents:cancel", { agentId, runId }));
 export const onSubagentsChanged = (listener: () => void): (() => void) => {
   const handler = () => listener();
-  on("pi-subagents:changed", handler);
-  return () => off("pi-subagents:changed", handler);
+  return on("pi-subagents:changed", handler) ?? (() => {});
 };

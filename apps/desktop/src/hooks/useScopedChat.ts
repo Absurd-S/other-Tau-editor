@@ -13,6 +13,7 @@ import { useMemoizedFn } from "ahooks";
 import { subscribeChatCatalog } from "./useInitChatData";
 import { on } from "@/electron";
 import { getDatabaseConnection } from "@/services/command-context";
+import { retainChatHistory } from "@/services/chatHistoryCache";
 import { getChatDatabase } from "@/services/chatDatabase";
 import type { DatabaseReplicaNotice } from "../../shared/database-reads";
 import type { ChatMessage } from "@/types";
@@ -87,6 +88,9 @@ export function useScopedChat(bucket: ChatBucketRef, options: UseScopedChatOptio
     if (controlled) options.onSelect?.(id);
     else useChatSessionStore.getState().setCurrent(bucket, id);
   });
+
+  // 对话容器懒加载期间也要保留所选历史。
+  useEffect(() => (selectedId ? retainChatHistory(selectedId) : undefined), [selectedId]);
 
   // 文件补回时即使消息数不变，也要重新读取当前缺失的对话。
   const needsHistory = !opened || opened.historyMissing === true;

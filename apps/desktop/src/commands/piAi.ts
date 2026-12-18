@@ -3,7 +3,7 @@
  * 事件形状为 pi-ai 原生 AssistantMessageEvent（含 partial 全量快照），不做二次包装——
  * 升级 pi 时消费方只需跟进事件类型本身。
  */
-import { invoke, on, off } from "@/electron";
+import { invoke, on } from "@/electron";
 import { bindDatabaseCommands, invokingCommandScope } from "@/services/command-context";
 import type { AssistantMessageEvent } from "@earendil-works/pi-ai";
 import type {
@@ -71,7 +71,7 @@ export async function piAiSingleShot(
         if (payload?.requestId === id) onEvent(payload);
       }
     : null;
-  if (listener) on("pi-ai-stream-event", listener);
+  const unsubscribe = listener ? on("pi-ai-stream-event", listener) : undefined;
   let abort: (() => void) | undefined;
   try {
     const call = signal
@@ -87,7 +87,7 @@ export async function piAiSingleShot(
     return await Promise.race([pending, aborted]);
   } finally {
     if (abort) signal?.removeEventListener("abort", abort);
-    if (listener) off("pi-ai-stream-event", listener);
+    unsubscribe?.();
   }
 }
 

@@ -3,7 +3,7 @@
  * 会话生命周期经 IPC 驱动，事件为 pi-coding-agent 原生 AgentSessionEvent（按 sessionId 过滤回调），无二次包装。
  * 工具桥：主进程 pi-tool-call 事件 → 渲染端执行 → pi-session:tool-* 回传。
  */
-import { invoke, on, off } from "@/electron";
+import { invoke, on } from "@/electron";
 import { withModule } from "./module-init";
 import { currentCommandScope, bindDatabaseCommands } from "@/services/command-context";
 import { resolveAgentExtensions } from "@/services/agent-extensions";
@@ -140,8 +140,7 @@ export function onPiSessionSubmission(
   const handler = (_event: unknown, payload: { sessionId: string; update: unknown }) => {
     if (payload?.sessionId === sessionId) listener(parseAgentSubmissionUpdate(payload.update));
   };
-  on("pi-session-submission", handler);
-  return () => off("pi-session-submission", handler);
+  return on("pi-session-submission", handler) ?? (() => {});
 }
 
 export function piSessionTerminalInput(sessionId: string, data: string): Promise<Outcome> {
@@ -163,8 +162,7 @@ export function onPiSessionTerminal(
   const handler = (_event: unknown, payload: { sessionId: string; frame: AgentTerminalFrame }) => {
     if (payload?.sessionId === sessionId) listener(payload.frame);
   };
-  on("pi-session-terminal", handler);
-  return () => off("pi-session-terminal", handler);
+  return on("pi-session-terminal", handler) ?? (() => {});
 }
 
 export function onPiSessionUiPrompt(
@@ -174,8 +172,7 @@ export function onPiSessionUiPrompt(
   const handler = (_event: unknown, payload: PiSessionUiPromptUpdate) => {
     if (payload?.sessionId === sessionId) listener(payload.phase, payload.event);
   };
-  on("pi-session-ui", handler);
-  return () => off("pi-session-ui", handler);
+  return on("pi-session-ui", handler) ?? (() => {});
 }
 
 /** 本窗口全部宿主会话的待处理交互（工具审批 + 提问）快照 */
@@ -205,8 +202,7 @@ export function onPiSessionInteractions(
   listener: (snapshot: PiSessionInteractionSnapshot) => void
 ): () => void {
   const handler = (_event: unknown, snapshot: PiSessionInteractionSnapshot) => listener(snapshot);
-  on("pi-session-interactions", handler);
-  return () => off("pi-session-interactions", handler);
+  return on("pi-session-interactions", handler) ?? (() => {});
 }
 
 /** 创建/打开会话；返回 pi 会话 id 与会话文件名（目录表据此登记，下次打开走 resume） */
@@ -258,7 +254,7 @@ export function piSessionPrompt(
   const handler = (_event: unknown, payload: { sessionId?: string; inputId?: string }) => {
     if (payload?.sessionId === sessionId && payload.inputId === inputId) accept();
   };
-  on("pi-session-input-accepted", handler);
+  const unsubscribe = on("pi-session-input-accepted", handler);
   return (async () => {
     try {
       const outcome = await invoke<Outcome>("pi-session:prompt", {
@@ -272,7 +268,7 @@ export function piSessionPrompt(
       if (outcome.ok) accept();
       return outcome;
     } finally {
-      off("pi-session-input-accepted", handler);
+      unsubscribe?.();
     }
   })();
 }
@@ -486,20 +482,17 @@ export function onPiSessionEvent(
   const handler = (_ipcEvent: unknown, payload: PiSessionEventEnvelope) => {
     if (payload?.sessionId === sessionId) listener(payload.event, payload.modelRef);
   };
-  on("pi-session-event", handler);
-  return () => off("pi-session-event", handler);
+  return on("pi-session-event", handler) ?? (() => {});
 }
 
 export function onPiToolCall(listener: (payload: PiToolCallPayload) => void): () => void {
   const handler = (_ipcEvent: unknown, payload: PiToolCallPayload) => {
     if (payload?.sessionId) listener(payload);
   };
-  on("pi-tool-call", handler);
-  return () => off("pi-tool-call", handler);
+  return on("pi-tool-call", handler) ?? (() => {});
 }
 
 export function onPiToolCancel(listener: (payload: PiToolCallPayload) => void): () => void {
   const handler = (_event: unknown, payload: PiToolCallPayload) => listener(payload);
-  on("pi-tool-cancel", handler);
-  return () => off("pi-tool-cancel", handler);
+  return on("pi-tool-cancel", handler) ?? (() => {});
 }

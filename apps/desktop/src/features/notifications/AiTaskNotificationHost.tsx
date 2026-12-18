@@ -19,7 +19,7 @@ import { missingAsrAssets, openAsrAssets } from "@/services/prerequisites";
 import { defaultTranscriptionSelection } from "@/utils/transcription";
 import { onEmbeddingIndexProgress } from "@/commands/embedding-model";
 import { listSubagents, onSubagentsChanged } from "@/commands/subagents";
-import { off, on } from "@/electron";
+import { on } from "@/electron";
 import { openChatTarget, openContentById } from "@/services/notifications/aiTaskTargets";
 import { useContentEditReviewStore } from "@/services/content-editing/proposal-store";
 import { useContentEditReviewSessionStore } from "@/services/content-editing/review-session-store";
@@ -133,7 +133,7 @@ export function AiTaskNotificationHost() {
     const seenRequestIds = new Set<string>();
     const activeInteractionNotices = new Map<string, string>();
     const subagentsByHostId = new Map<string, SubagentView>();
-    const seenFailedRuns = new Set<string>();
+    let seenFailedRuns = new Set<string>();
     let subagentInitialized = false;
     let subagentRevision = -1;
 
@@ -224,6 +224,7 @@ export function AiTaskNotificationHost() {
         }
       }
 
+      for (const id of seenRequestIds) if (!liveRequestIds.has(id)) seenRequestIds.delete(id);
       // 已处理或已取消的审批/提问：立即撤销对应通知卡
       for (const [requestId, noticeId] of [...activeInteractionNotices.entries()]) {
         if (liveRequestIds.has(requestId)) continue;
@@ -239,17 +240,14 @@ export function AiTaskNotificationHost() {
         if (disposed || !isCurrentDatabase(dbName)) return;
         if (snapshot.revision < subagentRevision) return;
         subagentRevision = snapshot.revision;
+        const failedRuns = new Set<string>();
         subagentsByHostId.clear();
         for (const view of snapshot.agents) {
           if (view.hostId) subagentsByHostId.set(view.hostId, view);
           const latestRun = view.runs.at(-1);
-          if (!latestRun) continue;
-          if (!subagentInitialized) {
-            if (latestRun.status === "failed") seenFailedRuns.add(latestRun.runId);
-            continue;
-          }
-          if (latestRun.status === "failed" && !seenFailedRuns.has(latestRun.runId)) {
-            seenFailedRuns.add(latestRun.runId);
+          if (latestRun?.status !== "failed") continue;
+          failedRuns.add(latestRun.runId);
+          if (subagentInitialized && !seenFailedRuns.has(latestRun.runId)) {
             const errorBody =
               latestRun.outcome?.status === "failed" ? latestRun.outcome.error.message : undefined;
             notifyAiTask({
@@ -273,6 +271,7 @@ export function AiTaskNotificationHost() {
             });
           }
         }
+        seenFailedRuns = failedRuns;
         subagentInitialized = true;
         syncInteractions();
       } catch {
@@ -373,6 +372,7 @@ export function AiTaskNotificationHost() {
           if (sent) activeReviewNotices.set(record.sessionId, sent);
         }
       }
+      for (const id of seenReviewIds) if (!pendingIds.has(id)) seenReviewIds.delete(id);
       for (const [sessionId, noticeId] of [...activeReviewNotices.entries()]) {
         if (pendingIds.has(sessionId)) continue;
         activeReviewNotices.delete(sessionId);
@@ -525,7 +525,7 @@ export function AiTaskNotificationHost() {
         initialVlEvents.push(payload);
       } else receiveVlStatus(payload);
     };
-    on("vibe-learning-status-change", handleVlStatus);
+    const offVlStatus = on("vibe-learning-status-change", handleVlStatus);
     void getVLActiveTasks()
       .then(snapshot => {
         if (disposed || !isCurrentDatabase(dbName)) return;
@@ -629,7 +629,7 @@ export function AiTaskNotificationHost() {
       offEditReviews();
       offClipComplete();
       offClipError();
-      off("vibe-learning-status-change", handleVlStatus);
+      offVlStatus?.();
       for (const timer of vlBatchTimers.values()) clearTimeout(timer);
       offEmbeddingProgress();
       dismissAllAiNotices();

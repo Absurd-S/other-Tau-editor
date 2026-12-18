@@ -89,7 +89,10 @@ const ipc = vi.hoisted(() => {
     on: (channel: string, listener: (...args: any[]) => void) => {
       let set = listeners.get(channel);
       if (!set) listeners.set(channel, (set = new Set()));
-      set.add(listener);
+      // 跨 contextBridge 重新传入原函数无法拿回订阅时的代理。
+      const proxy = (...args: unknown[]) => listener(...args);
+      set.add(proxy);
+      return () => set.delete(proxy);
     },
     off: (channel: string, listener: (...args: any[]) => void) => {
       listeners.get(channel)?.delete(listener);
@@ -99,6 +102,7 @@ const ipc = vi.hoisted(() => {
   return {
     calls,
     overrides,
+    listenerCount: (channel: string) => listeners.get(channel)?.size ?? 0,
     emit: (channel: string, ...payload: any[]) => {
       listeners.get(channel)?.forEach(listener => listener(undefined, ...payload));
     },
@@ -1371,6 +1375,7 @@ describe("Notebook 引用消费回执", () => {
   it("引用在本次 inputId 被接收后立即消费，其他输入和 agent_start 不构成回执", async () => {
     const finish = Promise.withResolvers<{ ok: boolean }>();
     ipc.overrides.set("pi-session:prompt", () => finish.promise);
+    const before = ipc.listenerCount("pi-session-input-accepted");
     const receipt = vi.fn();
     const prepared = text("> 引用正文\n\n问题");
     const { handle } = await renderChat({
@@ -1398,6 +1403,7 @@ describe("Notebook 引用消费回执", () => {
     });
     act(() => ipc.emit("pi-session-input-accepted", { sessionId, inputId }));
     expect(receipt).toHaveBeenCalledTimes(1);
+    expect(ipc.listenerCount("pi-session-input-accepted")).toBe(before);
   });
 
   it("预检拒绝时保留待发引用，重试受理后才消费", async () => {

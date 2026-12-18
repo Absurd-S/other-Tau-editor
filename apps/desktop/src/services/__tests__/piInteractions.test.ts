@@ -3,9 +3,11 @@ import {
   answerQuestion,
   decideToolApproval,
   receiveInteractions,
+  setInteractionSessionReady,
   refreshInteractions,
   usePiInteractionStore,
 } from "../piInteractions";
+import { forgetPiSessionContext } from "../piSessionContexts";
 import {
   piSessionAnswerQuestion,
   piSessionApproveTool,
@@ -76,6 +78,23 @@ describe("pi 会话交互投影", () => {
     expect(sessions["session-1"].questions).toEqual([]);
     expect(sessions["session-2"].approvals).toHaveLength(1);
     expect(sessions["session-2"].questions).toHaveLength(1);
+  });
+
+  it("宿主关闭时清理审批和就绪状态，并忽略在途查询返回的旧审批", async () => {
+    const closed = snapshot("closed", 1, { approvals: [request("a", "closed")] });
+    receiveInteractions(closed);
+    setInteractionSessionReady("closed", true);
+    vi.mocked(piSessionInteractions).mockResolvedValue({
+      ok: true,
+      snapshots: [closed, snapshot("live", 1, { questions: [question("b", "live")] })],
+    });
+    const refreshing = refreshInteractions();
+    forgetPiSessionContext("closed", "exited");
+    await refreshing;
+    const { sessions, readySessions } = usePiInteractionStore.getState();
+    expect(sessions.closed).toBeUndefined();
+    expect(readySessions.closed).toBeUndefined();
+    expect(sessions.live.questions[0].toolCallId).toBe("b");
   });
 
   it("重载恢复查询晚于事件返回时不复活旧等待", async () => {

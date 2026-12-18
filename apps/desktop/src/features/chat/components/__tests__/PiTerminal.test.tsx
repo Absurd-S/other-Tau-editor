@@ -8,9 +8,10 @@ const mocks = vi.hoisted(() => ({
   terminals: new Set<HTMLElement>(),
 }));
 vi.mock("@/electron", () => ({
-  on: (channel: string, listener: (_event: unknown, payload: unknown) => void) =>
-    mocks.handlers.set(channel, listener),
-  off: (channel: string) => mocks.handlers.delete(channel),
+  on: (channel: string, listener: (_event: unknown, payload: unknown) => void) => {
+    mocks.handlers.set(channel, listener);
+    return () => mocks.handlers.delete(channel);
+  },
   invoke: mocks.invoke,
 }));
 vi.mock("@/commands/piSession", () => ({

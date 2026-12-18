@@ -132,15 +132,19 @@ export class PiChatEventReducer {
     }
   }
 
-  /** 当前会话累计的工具执行快照（含历史 turn） */
+  /** 本轮运行的工具执行快照（含同轮先前的 turn） */
   public getExecutions(): ToolCallExecutionState[] {
     return [...this.executions.values()];
   }
 
-  public reset(): void {
+  private clearTurn(): void {
     this.currentTurnId = null;
     this.executions.clear();
     this.executionsByTurn.clear();
+  }
+
+  public reset(): void {
+    this.clearTurn();
     this.flushPendingSnapshots();
   }
 
@@ -195,9 +199,7 @@ export class PiChatEventReducer {
           // 插话送达：先落定上一轮的快照，再清工具执行映射——新用户消息之后到达的
           // 工具事件若还认领旧 turn，会把工具卡写进新的助手占位里
           this.flushPendingSnapshots();
-          this.currentTurnId = null;
-          this.executions.clear();
-          this.executionsByTurn.clear();
+          this.clearTurn();
           this.sink.onUserMessageDelivered?.(userTextOf(event.message.content));
         }
         return;
@@ -392,6 +394,9 @@ export class PiChatEventReducer {
       // pi 的 queue_update 不消费：插话的事实源是 runtime 的 pendingSteers（带原始附件内容），
       // pi 的队列只有文本，两套并行必然对不齐——送达/退回都以 pendingSteers 为准
       case "agent_settled": {
+        // 消息块已接管终态，不能让归约器再持有历轮工具结果。
+        this.flushPendingSnapshots();
+        this.clearTurn();
         this.sink.onSettled();
         return;
       }

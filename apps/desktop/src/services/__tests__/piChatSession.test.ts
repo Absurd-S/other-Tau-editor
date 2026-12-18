@@ -125,6 +125,26 @@ describe("pi 会话收养", () => {
       forgetPiSessionContext(actor, "process");
     }
   });
+  it("旧宿主退出不影响新绑定，当前宿主退出后不再复用已关闭会话", async () => {
+    const { sessionId } = await piChatSessionManager.ensureChatSession(options);
+    receivePiSessionContext({
+      sessionId,
+      cwd: "",
+      conversationKey: chatSessionKey(options.chatScope, chatId),
+      context: {
+        runtimeId: sessionId,
+        generation: "current",
+        workspaceId: "original",
+        sessionId: chatId,
+        epoch: "open",
+        revision: "history",
+      },
+    });
+    forgetPiSessionContext(sessionId, "stale");
+    expect(piChatSessionManager.resolveSessionId(options.chatScope, chatId)).toBe(sessionId);
+    forgetPiSessionContext(sessionId, "current");
+    expect(piChatSessionManager.resolveSessionId(options.chatScope, chatId)).toBeUndefined();
+  });
   it("上下文按快照保存，旧进程退出通知不能撤销同名新进程的绑定", () => {
     const change = {
       sessionId: "reused-host",

@@ -17,9 +17,8 @@ vi.mock("@/electron", async original => ({
   on: (channel: string, listener: (...args: unknown[]) => void) => {
     if (!boundary.listeners.has(channel)) boundary.listeners.set(channel, new Set());
     boundary.listeners.get(channel)?.add(listener);
+    return () => boundary.listeners.get(channel)?.delete(listener);
   },
-  off: (channel: string, listener: (...args: unknown[]) => void) =>
-    boundary.listeners.get(channel)?.delete(listener),
 }));
 vi.mock("@/commands/library-storage", async original => ({
   ...(await original<typeof import("@/commands/library-storage")>()),

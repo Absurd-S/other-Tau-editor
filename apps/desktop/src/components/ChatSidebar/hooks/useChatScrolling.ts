@@ -5,6 +5,8 @@ import { useEdgeFade } from "@tau/ui";
 import type { ChatContainerCoreHandle } from "@tau/chat-ui";
 import { Role } from "@/constants";
 import type { ChatMessage } from "@/types";
+import { createChatViewCache } from "./chatViewCache";
+import { chatIdentity } from "@/services/chatDatabase";
 import { isDraftChat } from "@/stores/useChatSessionStore";
 
 interface ChatScrollAnchor {
@@ -14,7 +16,7 @@ interface ChatScrollAnchor {
   wasAtBottom: boolean;
 }
 
-const CHAT_SCROLL_POSITION_CACHE = new Map<string, ChatScrollAnchor>();
+const CHAT_SCROLL_POSITION_CACHE = createChatViewCache<ChatScrollAnchor>();
 
 interface ChatScrollingOptions {
   messagesRef: RefObject<HTMLDivElement | null>;
@@ -95,7 +97,10 @@ export function useChatScrolling({
     if (!preserveScrollPosition || isDraftChat(actualChatRef.current)) {
       return null;
     }
-    return `${scrollPositionScope || chatScope}:${chatId}`;
+    return chatIdentity(
+      `${scrollPositionScope || chatScope}:${chatId}`,
+      actualChatRef.current.databaseName
+    );
   });
 
   const getVisibleMessageId = useMemoizedFn(

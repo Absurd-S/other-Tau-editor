@@ -16,6 +16,7 @@ import { normalizePiSystemPrompt } from "./piPromptPayload";
 import { piConversationKey } from "../../shared/pi-session-context";
 import {
   subscribePiSessionContexts,
+  subscribePiSessionClosed,
   getPiSessionContext,
   receivePiSessionContext,
 } from "./piSessionContexts";
@@ -122,18 +123,19 @@ class PiChatSessionManager {
   private readonly sessionListeners = new Set<() => void>();
   constructor() {
     subscribePiSessionContexts(change => {
-      let changed = false;
-      for (const [key, descriptor] of this.sessions)
-        if (
-          descriptor.sessionId === change.sessionId &&
-          change.conversationKey &&
-          key !== change.conversationKey
-        ) {
-          this.sessions.delete(key);
-          changed = true;
-        }
-      if (changed) this.emitSessionsChanged();
+      if (change.conversationKey) this.removeBindings(change.sessionId, change.conversationKey);
     });
+    subscribePiSessionClosed(sessionId => this.removeBindings(sessionId));
+  }
+
+  private removeBindings(sessionId: string, keepKey?: string) {
+    let changed = false;
+    for (const [key, descriptor] of this.sessions) {
+      if (descriptor.sessionId !== sessionId || key === keepKey) continue;
+      this.sessions.delete(key);
+      changed = true;
+    }
+    if (changed) this.emitSessionsChanged();
   }
 
   public subscribeSessions(listener: () => void): () => void {

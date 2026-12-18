@@ -324,6 +324,7 @@ export function preparePageChatSubmission(
   ) {
     throw new Error("资料库已切换，请重新提交问题");
   }
+  const chatId = chat.id;
   const commands = bindDatabaseCommands({ recordLineage }, database);
   const consume = () => {
     if (pending) clearPendingChatQuote(state.pendingQuoteSeq);
@@ -351,7 +352,7 @@ export function preparePageChatSubmission(
       void commands
         .recordLineage({
           src: source.lineageNode,
-          dst: { kind: "chat-session", id: chat.id },
+          dst: { kind: "chat-session", id: chatId },
           relation: "discussed_in",
         })
         .then(() => {

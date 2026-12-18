@@ -1,6 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { create } from "zustand";
-import { on, off, invoke } from "@/electron";
+import { on, invoke } from "@/electron";
 import { piChatSessionManager } from "@/services/piChatSession";
 import type { JsonValue } from "@tau/plugins";
 import type { PiSessionUiPromptUpdate } from "../../../../shared/agent-terminal";
@@ -135,8 +135,8 @@ export function PiTerminalHost() {
       if (snapshotPending) changed.add(payload.sessionId);
       sessionClosed(payload.sessionId);
     };
-    on("pi-session-ui", prompt);
-    on("pi-session-context-closed", closed);
+    const stopPrompts = on("pi-session-ui", prompt);
+    const stopClosed = on("pi-session-context-closed", closed);
     void invoke<{ sessionId: string; events: JsonValue[] }[]>("pi-session:ui-prompts")
       .then(snapshot => {
         if (!active) return;
@@ -153,8 +153,8 @@ export function PiTerminalHost() {
       });
     return () => {
       active = false;
-      off("pi-session-ui", prompt);
-      off("pi-session-context-closed", closed);
+      stopPrompts?.();
+      stopClosed?.();
     };
   }, []);
   return null;

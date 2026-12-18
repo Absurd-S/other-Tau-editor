@@ -351,7 +351,7 @@ describe("pi 待处理交互恢复与后台归约", () => {
     ).toMatchObject({ execution: { status: "success" } });
     piChatRuntime.disposeConversation(key);
     expect(mocks.listeners.has(sessionId)).toBe(false);
-    expect(usePiInteractionStore.getState().readySessions[sessionId]).toBe(false);
+    expect(usePiInteractionStore.getState().readySessions).not.toHaveProperty(sessionId);
   });
   it("自动重试成功只在整轮沉淀后报告成功，中间错误不形成失败结果", () => {
     piChatRuntime.ensureConversation(key, waitingChat(), {

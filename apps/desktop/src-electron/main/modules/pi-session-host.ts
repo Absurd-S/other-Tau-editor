@@ -539,7 +539,7 @@ class PiSessionHostModule {
     ipcMain.handle("pi-session:interactions", event => ({
       ok: true,
       snapshots: [...PiSessionHostModule.sessions.values()]
-        .filter(hosted => hosted.sender === event.sender)
+        .filter(hosted => hosted.sender === event.sender && !hosted.control.hasExited)
         .map(hosted => hosted.interactions.snapshot()),
     }));
     ipcMain.handle("pi-session:ui-prompts", event =>
@@ -1125,7 +1125,8 @@ class PiSessionHostModule {
           nextRevision: () => ++interactionRevision,
           getMode: () => PiSessionHostModule.permissionMode,
           send: snapshot => {
-            if (interactions !== candidate) return;
+            // 退出后清理审批也会触发 onChange，不能重新发布已关闭的交互。
+            if (interactions !== candidate || session?.hasExited) return;
             PiSessionHostModule.touch(request.sessionId);
             if (sender.isDestroyed()) throw new Error("会话窗口已关闭");
             sender.send("pi-session-interactions", snapshot);

@@ -15,6 +15,7 @@
  * 模块级、无组件生命周期：切页卸载后后台轮次仍能写回这里。
  */
 import { create } from "zustand";
+import { registerOpenedHistory, scheduleChatHistorySweep } from "@/services/chatHistoryCache";
 import { persist } from "zustand/middleware";
 import type { ChatGroup, ChatMessage, ChatSessionMessage } from "@/types";
 import type { ChatSessionRow, ChatSessionScope } from "@/types/chat-session";
@@ -183,6 +184,7 @@ const sortRows = (rows: ChatSessionRow[]) =>
 let loadSequence = 0;
 let groupSequence = 0;
 const bucketSequences = new Map<string, number>();
+const lastOpened = new WeakMap<ChatSessionMessage[], number>();
 
 const useChatSessionStore = create<ChatSessionState & ChatSessionActions>()(
   persist(
@@ -387,7 +389,10 @@ const useChatSessionStore = create<ChatSessionState & ChatSessionActions>()(
           const identity = chatIdentity(id, databaseName);
           if (deletedChats.has(identity)) return undefined;
           const existing = get().opened[id];
-          if (existing && !existing.historyMissing) return existing;
+          if (existing && !existing.historyMissing) {
+            lastOpened.set(existing.messages, Date.now());
+            return existing;
+          }
           const row = findRow(id);
           if (!row) return undefined;
           const outcome = await piSessionTranscript({
@@ -412,7 +417,9 @@ const useChatSessionStore = create<ChatSessionState & ChatSessionActions>()(
             ...rowToChat(findRow(id) ?? row, outcome.messages ?? []),
             compaction: outcome.compaction,
           };
+          lastOpened.set(chat.messages, Date.now());
           set(state => ({ opened: { ...state.opened, [id]: chat } }));
+          scheduleChatHistorySweep();
           return chat;
         },
 
@@ -648,6 +655,19 @@ const useChatSessionStore = create<ChatSessionState & ChatSessionActions>()(
     }
   )
 );
+
+registerOpenedHistory(() => {
+  const { opened, evictChat } = useChatSessionStore.getState();
+  return Object.values(opened)
+    .filter(chat => chat.sessionFile)
+    .map(chat => ({
+      key: chatIdentity(chat.id, chat.databaseName),
+      chat,
+      lastUsed: lastOpened.get(chat.messages) ?? 0,
+      idle: true,
+      evict: () => evictChat(chat.id, chat.databaseName),
+    }));
+});
 
 export default useChatSessionStore;
 

@@ -24,6 +24,7 @@ import useSettingStore from "../useSettingStore";
 import { getAllChatGroups } from "@/commands/chat-message";
 import { createChatSession, listChatSessions, updateChatSession } from "@/commands/chat-session";
 import { piSessionEdit, piSessionTranscript } from "@/commands/piSession";
+import { retainChatHistory, sweepChatHistory } from "@/services/chatHistoryCache";
 import { setChatDatabase } from "@/services/chatDatabase";
 
 vi.mock("@/commands/chat-session", () => ({
@@ -112,6 +113,25 @@ beforeEach(() => {
   });
   vi.mocked(createChatSession).mockImplementation(echoInsert);
   seedCatalog([]);
+});
+
+it("仅由预览打开的历史在最后一个读者离开后可按预算释放，重新打开仍能恢复", async () => {
+  seedCatalog([row({ id: "preview" })]);
+  const store = useChatSessionStore.getState();
+  await store.loadBucket(MAIN);
+  const messages = [{ clientId: "answer", role: Role.Assistant, content: "预览历史" }] as const;
+  vi.mocked(piSessionTranscript).mockResolvedValueOnce({ ok: true, messages: [...messages] });
+  const releasePage = retainChatHistory("preview");
+  const releaseDock = retainChatHistory("preview");
+  await store.openChat("preview");
+  releasePage();
+  sweepChatHistory(0);
+  expect(useChatSessionStore.getState().opened.preview.messages[0].content).toBe("预览历史");
+  releaseDock();
+  sweepChatHistory(0);
+  expect(useChatSessionStore.getState().opened.preview).toBeUndefined();
+  vi.mocked(piSessionTranscript).mockResolvedValueOnce({ ok: true, messages: [...messages] });
+  expect((await store.openChat("preview"))?.messages[0].content).toBe("预览历史");
 });
 
 it("远端新增会话和分组后自动更新列表，保留当前对话及未发送的草稿", async ({ onTestFinished }) => {

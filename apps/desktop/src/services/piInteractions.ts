@@ -4,6 +4,7 @@
  */
 
 import { create } from "zustand";
+import { subscribePiSessionClosed } from "./piSessionContexts";
 import type {
   PiSessionInteractionSnapshot,
   PiToolApprovalChoice,
@@ -33,10 +34,25 @@ export const usePiInteractionStore = create<State>(() => ({
 }));
 
 export const setInteractionSessionReady = (sessionId: string, ready: boolean): void => {
-  usePiInteractionStore.setState(state => ({
-    readySessions: { ...state.readySessions, [sessionId]: ready },
-  }));
+  usePiInteractionStore.setState(state => {
+    if (Boolean(state.readySessions[sessionId]) === ready) return state;
+    const readySessions = { ...state.readySessions };
+    if (ready) readySessions[sessionId] = true;
+    else delete readySessions[sessionId];
+    return { readySessions };
+  });
 };
+
+subscribePiSessionClosed(sessionId => {
+  usePiInteractionStore.setState(state => {
+    if (!state.sessions[sessionId] && !state.readySessions[sessionId]) return state;
+    const sessions = { ...state.sessions };
+    const readySessions = { ...state.readySessions };
+    delete sessions[sessionId];
+    delete readySessions[sessionId];
+    return { sessions, readySessions };
+  });
+});
 
 export const receiveInteractions = (snapshot: PiSessionInteractionSnapshot): void => {
   usePiInteractionStore.setState(state => {
@@ -46,9 +62,17 @@ export const receiveInteractions = (snapshot: PiSessionInteractionSnapshot): voi
 };
 
 export const refreshInteractions = async (): Promise<void> => {
-  const result = await piSessionInteractions();
-  if (!result.ok) throw new Error(result.error ?? "读取会话交互失败");
-  result.snapshots.forEach(receiveInteractions);
+  // 恢复请求在途时关闭的宿主不能被旧快照重新登记。
+  const closed = new Set<string>();
+  const unsubscribe = subscribePiSessionClosed(id => closed.add(id));
+  try {
+    const result = await piSessionInteractions();
+    if (!result.ok) throw new Error(result.error ?? "读取会话交互失败");
+    for (const snapshot of result.snapshots)
+      if (!closed.has(snapshot.sessionId)) receiveInteractions(snapshot);
+  } finally {
+    unsubscribe();
+  }
 };
 
 let initialized = false;

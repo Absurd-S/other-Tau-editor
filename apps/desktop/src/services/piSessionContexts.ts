@@ -1,14 +1,23 @@
 import type { PiSessionContextChange } from "../../shared/pi-session-context";
 
 const listeners = new Set<(change: PiSessionContextChange) => void>();
+const closeListeners = new Set<(sessionId: string) => void>();
 const contexts = new Map<string, PiSessionContextChange>();
 export function getPiSessionContext(sessionId: string): PiSessionContextChange | undefined {
   const context = contexts.get(sessionId);
   return context ? structuredClone(context) : undefined;
 }
 export function forgetPiSessionContext(sessionId: string, generation: string | undefined): void {
-  if (generation && contexts.get(sessionId)?.context.generation === generation)
-    contexts.delete(sessionId);
+  const current = contexts.get(sessionId);
+  if (!generation || (current && current.context.generation !== generation)) return;
+  contexts.delete(sessionId);
+  for (const listener of closeListeners) listener(sessionId);
+}
+export function subscribePiSessionClosed(listener: (sessionId: string) => void): () => void {
+  closeListeners.add(listener);
+  return () => {
+    closeListeners.delete(listener);
+  };
 }
 export function subscribePiSessionContexts(
   listener: (change: PiSessionContextChange) => void
