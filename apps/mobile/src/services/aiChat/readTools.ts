@@ -1,10 +1,11 @@
 // 只读宿主工具：工具名、入参与桌面同名同义；移动端能力不同处在描述里写明。
 
+import { TOOL_PAGE_HELP, TOOL_RANGE_SCHEMA, toolTextPage } from "@tau/ai/tool-output";
 import { TAU_MARKDOWN_HELP } from "@tau/markdown";
 import { richTextPlainText } from "../../utils/richTextText";
 import { captureContentWriteContext, assertContentWriteContext } from "../content-write-context";
 import * as tauri from "../tauri";
-import { loadContentSnapshot } from "./contentEditEngine";
+import { getContentSnapshot, loadContentSnapshot } from "./contentEditEngine";
 import { failure, integer, objectSchema, ok, text, type HostTool } from "./tool";
 
 const SEARCH_TYPES = [
@@ -150,7 +151,8 @@ export const getContentMarkdownTool: HostTool = {
   name: "get_content_markdown",
   risk: "read",
   description:
-    "根据 contentId 获取可逆的 Tau Markdown 正文，并返回供后续定位与编辑使用的 snapshotId 与 documentHash（可选 range 截断）。注意：仅支持 contents.contentId，若只有 cardId/articleId 等请先调 resolve_entity_content_id。" +
+    "根据 contentId 获取可逆的 Tau Markdown 正文，并返回供后续定位与编辑使用的 snapshotId 与 documentHash。续读时沿用 snapshotId，将 nextRange 作为 range；全文改写前须按顺序拼接所有页的 markdown。注意：仅支持 contents.contentId，若只有 cardId/articleId 等请先调 resolve_entity_content_id。" +
+    TOOL_PAGE_HELP +
     TAU_MARKDOWN_HELP,
   inputSchema: objectSchema(
     {
@@ -158,51 +160,47 @@ export const getContentMarkdownTool: HostTool = {
         type: "number",
         description: "contents 表中的 contentId。不是 cardId/articleId/projectItemId。",
       },
-      range: {
-        type: "array",
-        description: "可选字符范围 [start, end]，用于截断返回内容",
-        items: { type: "number" },
-        minItems: 2,
-        maxItems: 2,
-      },
+      snapshotId: { type: "string", description: "续读时沿用第一页的 snapshotId" },
+      range: TOOL_RANGE_SCHEMA,
     },
     ["contentId"]
   ),
   execute: async (input, context) => {
     const contentId = integer(input, "contentId");
     if (!contentId) return failure("CONTENT_NOT_FOUND", "contentId 无效");
-    let snapshot;
     try {
-      snapshot = await loadContentSnapshot(context.session.databaseName, contentId);
+      const database = context.session.databaseName;
+      const snapshot =
+        input.snapshotId === undefined
+          ? await loadContentSnapshot(database, contentId)
+          : getContentSnapshot(text(input, "snapshotId") ?? "", database);
+      if (!snapshot || snapshot.contentId !== contentId)
+        return failure("SNAPSHOT_EXPIRED", "快照失效或与当前正文不匹配，请从头重读");
+      const entity = await resolveContentOwner(database, contentId, snapshot.content);
+      assertContentWriteContext(snapshot.writeContext);
+      return ok(
+        toolTextPage(
+          snapshot.markdown,
+          input.range as number[] | undefined,
+          (markdown, { start, end, ...page }) => ({
+            success: true,
+            contentId,
+            snapshotId: snapshot.id,
+            documentHash: snapshot.hash,
+            format: snapshot.format,
+            ...(entity ? { entity } : {}),
+            length: snapshot.markdown.length,
+            range: [start, end],
+            ...page,
+            markdown,
+          })
+        )
+      );
     } catch (error) {
       const raw = error instanceof Error ? error.message : String(error);
       const match = /^([A-Z_]+):\s*([\s\S]+)$/.exec(raw);
       return failure(match?.[1] ?? "CONTENT_READ_FAILED", match?.[2] ?? raw, { contentId });
     }
-    const markdown = snapshot.markdown;
-    const range = Array.isArray(input.range) ? (input.range as number[]) : null;
-    const start = range ? Math.max(0, Math.floor(range[0] ?? 0)) : 0;
-    const end = range
-      ? Math.min(markdown.length, Math.floor(range[1] ?? markdown.length))
-      : markdown.length;
-    const entity = await resolveContentOwner(
-      context.session.databaseName,
-      contentId,
-      snapshot.content
-    );
-    assertContentWriteContext(snapshot.writeContext);
-    return ok({
-      success: true,
-      contentId,
-      snapshotId: snapshot.id,
-      documentHash: snapshot.hash,
-      format: snapshot.format,
-      ...(entity ? { entity } : {}),
-      length: markdown.length,
-      range: [start, end],
-      truncated: start > 0 || end < markdown.length,
-      markdown: markdown.slice(start, end),
-    });
   },
 };
 

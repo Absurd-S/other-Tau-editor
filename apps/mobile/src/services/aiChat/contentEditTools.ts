@@ -1,6 +1,7 @@
 // 正文定位与 Diff 审批改写宿主工具：
 // resolve_entity_content_id、find_content_ranges、apply_content_edit_operations。
 
+import { toolExcerpt } from "@tau/ai/tool-output";
 import { captureContentWriteContext, assertContentWriteContext } from "../content-write-context";
 import { rememberContentApproval, takeContentApproval } from "./contentApproval";
 import * as tauri from "../tauri";
@@ -254,10 +255,10 @@ export const findContentRangesTool: HostTool = {
         ...(entity ? { entity } : {}),
         snapshotId: snapshot.id,
         documentHash: snapshot.hash,
-        queryText,
+        queryText: toolExcerpt(queryText),
         matchMode: text(input, "matchMode") ?? "exact",
         count: candidates.length,
-        candidates,
+        candidates: candidates.map(match => ({ ...match, excerpt: toolExcerpt(match.excerpt) })),
       });
     } catch (error) {
       return parseToolError(error, "FIND_FAILED");
@@ -279,7 +280,7 @@ export const applyContentEditOperationsTool: HostTool = {
   name: "apply_content_edit_operations",
   risk: "write",
   description:
-    "对 Tau Markdown 正文执行批量编辑（insert / delete / replace）或全文改写。先用 get_content_markdown 或 find_content_ranges 读取并传入 snapshotId；局部精确修改优先用 match-id，整块替换用 block-id，整篇改写用 full-document 并保留版本头，普通 Markdown 请包入 tau-md 围栏（空文档可直接提交）。全文插入用 start/end，局部插入用 before/after。确认前会向用户展示 Diff 审批卡；dryRun=true 时仅预演不落库。",
+    "对 Tau Markdown 正文执行批量编辑（insert / delete / replace）或全文改写。先用 get_content_markdown 或 find_content_ranges 读取并传入 snapshotId；局部精确修改优先用 match-id，整块替换用 block-id，整篇改写先读到 nextRange 为空并拼接各页，再用 full-document 并保留版本头，普通 Markdown 请包入 tau-md 围栏（空文档可直接提交）。全文插入用 start/end，局部插入用 before/after。确认前会向用户展示 Diff 审批卡；dryRun=true 时仅预演不落库。",
   inputSchema: objectSchema(
     {
       target: contentTargetSchema,

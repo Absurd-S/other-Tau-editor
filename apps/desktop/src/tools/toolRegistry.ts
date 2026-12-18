@@ -1,3 +1,4 @@
+import { limitToolBlocks, limitToolText } from "@tau/ai/tool-output";
 import type {
   ToolCallPayload,
   ToolDefinition,
@@ -28,8 +29,7 @@ const safeStringify = (payload: unknown) => {
   }
 };
 
-const resultSizeOf = (result: string | ToolExecutionResult | null | undefined) =>
-  typeof result === "string" ? result.length : (result?.content?.length ?? 0);
+const encoder = new TextEncoder();
 
 export class ToolRegistry {
   private tools = new Map<string, RegisteredTool>();
@@ -192,7 +192,7 @@ export class ToolRegistry {
       console.warn("[MCP] tool not found", call.function.name);
       // 工具未找到是不可重试的错误，返回错误信息
       return {
-        content: `未找到名为 ${call.function.name} 的工具`,
+        content: limitToolText(`未找到名为 ${call.function.name} 的工具`),
         isParameterError: true,
       };
     }
@@ -200,7 +200,7 @@ export class ToolRegistry {
     if (!options?.sessionTools && !this.isActive(tool)) {
       // 工具未启用是不可重试的错误，返回错误信息
       return {
-        content: `工具 ${tool.name} 当前未启用`,
+        content: limitToolText(`工具 ${tool.name} 当前未启用`),
         isParameterError: true,
       };
     }
@@ -210,27 +210,18 @@ export class ToolRegistry {
       try {
         parsedArgs =
           call.function.arguments.trim().length > 0 ? JSON.parse(call.function.arguments) : {};
-      } catch (error) {
-        // 参数解析失败：返回参数错误结果，不抛异常
-        // 这样上层可以将错误信息正常反馈给模型，避免非法 JSON 回传导致 API 拒绝
-        // 只记长度：参数里可能是要写入的正文
+      } catch {
+        // 参数可能是整篇正文，解析失败时不回显原始输入。
         console.warn("[MCP] tool arguments parse failed", {
           tool: tool.name,
           argumentsLength: call.function.arguments.length,
-          error,
         });
         return {
-          content: `参数解析失败: 工具 "${tool.name}" 的参数不是合法的 JSON 格式。\n错误: ${(error as Error).message}\n收到的参数: ${call.function.arguments}\n请提供合法的 JSON 格式参数。`,
+          content: limitToolText("工具参数不是合法的 JSON 格式，请修正后重新调用。"),
           isParameterError: true,
         };
       }
     }
-
-    console.debug("[MCP] execute tool", {
-      tool: tool.name,
-      source: tool.source,
-      args: parsedArgs,
-    });
 
     const startedAt = performance.now();
     try {
@@ -244,40 +235,31 @@ export class ToolRegistry {
         toolContext: options?.toolContext,
       });
       options?.signal?.throwIfAborted();
-      // 每次工具调用留一行：AI 答非所问时先看调了哪个工具、返回了多大、用了多久
+      const output =
+        typeof result === "string"
+          ? { content: result }
+          : (result ?? { content: "工具执行成功，但未返回结果" });
+      const raw =
+        typeof output.content === "string" ? output.content : safeStringify(output.content);
+      const content = limitToolText(raw);
+      const modelContent = output.modelContent && limitToolBlocks(output.modelContent);
+      // 字符偏移与 UTF-8 传输字节数分开记录，不记录正文和参数。
       console.info("[tool-call] 执行完成", {
         tool: tool.name,
         source: tool.source,
         elapsedMs: Math.round(performance.now() - startedAt),
-        // 只记字节数，工具返回的可能是正文
-        bytes: resultSizeOf(result),
+        chars: content.length,
+        bytes: encoder.encode(content).byteLength,
+        originalChars: raw.length,
+        limited: raw !== content || modelContent !== output.modelContent,
       });
-      console.debug("[MCP] tool execution result", {
-        tool: tool.name,
-        source: tool.source,
-        result,
-      });
-
-      if (!result) {
-        return {
-          content: "工具执行成功，但未返回结果",
-        };
-      }
-
-      if (typeof result === "string") {
-        return {
-          content: result,
-        };
-      }
-
       return {
-        content:
-          typeof result.content === "string" ? result.content : safeStringify(result.content),
-        modelContent: result.modelContent,
-        reasoning: result.reasoning,
-        metadata: result.metadata,
-        isCancelled: result.isCancelled,
-        isParameterError: result.isParameterError,
+        content,
+        modelContent,
+        reasoning: output.reasoning ? limitToolText(output.reasoning) : output.reasoning,
+        metadata: output.metadata,
+        isCancelled: output.isCancelled,
+        isParameterError: output.isParameterError,
       };
     } catch (error) {
       // 工具执行失败，根据错误类型区分处理
@@ -296,7 +278,9 @@ export class ToolRegistry {
           error,
         });
         return {
-          content: `工具 "${tool.name}" 参数错误: ${(error as Error).message}\n请检查并修正参数后重新调用。`,
+          content: limitToolText(
+            `工具 "${tool.name}" 参数错误: ${(error as Error).message}\n请检查并修正参数后重新调用。`
+          ),
           isParameterError: true,
         };
       } else {

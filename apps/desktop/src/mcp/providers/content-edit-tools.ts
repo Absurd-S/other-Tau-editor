@@ -35,6 +35,7 @@ import { getVideoNoteItemById } from "@/commands/video-note-item";
 import { isElectron } from "@/electron";
 import { findContentBlockPath } from "@/services/content-editing/locator";
 import { getSnapshot } from "@/services/content-editing/snapshot-store";
+import { TOOL_PAGE_HELP, TOOL_RANGE_SCHEMA, toolExcerpt, toolTextPage } from "@tau/ai/tool-output";
 import { TAU_MARKDOWN_HELP } from "@tau/markdown";
 
 const reviewToolExecution = {
@@ -475,7 +476,8 @@ export const contentEditToolsProvider: MCPProviderDefinition = {
       name: "get_content_markdown",
       risk: "read",
       description:
-        "根据 contentId 获取可逆的 Tau Markdown 正文。可按 range 截断，或传入冲突结果的 blockId 只重新读取目标块。仅支持 contents.contentId。遇到查询块时先读取 query-database Skill。" +
+        "根据 contentId 获取可逆的 Tau Markdown 正文。续读须沿用 snapshotId 和原 blockId（如有），将 nextRange 作为 range，按顺序拼接 markdown。全文改写前须读完全文，不能把单页当作全文。仅支持 contents.contentId。遇到查询块时先读取 query-database Skill。" +
+        TOOL_PAGE_HELP +
         TAU_MARKDOWN_HELP,
       parameters: {
         type: "object",
@@ -484,14 +486,12 @@ export const contentEditToolsProvider: MCPProviderDefinition = {
             type: "number",
             description: "contents 表中的 contentId。不是 cardId/articleId/projectItemId。",
           },
-          range: {
-            type: "array",
-            description: "可选字符范围 [start, end]，用于截断返回内容",
-            items: { type: "number" },
-            minItems: 2,
-            maxItems: 2,
+          snapshotId: {
+            type: "string",
+            description: "续读时传入第一页的 snapshotId，过期后从头重读",
           },
-          blockId: { type: "string", description: "冲突返回的稳定块 ID，与 range 二选一" },
+          range: TOOL_RANGE_SCHEMA,
+          blockId: { type: "string", description: "只读取冲突返回的稳定块，续读时保留此 ID" },
         } as Record<string, ToolParameterSchema>,
         required: ["contentId"],
         additionalProperties: false,
@@ -506,9 +506,23 @@ export const contentEditToolsProvider: MCPProviderDefinition = {
         });
 
         try {
+          const captured =
+            typeof args.snapshotId === "string" ? getSnapshot(args.snapshotId) : null;
+          if (
+            args.snapshotId !== undefined &&
+            (!captured?.editState ||
+              captured.editState.databaseName !==
+                (context?.databaseName ?? getChatDatabase()).replace(/\.db$/, "") ||
+              captured.editState.contentId !== contentId)
+          )
+            return {
+              content: JSON.stringify(
+                toToolError("SNAPSHOT_EXPIRED", "快照失效或与当前正文不匹配，请从头重读")
+              ),
+            };
           if (typeof args.blockId === "string") {
-            if (range) throw new Error("blockId 与 range 不能同时提供");
-            const { snapshot } = await loadSnapshotForContent(contentId, context, true);
+            const snapshot =
+              captured ?? (await loadSnapshotForContent(contentId, context, true)).snapshot;
             const path = findContentBlockPath(snapshot.content, args.blockId);
             if (!path)
               return {
@@ -521,31 +535,32 @@ export const contentEditToolsProvider: MCPProviderDefinition = {
               snapshot,
               selection: null,
             });
-            return {
-              content: JSON.stringify({
+            const payload = toolTextPage(
+              snapshot.markdown,
+              range,
+              (markdown, { start, end, ...page }) => ({
                 success: true,
                 contentId,
                 blockId: args.blockId,
                 path,
                 snapshotId: snapshot.id,
-                ...(snapshot.format ? { format: snapshot.format } : {}),
+                format: snapshot.format,
                 range: { start, end },
-                markdown: snapshot.markdown.slice(start, end),
+                markdown,
+                ...page,
               }),
-            };
+              { start, end }
+            );
+            return { content: JSON.stringify(payload) };
           }
-          const payload = await loadContentMarkdownPayload(contentId, range, context, true);
-
-          return {
-            content: JSON.stringify(
-              {
-                success: true,
-                ...payload,
-              },
-              null,
-              2
-            ),
-          };
+          const payload = await loadContentMarkdownPayload(
+            contentId,
+            range,
+            context,
+            true,
+            captured ?? undefined
+          );
+          return { content: JSON.stringify(payload) };
         } catch (error) {
           const message = (error as Error).message;
           return {
@@ -597,7 +612,7 @@ export const contentEditToolsProvider: MCPProviderDefinition = {
           },
           maxCandidates: {
             type: "number",
-            description: "最大返回候选数，默认 10",
+            description: "最大返回候选数，默认 10，最多 30",
           },
         } as Record<string, ToolParameterSchema>,
         required: ["queryText"],
@@ -609,7 +624,8 @@ export const contentEditToolsProvider: MCPProviderDefinition = {
         const occurrence = args.occurrence as number | undefined;
         const beforeHint = args.beforeHint as string | undefined;
         const afterHint = args.afterHint as string | undefined;
-        const maxCandidates = args.maxCandidates as number | undefined;
+        const maxCandidates =
+          typeof args.maxCandidates === "number" ? Math.min(30, args.maxCandidates) : undefined;
         const target = args.target as { contentId?: number } | undefined;
 
         try {
@@ -651,17 +667,13 @@ export const contentEditToolsProvider: MCPProviderDefinition = {
           });
 
           return {
-            content: JSON.stringify(
-              {
-                success: true,
-                contentId: resolved.contentId,
-                snapshotId: snapshot.id,
-                documentHash: snapshot.hash,
-                candidates: matches,
-              },
-              null,
-              2
-            ),
+            content: JSON.stringify({
+              success: true,
+              contentId: resolved.contentId,
+              snapshotId: snapshot.id,
+              documentHash: snapshot.hash,
+              candidates: matches.map(match => ({ ...match, excerpt: toolExcerpt(match.excerpt) })),
+            }),
           };
         } catch (error) {
           return {
@@ -701,7 +713,7 @@ export const contentEditToolsProvider: MCPProviderDefinition = {
             question: String(args.question ?? ""),
             options: Array.isArray(args.options) ? args.options.map(String) : [],
           });
-          return { content: JSON.stringify(result, null, 2) };
+          return { content: JSON.stringify(result) };
         } catch (error) {
           return {
             content: JSON.stringify(toToolError("ASK_FAILED", (error as Error).message), null, 2),
@@ -713,7 +725,7 @@ export const contentEditToolsProvider: MCPProviderDefinition = {
       name: "apply_content_edit_operations",
       risk: "write",
       description:
-        "对 Tau Markdown 正文执行批量编辑（insert/delete/replace），也是全文改写的唯一入口。先用 get_content_markdown 或 find_content_ranges 读取并传入 snapshotId；现有原生块必须保留容器、字段和围栏。新增或重写大段普通 Markdown（标题/列表/多段）可使用 ```tau-md 围栏（放顶层或块级容器内，不能放在 paragraph/header 内），单段行内格式用 ```tau-inline；禁止把 Markdown 放进 tau-text（tau-text 绝不解析格式）。精确替换使用 match-id；修改颜色只改目标行的 color 属性，清色删除该字段并保持 JSON 有效。删除整表要覆盖完整的 :::tau 容器，用 collabId 区别同文表格。整篇改写使用 full-document 并保留版本头（完全空白的文档可直接提交普通 Markdown）；tau-meta 可省略或只携带本次用到的契约，其余自动沿用原文，已有契约不可修改。SCOPE_CONFLICT 时用返回的 blockId 调用 get_content_markdown 重读目标，再基于当前正文决定是否生成新操作。COMMIT_PENDING 表示平台尚未确认上次修改，请说明哪些结果待确认，结束本轮重试。下次编辑会自动核对。手动确认模式下工具会等待审阅。",
+        "对 Tau Markdown 正文执行批量编辑（insert/delete/replace），也是全文改写的唯一入口。先用 get_content_markdown 或 find_content_ranges 读取并传入 snapshotId；现有原生块必须保留容器、字段和围栏。新增或重写大段普通 Markdown（标题/列表/多段）可使用 ```tau-md 围栏（放顶层或块级容器内，不能放在 paragraph/header 内），单段行内格式用 ```tau-inline；禁止把 Markdown 放进 tau-text（tau-text 绝不解析格式）。精确替换使用 match-id；修改颜色只改目标行的 color 属性，清色删除该字段并保持 JSON 有效。删除整表要覆盖完整的 :::tau 容器，用 collabId 区别同文表格。整篇改写先读到 nextRange 为空并拼接各页，再使用 full-document 并保留版本头（完全空白的文档可直接提交普通 Markdown）；tau-meta 可省略或只携带本次用到的契约，其余自动沿用原文，已有契约不可修改。SCOPE_CONFLICT 时用返回的 blockId 调用 get_content_markdown 重读目标，再基于当前正文决定是否生成新操作。COMMIT_PENDING 表示平台尚未确认上次修改，请说明哪些结果待确认，结束本轮重试。下次编辑会自动核对。手动确认模式下工具会等待审阅。",
       execution: reviewToolExecution,
       parameters: {
         type: "object",
@@ -860,7 +872,7 @@ export const contentEditToolsProvider: MCPProviderDefinition = {
         }
 
         return {
-          content: JSON.stringify(result, null, 2),
+          content: JSON.stringify(result),
         };
       },
     },

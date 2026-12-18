@@ -1,3 +1,4 @@
+import { limitToolBlocks, limitToolText } from "../tool-output";
 import { Check } from "typebox/value";
 import type { TSchema } from "typebox";
 import {
@@ -62,6 +63,22 @@ function freezeJson<T>(value: T, seen = new WeakSet<object>()): T {
     Object.freeze(value);
   }
   return value;
+}
+
+function boundedResult(result: AiToolResult): AiToolResult {
+  const { content, modelContent } = result;
+  return structuredClone({
+    ...result,
+    content: limitToolText(content),
+    ...(modelContent !== undefined
+      ? {
+          modelContent:
+            typeof modelContent === "string"
+              ? limitToolText(modelContent)
+              : limitToolBlocks(modelContent),
+        }
+      : {}),
+  });
 }
 
 function unavailable(message = "工具已停用或定义已变化") {
@@ -198,7 +215,7 @@ export class AiToolRegistry {
               )
             : undefined;
           controller.signal.throwIfAborted();
-          if (policy?.blockedResult) return structuredClone(policy.blockedResult);
+          if (policy?.blockedResult) return boundedResult(policy.blockedResult);
           const grantKey = policy?.scopeKey
             ? `${registration.token}:${policy.scopeKey}`
             : registration.token;
@@ -240,7 +257,7 @@ export class AiToolRegistry {
           if (!current(id, registration)) throw unavailable();
           if (!result || typeof result.content !== "string")
             throw new Error("工具未返回有效的结果文本");
-          return structuredClone(result);
+          return boundedResult(result);
         } catch (error) {
           if (started && controller.signal.aborted && registration.spec.risk !== "read")
             throw new AiError(

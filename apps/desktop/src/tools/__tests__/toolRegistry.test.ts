@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { MAX_TOOL_TEXT } from "@tau/ai/tool-output";
 import { ToolRegistry } from "../toolRegistry";
 
 const tool = (name: string) => ({
@@ -9,6 +10,41 @@ const tool = (name: string) => ({
 });
 
 describe("ToolRegistry 逐工具停用", () => {
+  it("保留完整写入输入和执行结果状态，超长回执与独立模型文本都受预算约束", async () => {
+    const registry = new ToolRegistry();
+    const source = '正文🙂"\\'.repeat(8_000);
+    let written = "";
+    registry.registerTools("content", [
+      {
+        ...tool("replace"),
+        executor: async args => {
+          written = String(args.text);
+          return {
+            content: JSON.stringify({ success: true, action: "applied", markdown: source }),
+            modelContent: [{ type: "text", text: source }],
+          };
+        },
+      },
+    ]);
+    const result = await registry.executeToolCall({
+      id: "write",
+      type: "function",
+      function: { name: "replace", arguments: JSON.stringify({ text: source }) },
+    });
+    if (!result) throw new Error("没有写入回执");
+    expect(written).toBe(source);
+    expect(result.content.length).toBeLessThanOrEqual(MAX_TOOL_TEXT);
+    expect(JSON.parse(result.content)).toMatchObject({
+      success: true,
+      action: "applied",
+      truncated: true,
+    });
+    const block = result.modelContent?.[0];
+    if (block?.type !== "text") throw new Error("没有模型文本");
+    expect(block.text.length).toBeLessThanOrEqual(MAX_TOOL_TEXT);
+    expect(JSON.parse(block.text).truncated).toBe(true);
+  });
+
   it("执行器返回的可修正错误标记传到对话，避免被当成成功或自动重试", async () => {
     const registry = new ToolRegistry();
     registry.registerTools("whiteboard", [

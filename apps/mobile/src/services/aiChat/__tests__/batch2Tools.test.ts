@@ -121,6 +121,41 @@ describe("contentEditEngine & apply_content_edit_operations 契约", () => {
     });
   }
 
+  it("续读绑定原文快照，重读期间正文变化也不会把两个版本拼在一起", async () => {
+    const catalog = await mobileContentPlugins.prepareEditorContracts(
+      getMobileContentKit().extensions
+    );
+    const original = await catalog.repairDocument([para("分段🙂".repeat(5_000) + "末段原文")]);
+    mocks.getContentDetail.mockResolvedValue({ ...version, ...original, contentId: 42 });
+    const read = async (args: Record<string, unknown>) =>
+      JSON.parse(
+        (await getContentMarkdownTool.execute({ contentId: 42, ...args }, makeCtx())).content
+      );
+    const first = await read({});
+    expect(first.truncated).toBe(true);
+    const snapshotId = first.snapshotId;
+    mocks.getContentDetail.mockResolvedValue({
+      ...version,
+      contentId: 42,
+      content: [para("新版本")],
+    });
+    expect(await read({ contentId: 43, snapshotId })).toMatchObject({
+      errorCode: "SNAPSHOT_EXPIRED",
+    });
+    let page = first;
+    let content = page.markdown;
+    while (page.nextRange) {
+      page = await read({ snapshotId, range: page.nextRange });
+      expect(page.snapshotId).toBe(snapshotId);
+      expect(page.range[0]).toBe(content.length);
+      expect(page.markdown.length).toBeGreaterThan(0);
+      content += page.markdown;
+    }
+    expect(content.length).toBe(first.totalLength);
+    expect(content).toContain("末段原文");
+    expect(content).not.toContain("新版本");
+  });
+
   it("支持快照查找（exact/normalized/fuzzy + 上下文消歧）、dryRun 预演、提交与冲突校验撤销", async () => {
     const catalog = await mobileContentPlugins.prepareEditorContracts(
       getMobileContentKit().extensions

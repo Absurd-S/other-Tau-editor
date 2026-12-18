@@ -11,6 +11,7 @@ vi.mock("@/commands/skill", () => ({
   cancelSkillScript: vi.fn(),
 }));
 
+import { INTERNAL_SKILLS } from "@tau/ai/skills/internal";
 import useSkillStore from "@/stores/useSkillStore";
 import { skillToolsProvider } from "../skill-tools";
 
@@ -49,7 +50,23 @@ describe("内置 Skill 附属参考资料读取", () => {
       relativePath: "references/ai.md",
     });
     expect(aiResult.success).toBe(true);
-    expect(aiResult.content).toContain("# AI 对话与洞见");
+    // 标题会随官网更新，按资源原文核对各页是否衔接。
+    const expected = await INTERNAL_SKILLS.find(
+      skill => skill.folderName === "tau-docs"
+    )?.readResource?.("references/ai.md");
+    if (!expected) throw new Error("缺少 AI 使用文档");
+    let page = aiResult;
+    let content = String(page.content);
+    while (page.nextRange) {
+      page = await runTool("read_skill_file", {
+        folderName: "tau-docs",
+        relativePath: "references/ai.md",
+        range: page.nextRange,
+      });
+      expect(page.range).toEqual([content.length, content.length + String(page.content).length]);
+      content += page.content;
+    }
+    expect(content).toBe(expected);
 
     const missing = await runTool("read_skill_file", {
       folderName: "tau-docs",

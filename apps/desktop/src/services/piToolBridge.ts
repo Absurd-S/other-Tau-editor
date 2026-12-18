@@ -10,6 +10,7 @@ import {
   piSessionToolError,
   piSessionToolResult,
 } from "@/commands/piSession";
+import { limitToolText } from "@tau/ai/tool-output";
 import toolRegistry, { ensureToolingReady } from "@/tools";
 import type { MessageContent, ToolCallPayload } from "@/types";
 import type { PiHostToolCallResult, PiToolCallPayload, PiHostToolSpec } from "@/types/pi-session";
@@ -275,7 +276,7 @@ const toBridgeResult = (result: {
   const modelText = modelTextOf(result.modelContent);
   return {
     content: result.content ?? "",
-    ...(modelText !== undefined ? { modelContent: modelText } : {}),
+    ...(modelText !== undefined ? { modelContent: limitToolText(modelText) } : {}),
     ...(result.metadata !== undefined ? { metadata: result.metadata } : {}),
     ...(result.isParameterError || result.isCancelled || result.metadata?.isError === true
       ? { isError: true }
@@ -351,7 +352,18 @@ export function initPiToolBridge(): Promise<void> {
           const override = await context.executeToolCall(payload, controller.signal);
           controller.signal.throwIfAborted();
           if (override) {
-            await piSessionToolResult(sessionId, toolCallId, override, executionId);
+            await piSessionToolResult(
+              sessionId,
+              toolCallId,
+              {
+                ...override,
+                content: limitToolText(override.content),
+                ...(override.modelContent
+                  ? { modelContent: limitToolText(override.modelContent) }
+                  : {}),
+              },
+              executionId
+            );
             return;
           }
         }
@@ -384,7 +396,7 @@ export function initPiToolBridge(): Promise<void> {
         await piSessionToolError(
           sessionId,
           toolCallId,
-          error instanceof Error ? error.message : String(error),
+          limitToolText(error instanceof Error ? error.message : String(error)),
           executionId
         );
       } finally {

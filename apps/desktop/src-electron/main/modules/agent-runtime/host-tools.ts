@@ -1,3 +1,4 @@
+import { limitToolBlocks } from "@tau/ai/tool-output";
 import { randomUUID } from "node:crypto";
 import type { AgentMethodContext, AgentProtocolPeer } from "@tau/plugins/agent-peer";
 import { AgentProtocolError, agentJson } from "@tau/plugins/agent-protocol";
@@ -126,7 +127,10 @@ export class AgentHostTools implements Disposable {
     return this.register(nativeRuntimeJson(definition), async (input, context) => {
       let progress = Promise.resolve();
       const update: NonNullable<Parameters<PiHostToolDefinition["execute"]>[3]> = partial => {
-        const payload = nativeRuntimeJson(partial);
+        const payload = nativeRuntimeJson({
+          ...partial,
+          content: limitToolBlocks(partial.content),
+        });
         progress = progress.then(() =>
           context.report({
             domain: "host.tools",
@@ -143,7 +147,7 @@ export class AgentHostTools implements Disposable {
         );
         await progress;
         context.signal.throwIfAborted();
-        return nativeRuntimeJson(result);
+        return nativeRuntimeJson({ ...result, content: limitToolBlocks(result.content) });
       } catch (error) {
         await progress.catch(() => {});
         throw error;

@@ -13,6 +13,7 @@
 | `@tau/ai/flashcards`            | 两端简答题评判的提示词、结果类型与 JSON 校验              |
 | `@tau/ai/runtime`               | AiRuntime、宿主存储端口、运行/单发结果与订阅协议          |
 | `@tau/ai/tools`                 | 工具注册快照、参数校验、权限、审批与代次撤销              |
+| `@tau/ai/tool-output`           | 工具文本限长、分页与续读范围                              |
 | `@tau/ai/skills`                | SKILL.md 来源、目录、按需加载与参考资料读取               |
 | `@tau/ai/mcp`                   | 官方 SDK Streamable HTTP 客户端与工具注册适配             |
 | `@tau/ai/tool-identity`         | 插件工具的模型名称与历史稳定 ID，不加载模型或 MCP 客户端  |
@@ -112,6 +113,10 @@ export async function startConversation(databaseName: string, model: AiModelRef)
 默认权限为 manual，read 工具可执行，write / execute 需要确认。参数通过 JSON Schema 校验后，各权限模式都会运行注册时提供的 `approvalPolicy`。预检失败可用 `blockedResult` 直接返回错误。强制确认（`forceAsk`）优先于权限模式、会话授权和免确认预演（`skipApproval`）。会话授权绑定工具注册身份和可选的 `scopeKey`，注销时释放。`allowSession: false` 禁用本次会话授权的读取与保存。没有 approve / question 宿主时明确拒绝对应交互，不永久等待、不默认同意。`toolIds: []` 禁止工具；显式 skillIds 可以直接准备用户点名的说明，但不会授予额外工具权限。acceptEdits / bypass 必须由宿主显式配置，不能由模型参数决定。
 
 tools.register 与 skills.registerSource 返回释放函数，可附带 databaseName 作用域。tools.list({ databaseName }) 只返回全局工具和该库当前注册的工具，供聊天逐轮选择；不传参数时观察全部注册。执行上下文中的库身份必须贯穿实际业务命令；不能在异步结束后重新读取 activeDatabase。MCP 使用每个服务冻结的原生网络上下文，工具调用前后复核库归属和租约；stdio 返回 unsupported_transport。所有 MCP 工具默认 execute，服务的只读注解不会自动降低风险。
+
+工具返回的展示文本和模型文本分别最多 30,000 个 UTF-16 码元，计入 JSON 转义和定位信息。多个文本块共享模型文本额度，图片沿用原协议。无分页协议的超长结果返回带 truncated 标记的预览，保留常用写入回执字段。
+
+正文和技能文件默认每页读取 10,000 个码元，实际范围以返回值为准。将 nextRange 传给下一次的 range，直到 nextRange 为空。正文续读沿用同一 snapshotId，按块读取时同时保留 blockId。全文改写须按顺序拼接所有页的 markdown，工具输出限额不适用于编辑输入。
 
 Skills 来源通过 list/read 注入，来源宿主须校验真实路径与符号链接。目录只包含描述，正文按需加载；手动技能需明确选择，allowed-tools 只作为技能元数据保留，不授予能力。readResource 限于所选技能的相对路径，不提供脚本执行。
 

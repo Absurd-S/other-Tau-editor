@@ -48,6 +48,8 @@ describe("content-read-utils", () => {
     const payload = await loadContentMarkdownPayload(301, [0, 4]);
 
     expect(payload).toEqual({
+      success: true,
+      nextRange: [4, 8],
       contentId: 301,
       markdown: "# 正文",
       hash: "hash-1",

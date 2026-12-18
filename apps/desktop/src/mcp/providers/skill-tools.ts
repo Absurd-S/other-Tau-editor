@@ -1,3 +1,4 @@
+import { TOOL_PAGE_HELP, TOOL_RANGE_SCHEMA, toolTextPage } from "@tau/ai/tool-output";
 import type { Skill, ToolDefinition, ToolParameterSchema } from "@/types";
 import {
   cancelSkillScript,
@@ -10,8 +11,19 @@ import useSkillStore, { dedupeSkills, isSkillEnabled } from "@/stores/useSkillSt
 import type { MCPProviderDefinition } from "./types";
 
 const ok = (payload: Record<string, unknown>) => ({
-  content: JSON.stringify({ success: true, ...payload }, null, 2),
+  content: JSON.stringify({ success: true, ...payload }),
 });
+const skillPage = (content: string, range: unknown, info: Record<string, string>) =>
+  ok(
+    toolTextPage(content, range as number[] | undefined, (chunk, { start, end, ...page }) => ({
+      success: true,
+      ...info,
+      content: chunk,
+      range: [start, end],
+      ...page,
+    }))
+  );
+
 const fail = (error: string) => ({
   content: JSON.stringify({ success: false, error }, null, 2),
 });
@@ -200,10 +212,11 @@ export const skillToolsProvider: MCPProviderDefinition = {
     {
       name: "get_skill_readme",
       risk: "read",
-      description: "获取指定 Skill 的 SKILL.md 内容（详细说明、使用方法和相关知识）。",
+      description:
+        "获取指定 Skill 的 SKILL.md 内容（详细说明、使用方法和相关知识）。" + TOOL_PAGE_HELP,
       parameters: {
         type: "object",
-        properties: { folderName: FOLDER_PARAM },
+        properties: { folderName: FOLDER_PARAM, range: TOOL_RANGE_SCHEMA },
         required: ["folderName"],
         additionalProperties: false,
       },
@@ -213,7 +226,10 @@ export const skillToolsProvider: MCPProviderDefinition = {
         try {
           const content = skill.readmeContent ?? (await getSkillReadme(skill.path));
           if (!content) return fail("该 Skill 没有 SKILL.md");
-          return ok({ folderName: skill.folderName, skillName: skill.name, content });
+          return skillPage(content, args.range, {
+            folderName: skill.folderName,
+            skillName: skill.name,
+          });
         } catch (error) {
           return fail(`获取 SKILL.md 失败: ${(error as Error).message}`);
         }
@@ -245,12 +261,14 @@ export const skillToolsProvider: MCPProviderDefinition = {
       name: "read_skill_file",
       risk: "read",
       description:
-        "通过相对路径读取指定 Skill 目录下的文件内容，例如 folderName='my-skill'、relativePath='templates/example.md'。",
+        "通过相对路径读取指定 Skill 目录下的文件内容，例如 folderName='my-skill'、relativePath='templates/example.md'。" +
+        TOOL_PAGE_HELP,
       parameters: {
         type: "object",
         properties: {
           folderName: FOLDER_PARAM,
           relativePath: { type: "string", description: "相对于 Skill 目录的文件路径" },
+          range: TOOL_RANGE_SCHEMA,
         },
         required: ["folderName", "relativePath"],
         additionalProperties: false,
@@ -265,19 +283,18 @@ export const skillToolsProvider: MCPProviderDefinition = {
         try {
           if (skill.readmeContent !== undefined) {
             if (relativePath === "SKILL.md") {
-              return ok({
+              return skillPage(skill.readmeContent, args.range, {
                 folderName: skill.folderName,
                 relativePath,
-                content: skill.readmeContent,
               });
             }
             if (!skill.readResource) return fail("只读 Skill 只包含 SKILL.md");
             const content = await skill.readResource(relativePath);
             if (content === undefined) return fail(`未找到文件「${relativePath}」`);
-            return ok({ folderName: skill.folderName, relativePath, content });
+            return skillPage(content, args.range, { folderName: skill.folderName, relativePath });
           }
           const content = await readSkillFile(`${skill.path}/${relativePath}`);
-          return ok({ folderName: skill.folderName, relativePath, content });
+          return skillPage(content, args.range, { folderName: skill.folderName, relativePath });
         } catch (error) {
           return fail(`读取文件失败: ${(error as Error).message}`);
         }

@@ -1,5 +1,6 @@
 import { parse as parseYaml } from "yaml";
 import { AiError, type AiToolExecutor, type AiToolSpec } from "../contracts";
+import { DEFAULT_TOOL_PAGE, TOOL_PAGE_HELP, TOOL_RANGE_SCHEMA, toolTextPage } from "../tool-output";
 import { waitForSignal } from "../tools";
 
 export interface AiSkillSourceEntry {
@@ -356,17 +357,28 @@ export function createSkillTools(
         ...base,
         id: "skills:load",
         name: "load_skill",
-        description: "加载当前可用技能的完整说明",
+        description: "加载当前可用技能的说明。" + TOOL_PAGE_HELP,
         inputSchema: {
           type: "object",
-          properties: { id: { type: "string", enum: ids } },
+          properties: { id: { type: "string", enum: ids }, range: TOOL_RANGE_SCHEMA },
           required: ["id"],
           additionalProperties: false,
         },
       },
       execute: async (input, context) => {
-        const { id } = input as { id: string };
-        return { content: JSON.stringify(await snapshot.load(id, context.signal)) };
+        const { id, range } = input as { id: string; range?: number[] };
+        const skill = await snapshot.load(id, context.signal);
+        const page = toolTextPage(
+          skill.instructions,
+          range,
+          (instructions, { start, end, ...info }) => ({
+            ...skill,
+            instructions,
+            range: [start, end],
+            ...info,
+          })
+        );
+        return { content: JSON.stringify(page) };
       },
     },
     {
@@ -374,17 +386,30 @@ export function createSkillTools(
         ...base,
         id: "skills:read-resource",
         name: "read_skill_resource",
-        description: "读取技能目录内的参考资料，不执行脚本",
+        description:
+          "读取技能目录内的参考资料，不执行脚本。长文件返回 JSON，正文位于 content。" +
+          TOOL_PAGE_HELP,
         inputSchema: {
           type: "object",
-          properties: { id: { type: "string", enum: ids }, path: { type: "string" } },
+          properties: {
+            id: { type: "string", enum: ids },
+            path: { type: "string" },
+            range: TOOL_RANGE_SCHEMA,
+          },
           required: ["id", "path"],
           additionalProperties: false,
         },
       },
       execute: async (input, context) => {
-        const { id, path } = input as { id: string; path: string };
-        return { content: await snapshot.readResource(id, path, context.signal) };
+        const { id, path, range } = input as { id: string; path: string; range?: number[] };
+        const text = await snapshot.readResource(id, path, context.signal);
+        if (!range && text.length <= DEFAULT_TOOL_PAGE) return { content: text };
+        const page = toolTextPage(text, range, (content, { start, end, ...info }) => ({
+          content,
+          range: [start, end],
+          ...info,
+        }));
+        return { content: JSON.stringify(page) };
       },
     },
   ];

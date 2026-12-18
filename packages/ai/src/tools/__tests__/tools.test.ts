@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AiToolExecutionContext, AiToolSpec } from "../../contracts";
+import { MAX_TOOL_TEXT, toolTextPage } from "../../tool-output";
 import { AiToolRegistry, requiresToolApproval, type AiToolApprovalChoice } from "../index";
 
 const spec = (risk: AiToolSpec["risk"] = "read"): AiToolSpec => ({
@@ -26,6 +27,45 @@ const context = (signal = new AbortController().signal): AiToolExecutionContext 
 });
 
 describe("工具权限与注册快照", () => {
+  it("转义后的分页仍能逐字拼回原文，续读边界不拆开表情", () => {
+    const text = "a🙂" + '\n"\\🙂'.repeat(8_000);
+    let range: [number, number] | null = [0, 2];
+    let output = "";
+    while (range) {
+      const page = toolTextPage(text, range, (content, info) => ({ content, ...info }));
+      expect(page.content).not.toMatch(/[\uD800-\uDBFF]$/);
+      expect(page.start).toBe(output.length);
+      expect(page.end).toBeGreaterThan(page.start);
+      expect(JSON.stringify(page).length).toBeLessThanOrEqual(MAX_TOOL_TEXT);
+      output += page.content;
+      range = page.nextRange;
+      if (range && output.length === 1) range[1] = text.length;
+    }
+    expect(output).toBe(text);
+  });
+
+  it("多段模型文本共用限额，保留图片和展示摘要", async () => {
+    const registry = new AiToolRegistry();
+    const definition = spec();
+    const image = { type: "image" as const, data: "YQ==", mimeType: "image/png" };
+    const part = "内容".repeat(10_000);
+    registry.register(definition, async () => ({
+      content: "摘要",
+      modelContent: [{ type: "text", text: part }, image, { type: "text", text: part }],
+    }));
+    const result = await registry
+      .capture([definition.id])
+      .execute(definition.id, { id: 1 }, context(), { interactionMode: "none" });
+    expect(result.content).toBe("摘要");
+    if (!Array.isArray(result.modelContent)) throw new Error("图片丢失");
+    expect(result.modelContent).toContainEqual(image);
+    const text = result.modelContent
+      .flatMap(item => (item.type === "text" ? [item.text] : []))
+      .join("");
+    expect(text.length).toBeLessThanOrEqual(MAX_TOOL_TEXT);
+    expect(JSON.parse(text).truncated).toBe(true);
+  });
+
   it("风险缺省为执行，权限模式与桌面一致", () => {
     expect(requiresToolApproval(undefined, "manual")).toBe(true);
     expect(requiresToolApproval("read", "manual")).toBe(false);

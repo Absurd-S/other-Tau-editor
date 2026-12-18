@@ -1,3 +1,4 @@
+import { MAX_TOOL_TEXT } from "@tau/ai/tool-output";
 import { resetAfterEach } from "../../../../src-electron/main/modules/collaboration/__tests__/manager-node-document.mocks";
 import { openContentToolHost } from "./content-edit-tool-host";
 import { afterEach, expect, it, vi } from "vitest";
@@ -57,6 +58,63 @@ it("约三万字符的全文替换可以保存并在重开后完整读回", asyn
       { type: "paragraph", children: [{ type: "formatted", text }] },
     ]);
     expect(lib.diskContent()).toEqual(await lib.current());
+  } finally {
+    lib.stop();
+  }
+});
+
+it("跨页读全同一快照，修改末段后全文替换并重开，保留开头和所有中间块", async () => {
+  const texts = ["第一页", "正文🙂".repeat(9_000), "原来的末段"];
+  const lib = await openContentToolHost(
+    texts.map(text => ({
+      type: "paragraph" as const,
+      children: [{ type: "formatted" as const, text }],
+    })),
+    ipc
+  );
+  try {
+    const first = await lib.run("get_content_markdown", { contentId: 7 });
+    const { snapshotId, hash } = first;
+    expect(first.truncated).toBe(true);
+    expect(first.blocks.map((block: { path: number[] }) => block.path)).toEqual([[0], [1]]);
+    const read = (contentId: number, database = "library") =>
+      lib.run("get_content_markdown", { contentId, snapshotId, range: first.nextRange }, database);
+    expect(await read(8)).toMatchObject({ errorCode: "SNAPSHOT_EXPIRED" });
+    expect(await read(7, "other")).toMatchObject({ errorCode: "SNAPSHOT_EXPIRED" });
+    let page = first;
+    let markdown = "";
+    for (;;) {
+      expect(page.snapshotId).toBe(snapshotId);
+      expect(page.range.start).toBe(markdown.length);
+      expect(page.returnedLength).toBeGreaterThan(0);
+      expect(JSON.stringify(page).length).toBeLessThanOrEqual(MAX_TOOL_TEXT);
+      markdown += page.markdown;
+      if (!page.nextRange) break;
+      page = await lib.run("get_content_markdown", {
+        contentId: 7,
+        snapshotId,
+        range: page.nextRange,
+      });
+    }
+    expect(hashMarkdown(markdown)).toBe(hash);
+    expect(page.blocks.map((block: { path: number[] }) => block.path)).toEqual([[1], [2]]);
+    const found = await lib.run("find_content_ranges", { snapshotId, queryText: texts[1] });
+    expect(JSON.stringify(found).length).toBeLessThanOrEqual(MAX_TOOL_TEXT);
+    const [match] = found.candidates;
+    expect(markdown.slice(match.start, match.end)).toBe(texts[1]);
+    const changed = markdown.replace("原来的末段", "修改后的末段");
+    const result = await lib.run("apply_content_edit_operations", {
+      target: { contentId: 7 },
+      snapshotId,
+      operations: [{ op: "replace", locator: { kind: "full-document" }, text: changed }],
+    });
+    expect(result).toMatchObject({ action: "applied" });
+    await lib.reopen();
+    expect(await lib.current()).toMatchObject(
+      [texts[0], texts[1], "修改后的末段"].map(text => ({
+        children: [{ text }],
+      }))
+    );
   } finally {
     lib.stop();
   }

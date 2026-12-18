@@ -215,12 +215,20 @@ export async function openContentToolHost(
     }
   };
   const blockSource = async (node: ContentNode) => {
-    const result = await run("get_content_markdown", {
-      contentId: 7,
-      blockId: String(node.collabId),
-    });
-    if (typeof result.markdown !== "string") throw new Error("原生块读取失败");
-    return result.markdown;
+    const target = { contentId: 7, blockId: String(node.collabId) };
+    let page = await run("get_content_markdown", target);
+    const { snapshotId } = page;
+    let source = "";
+    for (;;) {
+      if (typeof page.markdown !== "string") throw new Error("原生块读取失败");
+      source += page.markdown;
+      if (!page.nextRange) return source;
+      const start = page.range.end;
+      page = await run("get_content_markdown", { ...target, snapshotId, range: page.nextRange });
+      expect(page.snapshotId).toBe(snapshotId);
+      expect(page.range.start).toBe(start);
+      expect(page.range.end).toBeGreaterThan(start);
+    }
   };
   return {
     fixture,

@@ -1,3 +1,4 @@
+import { limitToolBlocks } from "@tau/ai/tool-output";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -881,6 +882,11 @@ export class AgentRuntimeController {
           pi.on("tool_call", (event, context) =>
             authorizeRuntimeTool(owner, event, context.signal)
           );
+        // 原生工具和扩展不一定经过渲染端的工具注册表。
+        pi.on("tool_result", event => {
+          const content = limitToolBlocks(event.content);
+          if (content !== event.content) return { content };
+        });
         pi.on("session_shutdown", () => this.invalidate());
         pi.on("session_before_tree", () => this.invalidate());
       },
