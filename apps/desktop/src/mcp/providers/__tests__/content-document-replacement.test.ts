@@ -5,6 +5,10 @@ import { afterEach, expect, it, vi } from "vitest";
 import { decodeTauMarkdown, encodeTauMarkdown, serializeUnknownBlock } from "@tau/markdown";
 import { prepareContentContract, validateContentContracts } from "@tau/db-schema/content-contracts";
 import { desktopMarkdown } from "@/utils/markdown";
+import {
+  getRangeByMatchId,
+  releaseConversationSnapshots,
+} from "@/services/content-editing/snapshot-store";
 import { hashMarkdown } from "@/services/content-editing/snapshot";
 import { useContentEditReviewStore } from "@/services/content-editing/proposal-store";
 
@@ -73,8 +77,11 @@ it("跨页读全同一快照，修改末段后全文替换并重开，保留开�
     ipc
   );
   try {
-    const first = await lib.run("get_content_markdown", { contentId: 7 });
+    const first = await lib.run("get_content_markdown", { contentId: 7 }, "library", "reader");
     const { snapshotId, hash } = first;
+    const shared = await lib.run("get_content_markdown", { contentId: 7 }, "library", "editor");
+    expect(shared.snapshotId).toBe(snapshotId);
+    releaseConversationSnapshots("table-release:subagent:reader");
     expect(first.truncated).toBe(true);
     expect(first.blocks.map((block: { path: number[] }) => block.path)).toEqual([[0], [1]]);
     const read = (contentId: number, database = "library") =>
@@ -103,12 +110,21 @@ it("跨页读全同一快照，修改末段后全文替换并重开，保留开�
     const [match] = found.candidates;
     expect(markdown.slice(match.start, match.end)).toBe(texts[1]);
     const changed = markdown.replace("原来的末段", "修改后的末段");
-    const result = await lib.run("apply_content_edit_operations", {
-      target: { contentId: 7 },
-      snapshotId,
-      operations: [{ op: "replace", locator: { kind: "full-document" }, text: changed }],
-    });
+    const result = await lib.run(
+      "apply_content_edit_operations",
+      {
+        target: { contentId: 7 },
+        snapshotId,
+        operations: [{ op: "replace", locator: { kind: "full-document" }, text: changed }],
+      },
+      "library",
+      "editor"
+    );
     expect(result).toMatchObject({ action: "applied" });
+    expect(getRangeByMatchId(match.matchId)?.snapshotId).toBe(snapshotId);
+    releaseConversationSnapshots("table-release:subagent:editor");
+    expect(getRangeByMatchId(match.matchId)).toBeNull();
+    expect(await read(7)).toMatchObject({ errorCode: "SNAPSHOT_EXPIRED" });
     await lib.reopen();
     expect(await lib.current()).toMatchObject(
       [texts[0], texts[1], "修改后的末段"].map(text => ({

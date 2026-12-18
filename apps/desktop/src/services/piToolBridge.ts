@@ -15,6 +15,7 @@ import toolRegistry, { ensureToolingReady } from "@/tools";
 import type { MessageContent, ToolCallPayload } from "@/types";
 import type { PiHostToolCallResult, PiToolCallPayload, PiHostToolSpec } from "@/types/pi-session";
 import { piToolDefinitionKey } from "@/types/pi-session";
+import { releaseConversationSnapshots } from "./content-editing/snapshot-store";
 import { initPiInteractions } from "./piInteractions";
 import { on } from "@/electron";
 import type { RegisteredTool } from "@/tools/toolRegistry";
@@ -135,8 +136,10 @@ export function releasePiToolSet(id: string): void {
 
 export function unregisterPiToolSessionContext(sessionId: string): void {
   for (const call of calls.values()) if (call.sessionId === sessionId) call.controller.abort();
+  const key = sessionContexts.get(sessionId)?.conversationKey;
   sessionContexts.delete(sessionId);
   for (const [id, toolSet] of toolSets) if (toolSet.sessionId === sessionId) toolSets.delete(id);
+  if (key) releaseConversationSnapshots(key);
 }
 
 export async function preparePiToolSession(value: unknown, call: AgentMethodContext) {
@@ -312,8 +315,11 @@ export function initPiToolBridge(): Promise<void> {
       for (const [id, toolSet] of toolSets)
         if (toolSet.sessionId === value.sessionId && toolSet.generation === value.generation) {
           toolSets.delete(id);
-          if (sessionContexts.get(value.sessionId) === toolSet.context)
+          if (sessionContexts.get(value.sessionId) === toolSet.context) {
             sessionContexts.delete(value.sessionId);
+            const key = toolSet.context.conversationKey;
+            if (key) releaseConversationSnapshots(key);
+          }
         }
       forgetPiSessionContext(value.sessionId, value.generation);
     }

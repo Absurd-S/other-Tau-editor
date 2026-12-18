@@ -34,7 +34,7 @@ import { getProjectItemById } from "@/commands/project";
 import { getVideoNoteItemById } from "@/commands/video-note-item";
 import { isElectron } from "@/electron";
 import { findContentBlockPath } from "@/services/content-editing/locator";
-import { getSnapshot } from "@/services/content-editing/snapshot-store";
+import { getSnapshot, retainSnapshot } from "@/services/content-editing/snapshot-store";
 import { TOOL_PAGE_HELP, TOOL_RANGE_SCHEMA, toolExcerpt, toolTextPage } from "@tau/ai/tool-output";
 import { TAU_MARKDOWN_HELP } from "@tau/markdown";
 
@@ -74,6 +74,7 @@ const previewOperationsCore = async (payload: {
       snapshotId,
       operations,
       dryRun,
+      conversationKey: context?.conversationKey,
       databaseName: context?.databaseName,
       signal: context?.signal,
     };
@@ -520,6 +521,7 @@ export const contentEditToolsProvider: MCPProviderDefinition = {
                 toToolError("SNAPSHOT_EXPIRED", "快照失效或与当前正文不匹配，请从头重读")
               ),
             };
+          if (captured) retainSnapshot(captured, context?.conversationKey, range !== undefined);
           if (typeof args.blockId === "string") {
             const snapshot =
               captured ?? (await loadSnapshotForContent(contentId, context, true)).snapshot;
@@ -657,6 +659,7 @@ export const contentEditToolsProvider: MCPProviderDefinition = {
           });
           const snapshot =
             captured ?? (await loadSnapshotForContent(resolved.contentId, context, true)).snapshot;
+          if (captured) retainSnapshot(captured, context?.conversationKey);
           const matches = findContentRanges(snapshot, {
             queryText,
             matchMode,

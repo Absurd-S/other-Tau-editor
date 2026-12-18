@@ -11,7 +11,7 @@ import {
   getActiveEditingSessionByContentId,
 } from "./active-editor-session";
 import { createContentSnapshot } from "./snapshot";
-import { putSnapshot } from "./snapshot-store";
+import { putSnapshot, reuseEditSnapshot } from "./snapshot-store";
 import type { ContentSnapshot, ResolvedContentTarget } from "./types";
 import { bindDatabaseCommands, type CommandScope } from "@/services/command-context";
 import { getChatDatabase } from "@/services/chatDatabase";
@@ -53,7 +53,7 @@ export const resolveContentTarget = async (
 
 export const loadSnapshotForContent = async (
   contentId: number,
-  scope?: CommandScope,
+  scope?: CommandScope & { conversationKey?: string },
   forEditing = false
 ): Promise<{
   snapshot: ContentSnapshot;
@@ -64,6 +64,20 @@ export const loadSnapshotForContent = async (
     const state = await bindDatabaseCommands({ readContentEditState }, scope).readContentEditState(
       contentId
     );
+    scope?.signal?.throwIfAborted();
+    const session =
+      databaseName === getChatDatabase()
+        ? getActiveEditingSessionByContentId(contentId)
+        : undefined;
+    const selectionHash = session?.selection
+      ? createContentSnapshot(state.content, "database", contentId).hash
+      : undefined;
+    const selection =
+      session?.snapshot.hash === selectionHash ? (session?.selection ?? undefined) : undefined;
+    const reuse = () =>
+      reuseEditSnapshot(databaseName, contentId, state, selection, scope?.conversationKey);
+    const cached = reuse();
+    if (cached) return { snapshot: cached, source: "database" };
     const document = new Y.Doc({ gc: false });
     let contracts: ContentContractDictionary;
     try {
@@ -77,24 +91,20 @@ export const loadSnapshotForContent = async (
     } finally {
       document.destroy();
     }
+    scope?.signal?.throwIfAborted();
+    // 同一版本的并发读取可能在契约校验期间已完成。
+    const shared = reuse();
+    if (shared) return { snapshot: shared, source: "database" };
     const snapshot = createContentSnapshot(state.content, "database", contentId, { contracts });
     snapshot.revision = state.revision;
-    const session =
-      databaseName === getChatDatabase()
-        ? getActiveEditingSessionByContentId(contentId)
-        : undefined;
-    const selectionHash = session?.selection
-      ? createContentSnapshot(state.content, "database", contentId).hash
-      : undefined;
     snapshot.editState = {
       state: state.state,
       identity: state.identity,
       contentId,
       databaseName,
-      selection:
-        session?.snapshot.hash === selectionHash ? (session?.selection ?? undefined) : undefined,
+      selection,
     };
-    putSnapshot(snapshot);
+    putSnapshot(snapshot, scope?.conversationKey);
     return { snapshot, source: "database" };
   }
   const activeSession =
@@ -105,7 +115,7 @@ export const loadSnapshotForContent = async (
   if (content?.revision) {
     const snapshot = createContentSnapshot(content.content, "database", contentId);
     snapshot.revision = content.revision;
-    putSnapshot(snapshot);
+    putSnapshot(snapshot, scope?.conversationKey);
     return { snapshot, source: "database" };
   }
   if (activeSession) {
@@ -121,7 +131,7 @@ export const loadSnapshotForContent = async (
   }
 
   const snapshot = createContentSnapshot(content.content, "database", contentId);
-  putSnapshot(snapshot);
+  putSnapshot(snapshot, scope?.conversationKey);
   return {
     snapshot,
     source: "database",

@@ -42,6 +42,7 @@ interface HistoryEntry {
   chat: ChatMessage;
   lastUsed: number;
   idle: boolean;
+  onIdle?(): void;
   evict(): void;
 }
 
@@ -90,6 +91,7 @@ export function sweepChatHistory(limit = MAX_IDLE_CONVERSATIONS, budget = MAX_ID
     .sort((a, b) => b.lastUsed - a.lastUsed);
   const evicted: string[] = [];
   for (const entry of idle) {
+    entry.onIdle?.();
     const size = payloadBytes(entry.chat.messages);
     if (limit > 0 && size <= budget) {
       limit--;

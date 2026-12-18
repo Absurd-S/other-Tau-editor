@@ -5,12 +5,13 @@ import { getChatDatabase } from "@/services/chatDatabase";
 import { getActiveEditingSessionByContentId } from "./active-editor-session";
 import { applyEditOperations } from "./edit-engine";
 import { loadSnapshotForContent, resolveContentTarget } from "./resolver";
-import { getRangeByMatchId, getSnapshot } from "./snapshot-store";
+import { getRangeByMatchId, getSnapshot, retainSnapshot } from "./snapshot-store";
 import { compileScopedPlan, previewScopedPlan } from "./scoped-plan";
 import { hashMarkdown } from "./snapshot";
 import type { EditOperation } from "./types";
 
 interface ContentEditRequest {
+  conversationKey?: string;
   databaseName?: string;
   signal?: AbortSignal;
   target?: { contentId?: number };
@@ -80,6 +81,7 @@ export async function prepareEditRequest(
       message: "正文快照已失效，请重新读取",
     };
   }
+  if (captured) retainSnapshot(captured, params.conversationKey);
   const { snapshot, source } =
     captured && (state || params.dryRun)
       ? { snapshot: captured, source: captured.source }

@@ -2,6 +2,8 @@ import { createTestDocument } from "@tau/collaboration/src/testing/node-document
 import { expect, it } from "vitest";
 import type { Descendant } from "slate";
 import { readNodeDocument } from "@tau/collaboration";
+import { createContentSnapshot } from "../snapshot";
+import { putSnapshot, releaseConversationSnapshots, reuseEditSnapshot } from "../snapshot-store";
 import { getMarkdown } from "@/utils/markdown";
 import {
   removeActiveEditingSession,
@@ -50,5 +52,47 @@ it("协作文档还原后应使用 formatted 文本更新文章快照", async ()
   } finally {
     removeActiveEditingSession(sessionId);
     doc.destroy();
+  }
+});
+
+// 同步库合并远端写入时，本机 revision 可能不变。
+it("同版本复用要求库、协作基线、合并后状态和选区都一致", () => {
+  const owner = "main-chat:snapshot";
+  const content = [
+    { type: "paragraph", children: [{ type: "formatted", text: "正文" }] },
+  ] satisfies Descendant[];
+  const state = {
+    content,
+    revision: "local",
+    identity: { documentId: "doc", baselineId: "v1", epoch: 1 },
+    state: new Uint8Array([1, 2]),
+  };
+  const snapshot = createContentSnapshot(content, "database");
+  snapshot.revision = state.revision;
+  snapshot.editState = {
+    state: state.state,
+    identity: state.identity,
+    contentId: 1,
+    databaseName: "library",
+  };
+  putSnapshot(snapshot, owner);
+  try {
+    const lookup = (next = state) => reuseEditSnapshot("library", 1, next, undefined, owner);
+    expect(lookup(structuredClone(state))).toBe(snapshot);
+    expect(lookup({ ...state, state: new Uint8Array([1, 3]) })).toBeNull();
+    expect(lookup({ ...state, identity: { ...state.identity, epoch: 2 } })).toBeNull();
+    expect(reuseEditSnapshot("other", 1, state, undefined, owner)).toBeNull();
+    const point = { path: [0, 0], offset: 1 };
+    expect(
+      reuseEditSnapshot(
+        "library",
+        1,
+        state,
+        { anchor: point, focus: point, isCollapsed: true },
+        owner
+      )
+    ).toBeNull();
+  } finally {
+    releaseConversationSnapshots(owner);
   }
 });

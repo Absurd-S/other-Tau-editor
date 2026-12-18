@@ -274,7 +274,11 @@ export const applyContentEditProposal = async (params: ApplyProposalParams) => {
       };
     }
 
-    const scope = { databaseName: proposal.databaseName, signal: params.signal };
+    const scope = {
+      databaseName: proposal.databaseName,
+      signal: params.signal,
+      conversationKey: proposal.conversationKey,
+    };
     if (proposal.suggestions) {
       const decided = await acceptSuggestions(proposal, params);
       if (!decided.success) return decided;

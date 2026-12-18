@@ -16,6 +16,11 @@
  */
 import { produce } from "immer";
 import {
+  registerSnapshotActivity,
+  releaseConversationSnapshots,
+  snapshotMemoryUsage,
+} from "./content-editing/snapshot-store";
+import {
   cachedPayloadBytes,
   registerRuntimeHistory,
   scheduleChatHistorySweep,
@@ -215,11 +220,16 @@ class PiChatRuntime {
         this.notify(key);
       }
     });
+    registerSnapshotActivity(key => {
+      const entry = this.conversations.get(key);
+      return Boolean(entry && !this.isIdle(entry));
+    });
     registerRuntimeHistory(() =>
       [...this.conversations].map(([key, entry]) => ({
         key,
         chat: entry.chat.current,
         idle: this.isIdle(entry),
+        onIdle: () => releaseConversationSnapshots(key),
         lastUsed: entry.lastUsed,
         evict: () => {
           entry.deps.evict?.(entry.chat.current);
@@ -248,6 +258,7 @@ class PiChatRuntime {
       chatMessages,
       chatRunning,
       idleChatBytes,
+      ...snapshotMemoryUsage(),
     };
   }
   private acceptSessionContext(change: PiSessionContextChange): void {
@@ -799,6 +810,7 @@ class PiChatRuntime {
     if (!entry) return;
     this.detachSession(entry);
     this.conversations.delete(key);
+    releaseConversationSnapshots(key);
     scheduleChatHistorySweep();
   }
 

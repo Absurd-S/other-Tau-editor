@@ -6,6 +6,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { ChatMessage } from "@/types";
 import { Role } from "@/constants";
+import { parsePerfInput } from "../../../shared/perf-diagnostics";
+import { createContentSnapshot } from "../content-editing/snapshot";
+import { getSnapshot, putSnapshot } from "../content-editing/snapshot-store";
 import { piChatRuntime, type PiChatRuntimeDeps } from "../piChatRuntime";
 import { receivePiSessionContext, forgetPiSessionContext } from "../piSessionContexts";
 import { usePiInteractionStore } from "../piInteractions";
@@ -91,6 +94,30 @@ describe("runtime 条目回收", () => {
     ]);
     forgetPiSessionContext("native-switching", "switch-process");
   });
+  it("关面板后后台运行与收尾保留正文，收尾完成后释放快照并保留聊天历史", async () => {
+    const key = open("background-read");
+    const sessionId = "snapshot-session";
+    const release = piChatRuntime.retain(key);
+    const sample = () =>
+      parsePerfInput({ kind: "heap", t: 1, values: piChatRuntime.memoryUsage() })?.values;
+    const snapshot = createContentSnapshot([], "database");
+    putSnapshot(snapshot, key);
+    piChatRuntime.bindSession(key, sessionId);
+    const send = mocks.listeners.get(sessionId);
+    if (!send) throw new Error("后台运行未绑定会话");
+    send({ type: "agent_start" } as AgentSessionEvent);
+    release();
+    await Promise.resolve();
+    expect(getSnapshot(snapshot.id)).toBe(snapshot);
+    expect(sample()).toMatchObject({ snapshotCount: 1 });
+    send({ type: "agent_settled" } as AgentSessionEvent);
+    await Promise.resolve();
+    expect(getSnapshot(snapshot.id)).toBe(snapshot);
+    await vi.waitFor(() => expect(getSnapshot(snapshot.id)).toBeNull());
+    expect(piChatRuntime.findByKey(key)?.chatId).toBe("background-read");
+    expect(sample()).toMatchObject({ snapshotCount: 0, snapshotBytes: 0, snapshotStateBytes: 0 });
+  });
+
   it("空闲条目超过上限按最近使用淘汰", () => {
     vi.useFakeTimers();
     const containers = ["a", "b", "c"].map((id, index) => {
@@ -168,6 +195,11 @@ describe("runtime 条目回收", () => {
         },
       },
     });
+
+    const pending = createContentSnapshot([], "database");
+    putSnapshot(pending, waiting);
+    piChatRuntime.sweepIdle();
+    expect(getSnapshot(pending.id)).toBe(pending);
 
     const queued = open("queued");
     piChatRuntime.enqueueMessage(queued, [{ type: "text", text: "待发送" }]);
