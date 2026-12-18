@@ -17,6 +17,7 @@ import {
   deleteDiaryTagSetting,
   getAllDiarySegmentsFlat,
   getAllDiaryTagSettings,
+  renameDiaryTagSetting,
   updateDiarySegment,
   upsertDiaryTagSetting,
 } from "@/commands/diary";
@@ -29,6 +30,7 @@ import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { getContentLength } from "@/utils/helper";
 import {
   nextTagColor,
+  normalizeTagName,
   sortMoments,
   toMoment,
   toTags,
@@ -37,6 +39,24 @@ import {
 } from "./model";
 
 const SNAPSHOT_KEY = ["diary", "snapshot"] as const;
+
+export type DiaryTagEvent =
+  | { kind: "rename"; from: string; to: string }
+  | { kind: "clear"; name: string };
+
+const tagEventListeners = new Set<(event: DiaryTagEvent) => void>();
+
+/** 订阅同窗标签改名 / 清理事件，供 Composer 等持有本地已选标签草稿的组件即时同步 */
+export function subscribeDiaryTagEvents(listener: (event: DiaryTagEvent) => void): () => void {
+  tagEventListeners.add(listener);
+  return () => {
+    tagEventListeners.delete(listener);
+  };
+}
+
+function emitDiaryTagEvent(event: DiaryTagEvent) {
+  for (const listener of tagEventListeners) listener(event);
+}
 
 const hasBridge = typeof window !== "undefined" && Boolean(window.electron);
 if (hasBridge) {
@@ -170,6 +190,44 @@ function createMutations(client: QueryClient) {
       await upsertDiaryTagSetting({ name, color, sort });
     },
 
+    /** 重命名标签：主进程事务级联改写所有条目上的标签，同名时合并并沿用目标标签颜色 */
+    async renameTag(name: string, newName: string) {
+      const target = normalizeTagName(newName);
+      if (!target || target === name) return { merged: false, affectedSegments: 0 };
+      const prev = current();
+      const targetInLibrary = Boolean(prev?.tags.some(t => t.name === target));
+      const sourceTag = prev?.tags.find(t => t.name === name);
+      const nextSort = (prev?.tags.reduce((max, t) => Math.max(max, t.sort), -1) ?? -1) + 1;
+
+      patch(client, s => {
+        const moments = s.moments.map(m =>
+          m.tags.includes(name)
+            ? { ...m, tags: [...new Set(m.tags.map(t => (t === name ? target : t)))] }
+            : m
+        );
+        let tags: DiaryTag[];
+        if (targetInLibrary) {
+          tags = s.tags.filter(t => t.name !== name);
+        } else if (sourceTag) {
+          tags = s.tags.map(t => (t.name === name ? { ...t, name: target } : t));
+        } else {
+          tags = [...s.tags, { name: target, color: "gray", sort: nextSort }];
+        }
+        return { moments, tags };
+      });
+
+      emitDiaryTagEvent({ kind: "rename", from: name, to: target });
+
+      try {
+        return await renameDiaryTagSetting({ name, newName: target });
+      } catch (error) {
+        if (prev) client.setQueryData(SNAPSHOT_KEY, prev);
+        // 仅非合并改名直接反向回滚名称，避免合并失败时误把目标原标签名改回源名
+        if (!targetInLibrary) emitDiaryTagEvent({ kind: "rename", from: target, to: name });
+        throw error;
+      }
+    },
+
     /** 清理标签：主进程事务级联摘除所有条目上的该标签 */
     async clearTag(name: string) {
       patch(client, s => ({
@@ -178,6 +236,7 @@ function createMutations(client: QueryClient) {
           m.tags.includes(name) ? { ...m, tags: m.tags.filter(t => t !== name) } : m
         ),
       }));
+      emitDiaryTagEvent({ kind: "clear", name });
       await deleteDiaryTagSetting(name);
     },
   };

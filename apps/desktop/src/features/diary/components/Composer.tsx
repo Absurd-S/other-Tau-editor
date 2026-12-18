@@ -35,6 +35,7 @@ import { ErrorBoundary, IconButton, Tag, cn, type TagColor } from "@tau/ui";
 import { getContentKit } from "@/services/editorKit";
 import { getContentLength, isContentEmpty } from "@/utils/helper";
 import { extractInlineTags, hashQueryAt, type DiaryTag } from "../model";
+import { subscribeDiaryTagEvents } from "../queries";
 import { TagPicker } from "./TagPicker";
 import { TagDot } from "./bits";
 import { DIARY_ROW_GRID } from "./layout";
@@ -50,6 +51,7 @@ interface ComposerProps {
   /** 标签频道：预置进已选标签（输入条里看得见、可删，不再另起提示） */
   scopeTag: string | null;
   onSubmit: (input: { content: Descendant[]; tags: string[] }) => Promise<unknown>;
+  onRenameTag: (name: string, nextName: string) => Promise<void>;
   onRecolor: (name: string, color: TagColor) => void;
   onClearTag: (name: string) => void;
   /** 输入条上方的一行（那年今日预告） */
@@ -97,7 +99,7 @@ function hashTargetAt(editor: SlateEditor | undefined): HashTarget | null {
 }
 
 export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer(
-  { now, tags, counts, scopeTag, onSubmit, onRecolor, onClearTag, above },
+  { now, tags, counts, scopeTag, onSubmit, onRenameTag, onRecolor, onClearTag, above },
   ref
 ) {
   const { t, locale } = useDiaryI18n();
@@ -107,6 +109,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [editorRevision, setEditorRevision] = useState(0);
   const restoreFocusRef = useRef(false);
   const [chosen, setChosen] = useState<string[]>(scopeTag ? [scopeTag] : []);
+  const prevScopeTagRef = useRef<string | null>(scopeTag);
+  const renamedScopeTargetRef = useRef<string | null>(null);
   const [hash, setHash] = useState<HashTarget | null>(null);
   const [suggestIndex, setSuggestIndex] = useState(0);
   const [suggestClosed, setSuggestClosed] = useState(false);
@@ -115,10 +119,46 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   useImperativeHandle(ref, () => ({ focus: () => editorRef.current?.focus() }), []);
 
-  // 切换频道：预置标签跟着换（不清正文）
+  // 切换频道：预置标签跟着换（不清正文）；若仅因当前频道标签改名而变化，保留用户额外选中的标签
   useEffect(() => {
+    const prev = prevScopeTagRef.current;
+    prevScopeTagRef.current = scopeTag;
+    if (prev === scopeTag) return;
+    if (renamedScopeTargetRef.current && renamedScopeTargetRef.current === scopeTag) {
+      renamedScopeTargetRef.current = null;
+      if (prev && scopeTag) {
+        setChosen(list =>
+          list.includes(prev)
+            ? [...new Set(list.map(item => (item === prev ? scopeTag : item)))]
+            : list
+        );
+      }
+      return;
+    }
     setChosen(scopeTag ? [scopeTag] : []);
   }, [scopeTag]);
+
+  // 监听侧栏 / 条目 / 输入条任意入口触发的标签改名与清理，防止草稿残留旧名并在发布时复活
+  useEffect(
+    () =>
+      subscribeDiaryTagEvents(event => {
+        if (event.kind === "rename") {
+          if (prevScopeTagRef.current === event.from) {
+            renamedScopeTargetRef.current = event.to;
+          }
+          setChosen(prev =>
+            prev.includes(event.from)
+              ? [...new Set(prev.map(item => (item === event.from ? event.to : item)))]
+              : prev
+          );
+        } else {
+          setChosen(prev =>
+            prev.includes(event.name) ? prev.filter(item => item !== event.name) : prev
+          );
+        }
+      }),
+    []
+  );
 
   const suggestions = useMemo(() => {
     if (!hash || suggestClosed) return [];
@@ -352,6 +392,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 onChange={setChosen}
                 tags={tags}
                 counts={counts}
+                onRename={onRenameTag}
                 onRecolor={onRecolor}
                 onClear={onClearTag}
                 trigger={

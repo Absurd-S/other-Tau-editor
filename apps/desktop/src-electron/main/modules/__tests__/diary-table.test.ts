@@ -391,6 +391,88 @@ describe("DiaryTable", () => {
     expect(JSON.parse(rows[1].tags)).toEqual([]);
   });
 
+  it("重命名标签保留原色与排序，并事务级联改写全部片段标签", () => {
+    DiaryTable.upsertDiaryTagSetting(db, { name: "周记", color: "green", sort: 2 });
+    const entry = DiaryTable.createDiaryEntry(db, {
+      type: "daily",
+      date: "2026-09-14",
+      weather: null,
+      mood: null,
+      tags: "[]",
+      segments: [paragraph("a"), paragraph("b")],
+    });
+    DiaryTable.updateDiarySegment(db, { segmentId: entry.segments[0].id, tags: ["周记", "日常"] });
+    DiaryTable.updateDiarySegment(db, { segmentId: entry.segments[1].id, tags: ["阅读"] });
+
+    const res = DiaryTable.renameDiaryTagSetting(db, { name: "周记", newName: " #每周复盘 " });
+
+    expect(res).toEqual({ merged: false, affectedSegments: 1 });
+    expect(DiaryTable.getAllDiaryTagSettings(db)).toEqual([
+      expect.objectContaining({ name: "每周复盘", color: "green", sort: 2 }),
+    ]);
+    const rows = db.prepare(`SELECT tags FROM diary_segments ORDER BY id`).all() as Array<{
+      tags: string;
+    }>;
+    expect(JSON.parse(rows[0].tags)).toEqual(["每周复盘", "日常"]);
+    expect(JSON.parse(rows[1].tags)).toEqual(["阅读"]);
+  });
+
+  it("重命名为已存在标签时合并并沿用目标配色，同片段重复标签去重保序", () => {
+    DiaryTable.upsertDiaryTagSetting(db, { name: "日常", color: "orange", sort: 0 });
+    DiaryTable.upsertDiaryTagSetting(db, { name: "碎碎念", color: "purple", sort: 3 });
+    const entry = DiaryTable.createDiaryEntry(db, {
+      type: "daily",
+      date: "2026-09-15",
+      weather: null,
+      mood: null,
+      tags: "[]",
+      segments: [paragraph("同时带两个"), paragraph("只带旧标签")],
+    });
+    DiaryTable.updateDiarySegment(db, {
+      segmentId: entry.segments[0].id,
+      tags: ["日常", "碎碎念", "阅读"],
+    });
+    DiaryTable.updateDiarySegment(db, { segmentId: entry.segments[1].id, tags: ["碎碎念"] });
+
+    const res = DiaryTable.renameDiaryTagSetting(db, { name: "碎碎念", newName: "日常" });
+
+    expect(res).toEqual({ merged: true, affectedSegments: 2 });
+    expect(DiaryTable.getAllDiaryTagSettings(db)).toEqual([
+      expect.objectContaining({ name: "日常", color: "orange", sort: 0 }),
+    ]);
+    const rows = db.prepare(`SELECT tags FROM diary_segments ORDER BY id`).all() as Array<{
+      tags: string;
+    }>;
+    expect(JSON.parse(rows[0].tags)).toEqual(["日常", "阅读"]);
+    expect(JSON.parse(rows[1].tags)).toEqual(["日常"]);
+  });
+
+  it("重命名仅存在于片段上的孤儿标签会补录标签库，空名拒绝且不改库", () => {
+    const entry = DiaryTable.createDiaryEntry(db, {
+      type: "daily",
+      date: "2026-09-16",
+      weather: null,
+      mood: null,
+      tags: "[]",
+      segments: [paragraph("孤儿标签")],
+    });
+    DiaryTable.updateDiarySegment(db, { segmentId: entry.segments[0].id, tags: ["旧孤儿"] });
+
+    expect(() =>
+      DiaryTable.renameDiaryTagSetting(db, { name: "旧孤儿", newName: "  #  " })
+    ).toThrow();
+
+    const res = DiaryTable.renameDiaryTagSetting(db, { name: "旧孤儿", newName: "新整理" });
+    expect(res).toEqual({ merged: false, affectedSegments: 1 });
+    expect(DiaryTable.getAllDiaryTagSettings(db)).toEqual([
+      expect.objectContaining({ name: "新整理", color: "gray", sort: 0 }),
+    ]);
+    const row = db
+      .prepare(`SELECT tags FROM diary_segments WHERE id = ?`)
+      .get(entry.segments[0].id) as { tags: string };
+    expect(JSON.parse(row.tags)).toEqual(["新整理"]);
+  });
+
   it("create-diary-moment 当天无 entry 时建 entry，再次发布复用同一 entry 并写段级标签", () => {
     const first = DiaryTable.createDiaryMoment(db, {
       date: "2026-09-25",

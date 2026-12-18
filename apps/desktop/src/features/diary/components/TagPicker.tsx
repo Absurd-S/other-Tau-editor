@@ -1,23 +1,22 @@
 /**
- * 标签选择器（Popover）：搜索 / 多选 / 新建 + 单个标签的改色与清理（二级视图）。
+ * 标签选择器（Popover）：搜索 / 多选 / 新建 + 单个标签的重命名、改色与清理（二级视图）。
  * 列表按使用次数排序（rankTags）；键盘 ↑↓ 选择、↵ 切换或创建、输入为空时 ⌫ 摘掉最后一个。
- * 条目上的标签编辑与输入条的「# 标签」按钮共用本件。
+ * 条目上的标签编辑与输入条的「# 标签」按钮共用本件；TagManagePanel 同时复用于侧栏日记标签浮层。
  */
 
 import { useDiaryI18n } from "../i18n";
-import { useMemo, useState, type ReactElement } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import { Check, ChevronLeft, Eraser, Hash, MoreHorizontal, Plus } from "lucide-react";
 import {
   ConfirmDialog,
   IconButton,
   Popover,
-  Tag,
   TAG_COLORS,
   cn,
   type PopoverProps,
   type TagColor,
 } from "@tau/ui";
-import { type DiaryTag } from "../model";
+import { normalizeTagName, type DiaryTag } from "../model";
 import { TagDot } from "./bits";
 
 export interface TagPickerProps {
@@ -27,12 +26,18 @@ export interface TagPickerProps {
   /** 已按使用次数排好的标签（rankTags） */
   tags: DiaryTag[];
   counts: Map<string, number>;
+  onRename: (name: string, nextName: string) => Promise<void> | void;
   onRecolor: (name: string, color: TagColor) => void;
   onClear: (name: string) => void;
   placement?: PopoverProps["placement"];
 }
 
-export function TagPicker({ trigger, placement = "bottom-start", ...rest }: TagPickerProps) {
+export function TagPicker({
+  trigger,
+  placement = "bottom-start",
+  onClear,
+  ...rest
+}: TagPickerProps) {
   const [open, setOpen] = useState(false);
   return (
     <Popover
@@ -41,9 +46,17 @@ export function TagPicker({ trigger, placement = "bottom-start", ...rest }: TagP
       onOpenChange={setOpen}
       placement={placement}
       arrow={false}
-      className="w-[264px]"
+      className="w-[268px]"
     >
-      {open && <TagPickerPanel {...rest} />}
+      {open && (
+        <TagPickerPanel
+          {...rest}
+          onClear={name => {
+            setOpen(false);
+            onClear(name);
+          }}
+        />
+      )}
     </Popover>
   );
 }
@@ -53,6 +66,7 @@ function TagPickerPanel({
   onChange,
   tags,
   counts,
+  onRename,
   onRecolor,
   onClear,
 }: Omit<TagPickerProps, "trigger" | "placement">) {
@@ -60,6 +74,8 @@ function TagPickerPanel({
   const [query, setQuery] = useState("");
   const [highlight, setHighlight] = useState(0);
   const [managing, setManaging] = useState<string | null>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const wasManagingRef = useRef(false);
 
   const q = query.trim();
   const list = useMemo(
@@ -78,12 +94,35 @@ function TagPickerPanel({
   };
 
   const managed = managing ? tags.find(t => t.name === managing) : null;
+
+  // 从二级管理页返回列表时把焦点还给搜索框，保证键盘 ↑↓ / Esc 连续可用
+  useEffect(() => {
+    if (managed) {
+      wasManagingRef.current = true;
+    } else if (wasManagingRef.current) {
+      wasManagingRef.current = false;
+      searchInputRef.current?.focus({ preventScroll: true });
+    }
+  }, [managed]);
+
   if (managed)
     return (
       <TagManagePanel
         tag={managed}
         count={counts.get(managed.name) ?? 0}
+        tags={tags}
+        counts={counts}
         onBack={() => setManaging(null)}
+        onRename={async (from, to) => {
+          const target = normalizeTagName(to);
+          setManaging(target);
+          try {
+            await onRename(from, target);
+          } catch (error) {
+            setManaging(from);
+            throw error;
+          }
+        }}
         onRecolor={color => onRecolor(managed.name, color)}
         onClear={() => onClear(managed.name)}
       />
@@ -94,6 +133,7 @@ function TagPickerPanel({
       <label className="bg-hover rounded-tau-sm mb-1.5 flex h-8 items-center gap-2 px-2.5">
         <Hash className="text-ink-3 size-[14px] shrink-0" strokeWidth={1.75} />
         <input
+          ref={searchInputRef}
           data-autofocus
           value={query}
           placeholder={t("tag.search")}
@@ -186,36 +226,161 @@ function TagPickerPanel({
   );
 }
 
-function TagManagePanel({
-  tag,
-  count,
-  onBack,
-  onRecolor,
-  onClear,
-}: {
+export interface TagManagePanelProps {
   tag: DiaryTag;
   count: number;
-  onBack: () => void;
+  tags: DiaryTag[];
+  counts: Map<string, number>;
+  /** 传入时在左上角显示返回按钮（TagPicker 二级页使用；侧栏独立浮层省略） */
+  onBack?: () => void;
+  onRename: (name: string, nextName: string) => Promise<void> | void;
   onRecolor: (color: TagColor) => void;
   onClear: () => void;
-}) {
+}
+
+/** 轻量标签编辑面板（原位改名 / 撞名合并提示 / 七色圆点 / 清理），侧栏与 TagPicker 共用 */
+export function TagManagePanel({
+  tag,
+  count,
+  tags,
+  counts,
+  onBack,
+  onRename,
+  onRecolor,
+  onClear,
+}: TagManagePanelProps) {
   const { t, locale } = useDiaryI18n();
+  const [draft, setDraft] = useState(tag.name);
+  const [saving, setSaving] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setDraft(tag.name);
+  }, [tag.name]);
+
+  useEffect(() => {
+    const input = inputRef.current;
+    if (!input) return;
+    input.focus({ preventScroll: true });
+    input.select();
+  }, [tag.name]);
+
+  const normalized = normalizeTagName(draft);
+  const dirty = draft !== tag.name;
+  const empty = dirty && !normalized;
+  const existing =
+    normalized && normalized !== tag.name ? tags.find(item => item.name === normalized) : null;
+  const existingCount = existing ? (counts.get(existing.name) ?? 0) : 0;
+  const merging = Boolean(existing);
+  const canSubmit = Boolean(normalized && normalized !== tag.name) && !saving;
+
+  const submit = async () => {
+    if (!canSubmit) return;
+    setSaving(true);
+    try {
+      await onRename(tag.name, normalized);
+    } catch {
+      // 调用方已弹出错误提示，保留输入内容以便用户重试
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
-    <div className="p-2">
-      <div className="mb-2.5 flex items-center gap-2">
-        <IconButton title={t("back")} className="size-6 rounded-[7px]" onClick={onBack}>
-          <ChevronLeft className="size-[14px]" strokeWidth={1.75} />
-        </IconButton>
-        <Tag color={tag.color}>{tag.name}</Tag>
-        <span className="text-tau-sm text-ink-3 ml-auto">
+    <div className="p-2.5">
+      <div className="mb-2.5 flex items-center gap-1.5">
+        {onBack && (
+          <IconButton title={t("back")} className="size-6 rounded-[7px]" onClick={onBack}>
+            <ChevronLeft className="size-[14px]" strokeWidth={1.75} />
+          </IconButton>
+        )}
+        <span className="text-tau-meta text-ink-2 font-medium">{t("tag.manage")}</span>
+        <span className="text-tau-sm text-ink-3 ml-auto tabular-nums">
           {t("summary.count", { count, amount: count.toLocaleString(locale) })}
         </span>
       </div>
+
+      <div
+        className={cn(
+          "bg-surface flex h-[34px] items-center gap-2 rounded-[9px] border pr-1.5 pl-2.5 transition-[border-color,box-shadow] duration-[150ms]",
+          empty
+            ? "border-danger"
+            : merging
+              ? "border-warn focus-within:shadow-[var(--tau-focus-ring)]"
+              : "border-line-1 focus-within:border-accent focus-within:shadow-[var(--tau-focus-ring)]"
+        )}
+      >
+        <TagDot color={tag.color} />
+        <input
+          ref={inputRef}
+          data-autofocus
+          value={draft}
+          disabled={saving}
+          aria-label={t("tag.nameLabel")}
+          placeholder={t("tag.namePlaceholder")}
+          onChange={e => setDraft(e.target.value)}
+          onKeyDown={e => {
+            if (e.nativeEvent.isComposing) return;
+            if (e.key === "Enter") {
+              e.preventDefault();
+              void submit();
+            } else if (e.key === "Escape") {
+              if (draft !== tag.name) {
+                e.preventDefault();
+                e.stopPropagation();
+                setDraft(tag.name);
+              } else if (onBack) {
+                e.preventDefault();
+                e.stopPropagation();
+                onBack();
+              }
+            }
+          }}
+          className="text-tau-body text-ink-1 placeholder:text-ink-3 min-w-0 flex-1 bg-transparent font-medium outline-none"
+        />
+        {canSubmit && (
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => void submit()}
+            className={cn(
+              "text-tau-sm text-ink-inverse h-[22px] shrink-0 cursor-pointer rounded-[6px] px-2 font-medium transition-colors disabled:opacity-40",
+              merging ? "bg-warn hover:brightness-95" : "bg-accent hover:bg-accent-hover"
+            )}
+          >
+            {t(merging ? "tag.merge" : "tag.save")}
+          </button>
+        )}
+      </div>
+
+      {empty ? (
+        <p className="bg-danger-soft text-danger text-tau-sm mt-2 rounded-[8px] px-2.5 py-1.5 leading-[1.45]">
+          {t("tag.nameEmpty")}
+        </p>
+      ) : merging ? (
+        <p className="bg-warn-soft text-ink-1 text-tau-sm mt-2 rounded-[8px] px-2.5 py-1.5 leading-[1.45]">
+          {t("tag.mergeHint", {
+            name: normalized,
+            count: existingCount,
+            amount: existingCount.toLocaleString(locale),
+          })}
+        </p>
+      ) : canSubmit ? (
+        <p className="text-tau-sm text-ink-3 mt-1.5 px-0.5">
+          {count > 0
+            ? t("tag.renameHint", { count, amount: count.toLocaleString(locale) })
+            : t("tag.renameHintEmpty")}
+        </p>
+      ) : null}
+
+      <div className="text-tau-tiny text-ink-3 mt-3 mb-1.5 px-0.5">{t("tag.colors")}</div>
       <ColorRow value={tag.color} onChange={onRecolor} />
+
+      <div className="bg-line-2 my-2.5 h-px" />
       <button
         type="button"
         onClick={onClear}
-        className="text-tau-body text-danger hover:bg-danger-soft mt-2.5 flex h-8 w-full items-center gap-2 rounded-[8px] px-2"
+        className="text-tau-body text-danger hover:bg-danger-soft flex h-8 w-full cursor-pointer items-center gap-2 rounded-[8px] px-2"
       >
         <Eraser className="size-[14px]" strokeWidth={1.75} />
         {t("tag.clearMenu")}

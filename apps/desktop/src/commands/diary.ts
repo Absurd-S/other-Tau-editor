@@ -214,6 +214,13 @@ export const upsertDiaryTagSetting = async (setting: {
   return deserializeDiaryTagSetting(result);
 };
 
+export const renameDiaryTagSetting = async (params: {
+  name: string;
+  newName: string;
+}): Promise<{ merged: boolean; affectedSegments: number }> => {
+  return invoke("rename-diary-tag-setting", params);
+};
+
 export const deleteDiaryTagSetting = async (name: string): Promise<number> => {
   return invoke("delete-diary-tag-setting", name);
 };

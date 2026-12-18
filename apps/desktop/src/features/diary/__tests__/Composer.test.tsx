@@ -79,6 +79,7 @@ function renderComposer(
           counts={new Map()}
           scopeTag="读书/原始标签"
           onSubmit={onSubmit}
+          onRenameTag={vi.fn().mockResolvedValue(undefined)}
           onRecolor={vi.fn()}
           onClearTag={vi.fn()}
           {...props}

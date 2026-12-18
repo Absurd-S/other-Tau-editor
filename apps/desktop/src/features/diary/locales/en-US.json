@@ -46,7 +46,16 @@
   "tag.all": "Click again to show all",
   "tag.only": "Show only “{{name}}”",
   "tag.search": "Search or create a tag…",
-  "tag.manage": "Color and cleanup",
+  "tag.manage": "Edit tag",
+  "tag.nameLabel": "Tag name",
+  "tag.namePlaceholder": "Tag name…",
+  "tag.save": "Save",
+  "tag.merge": "Merge",
+  "tag.nameEmpty": "Tag name cannot be empty",
+  "tag.renameHintEmpty": "Press Enter to save",
+  "tag.renamed": "Renamed “{{from}}” to “{{to}}”",
+  "tag.merged": "Merged “{{from}}” into “{{to}}”",
+  "tag.renameFailed": "Could not rename tag",
   "tag.create": "Create “{{name}}”",
   "tag.empty": "No tags yet. Enter a name to create one.",
   "tag.selectKey": "↑↓ Select",
@@ -94,5 +103,9 @@
   "otd.yearAgo_one": "{{amount}} year ago",
   "otd.yearAgo_other": "{{amount}} years ago",
   "tag.clearImpact_one": "This tag will be removed from {{amount}} entry.",
-  "tag.clearImpact_other": "This tag will be removed from {{amount}} entries."
+  "tag.clearImpact_other": "This tag will be removed from {{amount}} entries.",
+  "tag.renameHint_one": "Press Enter to save and update {{amount}} entry",
+  "tag.renameHint_other": "Press Enter to save and update {{amount}} entries",
+  "tag.mergeHint_one": "“{{name}}” already exists ({{amount}} entry). Confirm to merge and keep its color.",
+  "tag.mergeHint_other": "“{{name}}” already exists ({{amount}} entries). Confirm to merge and keep its color."
 }

@@ -257,6 +257,7 @@ export default class DiaryTable {
       "get-diary-moment": snapshotQueryCommand(this.getDiaryMoment.bind(this)),
       "get-all-diary-tag-settings": singleQueryCommand(this.getAllDiaryTagSettings.bind(this)),
       "upsert-diary-tag-setting": write(this.upsertDiaryTagSetting),
+      "rename-diary-tag-setting": write(this.renameDiaryTagSetting),
       "delete-diary-tag-setting": write(this.deleteDiaryTagSetting),
     };
   }
@@ -1076,6 +1077,92 @@ export default class DiaryTable {
       createTime: row.create_time,
       updateTime: row.update_time,
     };
+  }
+
+  static renameDiaryTagSetting(
+    db: Database.Database,
+    params: { name: string; newName: string }
+  ): { merged: boolean; affectedSegments: number } {
+    // 旧名按库中存储值精确匹配（与 deleteDiaryTagSetting 同口径），仅对用户输入的新名做归一化
+    const from = params.name;
+    const to = params.newName.trim().replace(/^#+/, "").trim();
+    if (!from.trim() || !to) {
+      throw new Error("Diary tag name cannot be empty");
+    }
+    if (from === to) {
+      return { merged: false, affectedSegments: 0 };
+    }
+
+    const renameTag = db.transaction(() => {
+      const now = Date.now();
+      const source = db
+        .prepare(`SELECT name, color, sort, create_time FROM diary_tag_settings WHERE name = ?`)
+        .get(from) as
+        | { name: string; color: string; sort: number; create_time: number }
+        | undefined;
+      const target = db.prepare(`SELECT name FROM diary_tag_settings WHERE name = ?`).get(to) as
+        | { name: string }
+        | undefined;
+
+      // 逐行解析 JSON 改写段级标签：避免模糊 SQL 误伤特殊字符，同名合并时去重保序
+      const rows = db.prepare(`SELECT id, tags FROM diary_segments`).all() as Array<{
+        id: number;
+        tags: string | null;
+      }>;
+      let affectedSegments = 0;
+      let hadTargetOnSegment = false;
+      for (const row of rows) {
+        let tags: string[];
+        try {
+          tags = JSON.parse(row.tags ?? "[]");
+        } catch (error) {
+          reportStoredJsonFailure("diary_segments.tags", error, row.id);
+          continue;
+        }
+        if (tags.includes(to)) hadTargetOnSegment = true;
+        if (!tags.includes(from)) continue;
+        const next: string[] = [];
+        for (const tag of tags) {
+          const mapped = tag === from ? to : tag;
+          if (!next.includes(mapped)) next.push(mapped);
+        }
+        db.prepare(`UPDATE diary_segments SET tags = ? WHERE id = ?`).run(
+          JSON.stringify(next),
+          row.id
+        );
+        affectedSegments++;
+      }
+
+      const merged = Boolean(target || hadTargetOnSegment);
+
+      // 自然主键 name 变更采用 DELETE + INSERT，便于增量复制按旧键删除 / 新键写入清晰收敛
+      if (target) {
+        if (source) {
+          db.prepare(`DELETE FROM diary_tag_settings WHERE name = ?`).run(from);
+        }
+      } else if (source) {
+        db.prepare(`DELETE FROM diary_tag_settings WHERE name = ?`).run(from);
+        db.prepare(
+          `INSERT INTO diary_tag_settings (name, color, sort, create_time, update_time)
+           VALUES (?, ?, ?, ?, ?)`
+        ).run(to, source.color, source.sort, source.create_time, now);
+      } else if (affectedSegments > 0) {
+        const nextSort =
+          (
+            db
+              .prepare(`SELECT COALESCE(MAX(sort), -1) + 1 AS next FROM diary_tag_settings`)
+              .get() as { next: number } | undefined
+          )?.next ?? 0;
+        db.prepare(
+          `INSERT INTO diary_tag_settings (name, color, sort, create_time, update_time)
+           VALUES (?, ?, ?, ?, ?)`
+        ).run(to, "gray", nextSort, now, now);
+      }
+
+      return { merged, affectedSegments };
+    });
+
+    return renameTag();
   }
 
   static deleteDiaryTagSetting(db: Database.Database, name: string): number {

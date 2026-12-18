@@ -1,0 +1,2998 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="paper" data-mode="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>日记标签支持重命名 · 交互设计稿</title>
+<style>
+  /* ===== @tau/themes · paper (light / dark) 权威 token ===== */
+  :root,
+  [data-theme="paper"][data-mode="light"] {
+    color-scheme: light;
+    --tau-bg-page: #f3eee2;
+    --tau-bg-surface: #fffdf9;
+    --tau-bg-surface-hover: #f6f3ef;
+    --tau-bg-track: #e0d6c3;
+    --tau-bg-hover: rgba(67, 57, 44, 0.05);
+    --tau-bg-press: rgba(67, 57, 44, 0.09);
+    --tau-bg-selected: rgba(217, 119, 87, 0.12);
+    --tau-ink-1: #43392c;
+    --tau-ink-2: #6a5c49;
+    --tau-ink-3: #a89a85;
+    --tau-ink-inverse: #fff8ef;
+    --tau-line-1: #e9e1d2;
+    --tau-line-2: rgba(233, 225, 210, 0.55);
+    --tau-accent: hsl(22 58% 42%);
+    --tau-accent-hover: hsl(22 58% 35%);
+    --tau-accent-soft: hsla(22, 58%, 42%, 0.12);
+    --tau-accent-text: #a05236;
+    --tau-focus-ring: 0 0 0 3px rgba(217, 119, 87, 0.28);
+    --tau-ok: #61795f;
+    --tau-ok-soft: #e5ede2;
+    --tau-warn: #a38c4d;
+    --tau-warn-soft: #f6efd6;
+    --tau-danger: #b0564d;
+    --tau-danger-soft: #f6e3e0;
+    --tau-info: #5c7d99;
+    --tau-info-soft: #e2ebf3;
+    --tau-tag-3: #8a7aa6;
+    --tau-tag-3-soft: #ebe6f3;
+    --tau-overlay: rgba(67, 57, 44, 0.35);
+    --tau-shadow-card: 0 1px 2px rgba(120, 100, 70, 0.05), 0 10px 24px -14px rgba(120, 100, 70, 0.18);
+    --tau-shadow-lift: 0 1px 2px rgba(120, 100, 70, 0.06), 0 6px 16px -10px rgba(120, 100, 70, 0.22);
+    --tau-shadow-float: 0 16px 40px -12px rgba(120, 100, 70, 0.4);
+    --tau-scroll-thumb: rgba(106, 92, 73, 0.22);
+    --tau-scroll-thumb-hover: rgba(106, 92, 73, 0.36);
+  }
+
+  [data-theme="paper"][data-mode="dark"] {
+    color-scheme: dark;
+    --tau-bg-page: #221d16;
+    --tau-bg-surface: #2e2820;
+    --tau-bg-surface-hover: #39332b;
+    --tau-bg-track: #463d31;
+    --tau-bg-hover: rgba(236, 226, 208, 0.06);
+    --tau-bg-press: rgba(236, 226, 208, 0.11);
+    --tau-bg-selected: hsla(22, 62%, 65%, 0.2);
+    --tau-ink-1: #ece2d0;
+    --tau-ink-2: #a89a85;
+    --tau-ink-3: #857768;
+    --tau-ink-inverse: #241a10;
+    --tau-line-1: #3a3227;
+    --tau-line-2: rgba(58, 50, 39, 0.55);
+    --tau-accent: hsl(22 62% 65%);
+    --tau-accent-hover: hsl(22 62% 72%);
+    --tau-accent-soft: hsla(22, 62%, 65%, 0.16);
+    --tau-accent-text: hsl(22 66% 70%);
+    --tau-focus-ring: 0 0 0 3px hsla(22, 62%, 65%, 0.4);
+    --tau-ok: #8cab87;
+    --tau-ok-soft: #243023;
+    --tau-warn: #c4a458;
+    --tau-warn-soft: #302917;
+    --tau-danger: #d97e66;
+    --tau-danger-soft: #34201a;
+    --tau-info: #83aecf;
+    --tau-info-soft: #1e2a35;
+    --tau-tag-3: #a596c8;
+    --tau-tag-3-soft: #292335;
+    --tau-overlay: rgba(10, 8, 5, 0.55);
+    --tau-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.24), 0 10px 24px -14px rgba(0, 0, 0, 0.5);
+    --tau-shadow-lift: 0 1px 2px rgba(0, 0, 0, 0.26), 0 6px 16px -10px rgba(0, 0, 0, 0.52);
+    --tau-shadow-float: 0 16px 40px -12px rgba(0, 0, 0, 0.65);
+    --tau-scroll-thumb: rgba(236, 226, 208, 0.18);
+    --tau-scroll-thumb-hover: rgba(236, 226, 208, 0.32);
+  }
+
+  :root {
+    --tau-radius-sm: 8px;
+    --tau-radius-md: 12px;
+    --tau-radius-lg: 16px;
+    --tau-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+    --tau-font: -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei", sans-serif;
+    --tau-font-mono: ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background: var(--tau-bg-page);
+    color: var(--tau-ink-1);
+    font: 13px/1.6 var(--tau-font);
+    -webkit-font-smoothing: antialiased;
+    transition: background 180ms ease, color 180ms ease;
+  }
+
+  button, input { font-family: inherit; color: inherit; }
+
+  .tau-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
+  .tau-scroll::-webkit-scrollbar-track { background: transparent; }
+  .tau-scroll::-webkit-scrollbar-thumb {
+    background: var(--tau-scroll-thumb);
+    border-radius: 999px;
+  }
+  .tau-scroll::-webkit-scrollbar-thumb:hover { background: var(--tau-scroll-thumb-hover); }
+
+  main {
+    max-width: 1260px;
+    margin: 0 auto;
+    padding: 32px 28px 96px;
+  }
+
+  /* ===== 顶部抬头 ===== */
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 22px;
+  }
+  .topbar h1 {
+    margin: 0 0 6px;
+    font-size: 22px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+  }
+  .topbar .lead {
+    margin: 0;
+    color: var(--tau-ink-2);
+    max-width: 68ch;
+    font-size: 13px;
+  }
+  .topbar code, .section-desc code, .compare code, .notes-card code {
+    font-family: var(--tau-font-mono);
+    font-size: 11.5px;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: var(--tau-bg-hover);
+    color: var(--tau-ink-1);
+  }
+  .toolbar-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .seg {
+    display: inline-flex;
+    padding: 3px;
+    border-radius: 10px;
+    background: var(--tau-bg-surface);
+    border: 1px solid var(--tau-line-1);
+    box-shadow: var(--tau-shadow-card);
+  }
+  .seg button {
+    border: 0;
+    background: transparent;
+    padding: 5px 10px;
+    border-radius: 7px;
+    font-size: 12px;
+    color: var(--tau-ink-2);
+    cursor: pointer;
+    transition: background 150ms var(--tau-ease-out), color 150ms var(--tau-ease-out);
+  }
+  .seg button:hover { color: var(--tau-ink-1); }
+  .seg button[aria-pressed="true"] {
+    background: var(--tau-accent-soft);
+    color: var(--tau-accent-text);
+    font-weight: 500;
+  }
+  .pill-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 10px;
+    border: 1px solid var(--tau-line-1);
+    background: var(--tau-bg-surface);
+    color: var(--tau-ink-1);
+    font-size: 12px;
+    cursor: pointer;
+    box-shadow: var(--tau-shadow-card);
+    transition: background 150ms var(--tau-ease-out), border-color 150ms var(--tau-ease-out);
+  }
+  .pill-btn:hover { background: var(--tau-bg-surface-hover); }
+
+  /* ===== 方案切换 ===== */
+  .scheme-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 18px;
+  }
+  .scheme-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 14px;
+    border-radius: 12px;
+    border: 1px solid var(--tau-line-1);
+    background: var(--tau-bg-surface);
+    color: var(--tau-ink-2);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 160ms var(--tau-ease-out), border-color 160ms var(--tau-ease-out), color 160ms var(--tau-ease-out);
+  }
+  .scheme-tab:hover { background: var(--tau-bg-surface-hover); color: var(--tau-ink-1); }
+  .scheme-tab[aria-selected="true"] {
+    border-color: var(--tau-accent);
+    background: var(--tau-bg-surface);
+    color: var(--tau-ink-1);
+    box-shadow: var(--tau-shadow-lift);
+  }
+  .badge {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--tau-accent-soft);
+    color: var(--tau-accent-text);
+  }
+  .badge.muted {
+    background: var(--tau-bg-hover);
+    color: var(--tau-ink-2);
+  }
+
+  /* ===== 主交互舞台 ===== */
+  .playground {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 316px;
+    gap: 18px;
+    align-items: start;
+    margin-bottom: 40px;
+  }
+  @media (max-width: 1024px) {
+    .playground { grid-template-columns: 1fr; }
+  }
+
+  .stage-card {
+    background: var(--tau-bg-surface);
+    border: 1px solid var(--tau-line-1);
+    border-radius: var(--tau-radius-lg);
+    box-shadow: var(--tau-shadow-card);
+    overflow: hidden;
+  }
+  .stage-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--tau-line-2);
+  }
+  .quick-queries {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .quick-queries .label {
+    font-size: 12px;
+    color: var(--tau-ink-3);
+    margin-right: 2px;
+  }
+  .q-chip {
+    border: 1px solid var(--tau-line-1);
+    background: var(--tau-bg-surface);
+    color: var(--tau-ink-2);
+    border-radius: 8px;
+    padding: 3px 9px;
+    font-size: 12px;
+    cursor: pointer;
+    transition: background 140ms var(--tau-ease-out), color 140ms var(--tau-ease-out), border-color 140ms var(--tau-ease-out);
+  }
+  .q-chip:hover {
+    background: var(--tau-bg-hover);
+    color: var(--tau-ink-1);
+    border-color: var(--tau-ink-3);
+  }
+
+  /* ===== 缩微桌面壳层（融合骨架：透明侧栏 + 纸面日记页） ===== */
+  .app-shell {
+    position: relative;
+    display: grid;
+    grid-template-columns: 224px minmax(0, 1fr);
+    min-height: 600px;
+    background: var(--tau-bg-page);
+    padding: 12px 12px 12px 8px;
+    gap: 8px;
+  }
+  @media (max-width: 760px) {
+    .app-shell { grid-template-columns: 1fr; }
+  }
+
+  /* 左侧栏 */
+  .sidebar {
+    display: flex;
+    flex-direction: column;
+    padding: 4px 4px;
+    user-select: none;
+  }
+  .sb-brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--tau-ink-1);
+  }
+  .sb-logo {
+    width: 22px;
+    height: 22px;
+    border-radius: 7px;
+    background: var(--tau-accent);
+    color: var(--tau-ink-inverse);
+    display: grid;
+    place-items: center;
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .sb-nav {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .sb-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 9px;
+    border: 0;
+    background: transparent;
+    color: var(--tau-ink-2);
+    font-size: 13px;
+    text-align: left;
+    cursor: pointer;
+    width: 100%;
+    transition: background 160ms var(--tau-ease-out), color 160ms var(--tau-ease-out);
+  }
+  .sb-item:hover { background: var(--tau-bg-hover); color: var(--tau-ink-1); }
+  .sb-item.current {
+    background: var(--tau-bg-selected);
+    color: var(--tau-ink-1);
+    font-weight: 500;
+  }
+  .sb-item.section-parent {
+    color: var(--tau-ink-1);
+    font-weight: 500;
+  }
+  .sb-item svg { width: 15px; height: 15px; flex: none; opacity: 0.8; }
+
+  .sb-sublist {
+    margin: 2px 0 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .sb-sub-wrap {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+  }
+  .sb-sub-indent {
+    width: 15px;
+    flex: none;
+  }
+  .sb-sub {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    height: 29px;
+    border-radius: 9px;
+    padding-right: 4px;
+    color: var(--tau-ink-2);
+    font-size: 12.5px;
+    transition: background 160ms var(--tau-ease-out), color 160ms var(--tau-ease-out);
+  }
+  .sb-sub:hover { background: var(--tau-bg-hover); color: var(--tau-ink-1); }
+  .sb-sub.active {
+    background: var(--tau-bg-selected);
+    color: var(--tau-ink-1);
+    font-weight: 500;
+  }
+  .sb-sub-btn {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    border: 0;
+    background: transparent;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 0 4px 0 10px;
+    cursor: pointer;
+    text-align: left;
+    font-size: inherit;
+    font-weight: inherit;
+  }
+  .sb-sub-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* 计数与 ⋯ 固定同槽位：悬停或打开菜单时原位切换，不抖动 */
+  .sb-slot {
+    position: relative;
+    display: grid;
+    place-items: center;
+    min-width: 22px;
+    height: 22px;
+    flex: none;
+  }
+  .sb-count {
+    font-size: 11px;
+    color: var(--tau-ink-3);
+    font-variant-numeric: tabular-nums;
+    font-weight: 400;
+    padding: 0 4px;
+  }
+  .sb-more {
+    position: absolute;
+    inset: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--tau-ink-3);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 120ms ease, background 120ms ease, color 120ms ease;
+  }
+  .sb-more:hover { background: var(--tau-bg-hover); color: var(--tau-ink-1); }
+  .sb-sub:hover .sb-count,
+  .sb-sub.menu-open .sb-count { visibility: hidden; }
+  .sb-sub:hover .sb-more,
+  .sb-sub.menu-open .sb-more,
+  .sb-more:focus-visible { opacity: 1; }
+
+  /* 方案 C：侧栏行内原位输入框 */
+  .sb-inline-edit {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 29px;
+    padding: 0 6px 0 10px;
+    border-radius: 9px;
+    background: var(--tau-bg-surface);
+    border: 1px solid var(--tau-accent);
+    box-shadow: var(--tau-focus-ring);
+  }
+  .sb-inline-edit input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    background: transparent;
+    outline: none;
+    font-size: 12.5px;
+    color: var(--tau-ink-1);
+    padding: 0;
+  }
+  .sb-hint {
+    margin-top: auto;
+    padding: 10px 10px 4px;
+    font-size: 11px;
+    color: var(--tau-ink-3);
+    line-height: 1.5;
+  }
+
+  /* 右侧日记纸 */
+  .diary-paper {
+    background: var(--tau-bg-surface);
+    border-radius: var(--tau-radius-lg);
+    box-shadow: var(--tau-shadow-card);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+    position: relative;
+  }
+  .diary-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 54px;
+    padding: 12px 24px 0;
+    flex: none;
+  }
+  .diary-title {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    white-space: nowrap;
+  }
+  .diary-slash { color: var(--tau-ink-3); font-weight: 400; }
+  .diary-summary {
+    font-size: 12px;
+    color: var(--tau-ink-2);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .diary-summary b { color: var(--tau-ink-1); font-weight: 600; }
+
+  .diary-stream {
+    flex: 1;
+    overflow-y: auto;
+    padding: 10px 24px 12px;
+  }
+  .day-row {
+    display: grid;
+    grid-template-columns: 78px minmax(0, 1fr);
+    gap: 18px;
+    padding: 14px 0 6px;
+  }
+  .day-col {
+    padding-top: 6px;
+  }
+  .day-rel {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--tau-accent-text);
+    margin-bottom: 3px;
+  }
+  .day-num {
+    font-size: 28px;
+    font-weight: 600;
+    line-height: 1;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+  }
+  .day-sub {
+    font-size: 11.5px;
+    color: var(--tau-ink-2);
+    margin-top: 5px;
+  }
+  .moments-col {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .moment {
+    position: relative;
+    margin: 0 -12px;
+    padding: 9px 12px 11px;
+    border-radius: 12px;
+    transition: background 160ms var(--tau-ease-out);
+  }
+  .moment:hover, .moment.picker-open { background: var(--tau-bg-hover); }
+  .moment-head {
+    display: flex;
+    align-items: center;
+    height: 22px;
+    margin-bottom: 5px;
+  }
+  .moment-time {
+    font-family: var(--tau-font-mono);
+    font-size: 12px;
+    color: var(--tau-ink-3);
+    font-variant-numeric: tabular-nums;
+  }
+  .moment-acts {
+    margin-left: auto;
+    display: flex;
+    gap: 2px;
+    opacity: 0;
+    transition: opacity 150ms ease;
+  }
+  .moment:hover .moment-acts,
+  .moment.picker-open .moment-acts,
+  .moment:focus-within .moment-acts { opacity: 1; }
+
+  .icon-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    border: 0;
+    background: transparent;
+    color: var(--tau-ink-2);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: background 140ms ease, color 140ms ease;
+  }
+  .icon-btn:hover { background: var(--tau-bg-hover); color: var(--tau-ink-1); }
+  .icon-btn[aria-expanded="true"] { background: var(--tau-bg-selected); color: var(--tau-accent-text); }
+
+  .moment-body {
+    font-size: 13.5px;
+    line-height: 1.72;
+    color: var(--tau-ink-1);
+    margin: 0;
+  }
+  .moment-tags {
+    margin-top: 7px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  /* 底部输入条 */
+  .composer-dock {
+    flex: none;
+    padding: 8px 24px 14px;
+    display: grid;
+    grid-template-columns: 78px minmax(0, 1fr);
+    gap: 18px;
+    background: linear-gradient(to top, var(--tau-bg-surface) 84%, transparent);
+  }
+  .composer-now {
+    padding-top: 8px;
+  }
+  .composer-now b { display: block; font-size: 12.5px; font-weight: 600; }
+  .composer-now span {
+    font-family: var(--tau-font-mono);
+    font-size: 11.5px;
+    color: var(--tau-ink-3);
+  }
+  .composer-box {
+    margin: 0 -12px;
+    padding: 9px 12px 8px;
+    border-radius: 14px;
+    background: var(--tau-bg-surface);
+    box-shadow: 0 0 0 1px var(--tau-line-1);
+  }
+  .composer-placeholder {
+    font-size: 13px;
+    color: var(--tau-ink-3);
+    padding: 2px 0 8px;
+  }
+  .composer-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .composer-tag-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 7px;
+    border: 1px dashed var(--tau-line-1);
+    background: transparent;
+    color: var(--tau-ink-3);
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: color 140ms ease, border-color 140ms ease;
+  }
+  .composer-tag-btn:hover { color: var(--tau-ink-1); border-color: var(--tau-ink-3); }
+
+  /* ===== 7 色 Tag 原语（严格对齐 @tau/ui Tag.tsx + bits.tsx） ===== */
+  .tag-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    flex: none;
+    display: inline-block;
+  }
+  .tag-dot.sm { width: 7px; height: 7px; }
+  .tag-dot[data-color="red"] { background: var(--tau-danger); }
+  .tag-dot[data-color="orange"] { background: var(--tau-accent); }
+  .tag-dot[data-color="yellow"] { background: var(--tau-warn); }
+  .tag-dot[data-color="green"] { background: var(--tau-ok); }
+  .tag-dot[data-color="gray"] { background: var(--tau-ink-3); }
+  .tag-dot[data-color="blue"] { background: var(--tau-info); }
+  .tag-dot[data-color="purple"] { background: var(--tau-tag-3); }
+
+  .tau-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 22px;
+    padding: 0 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    line-height: 1;
+    border: 0;
+    cursor: pointer;
+    max-width: 180px;
+    transition: filter 140ms ease;
+  }
+  .tau-tag:hover { filter: brightness(0.97); }
+  .tau-tag .t-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tau-tag .t-dot { width: 6px; height: 6px; border-radius: 999px; flex: none; }
+  .tau-tag .t-x {
+    display: grid;
+    place-items: center;
+    width: 15px;
+    height: 15px;
+    border-radius: 999px;
+    opacity: 0.72;
+    margin-right: -3px;
+  }
+  .tau-tag .t-x:hover { opacity: 1; background: var(--tau-bg-press); }
+
+  .tau-tag[data-color="red"] { background: var(--tau-danger-soft); color: var(--tau-danger); }
+  .tau-tag[data-color="red"] .t-dot { background: var(--tau-danger); }
+  .tau-tag[data-color="orange"] { background: var(--tau-accent-soft); color: var(--tau-accent-text); }
+  .tau-tag[data-color="orange"] .t-dot { background: var(--tau-accent); }
+  .tau-tag[data-color="yellow"] { background: var(--tau-warn-soft); color: var(--tau-warn); }
+  .tau-tag[data-color="yellow"] .t-dot { background: var(--tau-warn); }
+  .tau-tag[data-color="green"] { background: var(--tau-ok-soft); color: var(--tau-ok); }
+  .tau-tag[data-color="green"] .t-dot { background: var(--tau-ok); }
+  .tau-tag[data-color="gray"] {
+    background: var(--tau-bg-surface);
+    color: var(--tau-ink-2);
+    border: 1px solid var(--tau-line-1);
+  }
+  .tau-tag[data-color="gray"] .t-dot { display: none; }
+  .tau-tag[data-color="blue"] { background: var(--tau-info-soft); color: var(--tau-info); }
+  .tau-tag[data-color="blue"] .t-dot { background: var(--tau-info); }
+  .tau-tag[data-color="purple"] { background: var(--tau-tag-3-soft); color: var(--tau-tag-3); }
+  .tau-tag[data-color="purple"] .t-dot { background: var(--tau-tag-3); }
+
+  /* ===== 浮层（Popover / Menu / TagManagePanel） ===== */
+  .float-layer {
+    position: absolute;
+    z-index: 40;
+    border-radius: var(--tau-radius-md);
+    background: var(--tau-bg-surface);
+    border: 1px solid var(--tau-line-1);
+    box-shadow: var(--tau-shadow-float);
+  }
+  .popover-panel { width: 268px; }
+
+  /* TagPicker 列表视图 */
+  .tp-body { padding: 6px; }
+  .tp-search {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 32px;
+    padding: 0 10px;
+    margin-bottom: 6px;
+    border-radius: 8px;
+    background: var(--tau-bg-hover);
+  }
+  .tp-search input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    background: transparent;
+    outline: none;
+    font-size: 13px;
+  }
+  .tp-search input::placeholder { color: var(--tau-ink-3); }
+  .tp-list { max-height: 224px; overflow-y: auto; }
+  .tp-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    height: 32px;
+    padding: 0 4px 0 8px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 13px;
+  }
+  .tp-row:hover { background: var(--tau-bg-hover); }
+  .tp-check {
+    width: 15px;
+    height: 15px;
+    display: grid;
+    place-items: center;
+    color: var(--tau-accent-text);
+    flex: none;
+  }
+  .tp-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tp-cnt { font-size: 11.5px; color: var(--tau-ink-3); font-variant-numeric: tabular-nums; }
+  .tp-more {
+    width: 24px;
+    height: 24px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--tau-ink-2);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 120ms ease, background 120ms ease;
+  }
+  .tp-row:hover .tp-more, .tp-more:focus-visible { opacity: 1; }
+  .tp-more:hover { background: var(--tau-bg-press); color: var(--tau-ink-1); }
+  .tp-foot {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 8px 2px;
+    margin-top: 4px;
+    font-size: 11px;
+    color: var(--tau-ink-3);
+  }
+
+  /* 管理面板（TagManagePanel） */
+  .tm-wrap { padding: 10px; }
+  .tm-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+  .tm-head-label {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--tau-ink-2);
+  }
+  .tm-count {
+    margin-left: auto;
+    font-size: 11.5px;
+    color: var(--tau-ink-3);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  /* 原位名称输入框（遵守偏好：与纸同底色，细描边，不用凹槽深底） */
+  .tm-input-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 34px;
+    padding: 0 6px 0 10px;
+    border-radius: 9px;
+    border: 1px solid var(--tau-line-1);
+    background: var(--tau-bg-surface);
+    transition: border-color 150ms ease, box-shadow 150ms ease;
+  }
+  .tm-input-row:focus-within {
+    border-color: var(--tau-accent);
+    box-shadow: var(--tau-focus-ring);
+  }
+  .tm-input-row.warn {
+    border-color: var(--tau-warn);
+  }
+  .tm-input-row.err {
+    border-color: var(--tau-danger);
+  }
+  .tm-input-row input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    background: transparent;
+    outline: none;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--tau-ink-1);
+  }
+  .tm-save-inline {
+    border: 0;
+    border-radius: 6px;
+    height: 22px;
+    padding: 0 8px;
+    font-size: 11.5px;
+    font-weight: 500;
+    background: var(--tau-accent);
+    color: var(--tau-ink-inverse);
+    cursor: pointer;
+    flex: none;
+    transition: background 140ms ease, opacity 140ms ease;
+  }
+  .tm-save-inline:hover { background: var(--tau-accent-hover); }
+  .tm-save-inline:disabled { opacity: 0.4; cursor: not-allowed; }
+  .tm-save-inline.warn-btn {
+    background: var(--tau-warn);
+    color: var(--tau-ink-inverse);
+  }
+
+  .tm-msg {
+    margin-top: 6px;
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--tau-ink-3);
+    padding: 0 2px;
+  }
+  .tm-banner {
+    margin-top: 8px;
+    padding: 7px 9px;
+    border-radius: 8px;
+    font-size: 11.5px;
+    line-height: 1.45;
+  }
+  .tm-banner.merge {
+    background: var(--tau-warn-soft);
+    color: var(--tau-ink-1);
+  }
+  .tm-banner.error {
+    background: var(--tau-danger-soft);
+    color: var(--tau-danger);
+  }
+  .tm-banner-actions {
+    margin-top: 6px;
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .tm-section-label {
+    font-size: 11px;
+    color: var(--tau-ink-3);
+    margin: 12px 0 7px 2px;
+  }
+  .color-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 2px 2px 4px;
+  }
+  .color-btn {
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    position: relative;
+  }
+  .color-btn .swatch {
+    width: 20px;
+    height: 20px;
+    border-radius: 999px;
+    display: grid;
+    place-items: center;
+  }
+  .color-btn[aria-checked="true"] {
+    box-shadow: 0 0 0 2px var(--tau-bg-surface), 0 0 0 3.5px var(--tau-ink-1);
+  }
+  .swatch[data-color="red"] { background: var(--tau-danger); }
+  .swatch[data-color="orange"] { background: var(--tau-accent); }
+  .swatch[data-color="yellow"] { background: var(--tau-warn); }
+  .swatch[data-color="green"] { background: var(--tau-ok); }
+  .swatch[data-color="gray"] { background: var(--tau-ink-3); }
+  .swatch[data-color="blue"] { background: var(--tau-info); }
+  .swatch[data-color="purple"] { background: var(--tau-tag-3); }
+
+  .tm-sep {
+    height: 1px;
+    background: var(--tau-line-2);
+    margin: 10px 0 6px;
+  }
+  .tm-action-btn {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    height: 32px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    font-size: 12.5px;
+    color: var(--tau-ink-1);
+    cursor: pointer;
+    text-align: left;
+    transition: background 140ms ease;
+  }
+  .tm-action-btn:hover { background: var(--tau-bg-hover); }
+  .tm-action-btn.danger { color: var(--tau-danger); }
+  .tm-action-btn.danger:hover { background: var(--tau-danger-soft); }
+
+  /* 侧栏下拉菜单（方案 B / C） */
+  .ctx-menu {
+    width: 204px;
+    padding: 5px;
+  }
+  .ctx-menu .mi {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    height: 30px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    font-size: 12.5px;
+    color: var(--tau-ink-1);
+    cursor: pointer;
+    text-align: left;
+  }
+  .ctx-menu .mi:hover { background: var(--tau-bg-hover); }
+  .ctx-menu .mi.danger { color: var(--tau-danger); }
+  .ctx-menu .mi.danger:hover { background: var(--tau-danger-soft); }
+  .ctx-menu .m-group {
+    font-size: 11px;
+    color: var(--tau-ink-3);
+    padding: 5px 8px 4px;
+  }
+  .ctx-menu .m-colors {
+    display: flex;
+    gap: 7px;
+    padding: 4px 8px 6px;
+  }
+  .ctx-menu .m-colors .color-btn { width: 18px; height: 18px; }
+  .ctx-menu .m-colors .color-btn .swatch { width: 16px; height: 16px; }
+  .ctx-menu .m-sep { height: 1px; background: var(--tau-line-2); margin: 4px 4px; }
+
+  /* ===== 对话框（RenameTagDialog / ClearTagDialog） ===== */
+  .dialog-scrim {
+    position: absolute;
+    inset: 0;
+    z-index: 60;
+    background: var(--tau-overlay);
+    display: grid;
+    place-items: center;
+    padding: 20px;
+  }
+  .dialog-box {
+    width: 100%;
+    max-width: 410px;
+    border-radius: var(--tau-radius-lg);
+    background: var(--tau-bg-surface);
+    border: 1px solid var(--tau-line-1);
+    box-shadow: var(--tau-shadow-float);
+    padding: 20px 22px 18px;
+  }
+  .dialog-title {
+    margin: 0 0 4px;
+    font-size: 15.5px;
+    font-weight: 600;
+  }
+  .dialog-sub {
+    margin: 0 0 14px;
+    font-size: 12.5px;
+    color: var(--tau-ink-2);
+  }
+  .dialog-input {
+    width: 100%;
+    height: 36px;
+    padding: 0 11px;
+    border-radius: 9px;
+    border: 1px solid var(--tau-line-1);
+    background: var(--tau-bg-surface);
+    font-size: 13.5px;
+    color: var(--tau-ink-1);
+    outline: none;
+    transition: border-color 150ms ease, box-shadow 150ms ease;
+  }
+  .dialog-input:focus {
+    border-color: var(--tau-accent);
+    box-shadow: var(--tau-focus-ring);
+  }
+  .dialog-impact {
+    margin-top: 12px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    font-size: 12px;
+    line-height: 1.5;
+    background: var(--tau-warn-soft);
+    color: var(--tau-ink-1);
+  }
+  .dialog-impact.danger {
+    background: var(--tau-danger-soft);
+    color: var(--tau-danger);
+  }
+  .dialog-foot {
+    margin-top: 16px;
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+  .btn {
+    height: 32px;
+    padding: 0 14px;
+    border-radius: 9px;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: background 140ms ease, opacity 140ms ease;
+  }
+  .btn.secondary {
+    background: var(--tau-bg-surface);
+    border-color: var(--tau-line-1);
+    color: var(--tau-ink-1);
+  }
+  .btn.secondary:hover { background: var(--tau-bg-hover); }
+  .btn.primary {
+    background: var(--tau-accent);
+    color: var(--tau-ink-inverse);
+  }
+  .btn.primary:hover { background: var(--tau-accent-hover); }
+  .btn.primary:disabled { opacity: 0.4; cursor: not-allowed; }
+  .btn.danger {
+    background: var(--tau-danger);
+    color: var(--tau-ink-inverse);
+  }
+  .btn.sm { height: 26px; padding: 0 10px; font-size: 11.5px; border-radius: 7px; }
+
+  /* Toast */
+  .toast-slot {
+    position: absolute;
+    left: 50%;
+    bottom: 18px;
+    transform: translateX(-50%);
+    z-index: 70;
+    pointer-events: none;
+  }
+  .toast {
+    padding: 8px 14px;
+    border-radius: 10px;
+    background: var(--tau-ink-1);
+    color: var(--tau-ink-inverse);
+    font-size: 12px;
+    box-shadow: var(--tau-shadow-float);
+    white-space: nowrap;
+    animation: toastIn 180ms var(--tau-ease-out);
+  }
+  @keyframes toastIn {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* ===== 右侧说明卡 ===== */
+  .notes-card {
+    background: var(--tau-bg-surface);
+    border: 1px solid var(--tau-line-1);
+    border-radius: var(--tau-radius-lg);
+    box-shadow: var(--tau-shadow-card);
+    padding: 18px 20px;
+  }
+  .notes-card h3 {
+    margin: 0 0 8px;
+    font-size: 15px;
+    font-weight: 600;
+  }
+  .notes-card .summary {
+    margin: 0 0 14px;
+    font-size: 12.5px;
+    color: var(--tau-ink-2);
+    line-height: 1.65;
+  }
+  .notes-list {
+    list-style: none;
+    margin: 0 0 14px;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .notes-list li {
+    font-size: 12.5px;
+    color: var(--tau-ink-2);
+    padding-left: 14px;
+    position: relative;
+    line-height: 1.55;
+  }
+  .notes-list li::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 8px;
+    width: 5px;
+    height: 5px;
+    border-radius: 999px;
+    background: var(--tau-accent);
+  }
+  .notes-list li b { color: var(--tau-ink-1); font-weight: 600; }
+  .notes-meta {
+    padding-top: 12px;
+    border-top: 1px solid var(--tau-line-2);
+    font-size: 12px;
+    color: var(--tau-ink-2);
+    line-height: 1.6;
+  }
+  .notes-meta b { color: var(--tau-ink-1); }
+
+  /* ===== 二级小节 ===== */
+  h2 {
+    margin: 40px 0 6px;
+    font-size: 17px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  .section-desc {
+    margin: 0 0 16px;
+    font-size: 13px;
+    color: var(--tau-ink-2);
+    max-width: 78ch;
+  }
+
+  /* 现状 vs 改造对比卡片 */
+  .fix-card {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+    background: var(--tau-bg-surface);
+    border: 1px solid var(--tau-line-1);
+    border-radius: var(--tau-radius-lg);
+    padding: 18px 20px;
+    box-shadow: var(--tau-shadow-card);
+  }
+  @media (max-width: 820px) {
+    .fix-card { grid-template-columns: 1fr; }
+  }
+  .fix-col {
+    border: 1px solid var(--tau-line-2);
+    border-radius: 12px;
+    padding: 14px 16px;
+  }
+  .fix-col-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12.5px;
+    font-weight: 600;
+    margin-bottom: 12px;
+  }
+  .dot-bad { width: 8px; height: 8px; border-radius: 999px; background: var(--tau-danger); }
+  .dot-good { width: 8px; height: 8px; border-radius: 999px; background: var(--tau-ok); }
+  .fix-preview-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    align-items: flex-start;
+  }
+  .mini-card {
+    width: 236px;
+    border-radius: 11px;
+    border: 1px solid var(--tau-line-1);
+    background: var(--tau-bg-surface);
+    box-shadow: var(--tau-shadow-card);
+    padding: 10px;
+  }
+  .mini-cap {
+    font-size: 11px;
+    color: var(--tau-ink-3);
+    margin-bottom: 7px;
+  }
+
+  /* 静态标本网格 */
+  .specimens-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 14px;
+  }
+  @media (max-width: 1120px) {
+    .specimens-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 640px) {
+    .specimens-grid { grid-template-columns: 1fr; }
+  }
+  .specimen {
+    background: var(--tau-bg-surface);
+    border: 1px solid var(--tau-line-1);
+    border-radius: var(--tau-radius-lg);
+    padding: 14px;
+    box-shadow: var(--tau-shadow-card);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .specimen-cap {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .specimen-cap span:first-child { font-size: 13px; font-weight: 600; }
+  .specimen-cap .sub { font-size: 11.5px; color: var(--tau-ink-3); }
+  .static-popover {
+    border: 1px solid var(--tau-line-1);
+    border-radius: var(--tau-radius-md);
+    background: var(--tau-bg-surface);
+    box-shadow: var(--tau-shadow-lift);
+  }
+
+  /* 对比表 */
+  .compare-wrap {
+    background: var(--tau-bg-surface);
+    border: 1px solid var(--tau-line-1);
+    border-radius: var(--tau-radius-lg);
+    box-shadow: var(--tau-shadow-card);
+    overflow-x: auto;
+  }
+  table.compare {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+  table.compare th, table.compare td {
+    padding: 11px 14px;
+    text-align: left;
+    border-bottom: 1px solid var(--tau-line-2);
+    vertical-align: top;
+    line-height: 1.55;
+  }
+  table.compare tr:last-child td { border-bottom: 0; }
+  table.compare th {
+    font-weight: 600;
+    color: var(--tau-ink-1);
+    white-space: nowrap;
+  }
+  table.compare td { color: var(--tau-ink-2); }
+  table.compare td:first-child { color: var(--tau-ink-1); font-weight: 500; white-space: nowrap; }
+
+  .decisions-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+    margin-top: 16px;
+  }
+  @media (max-width: 900px) {
+    .decisions-grid { grid-template-columns: 1fr; }
+  }
+  .decision-card {
+    background: var(--tau-bg-surface);
+    border: 1px solid var(--tau-line-1);
+    border-radius: var(--tau-radius-md);
+    padding: 14px 16px;
+    box-shadow: var(--tau-shadow-card);
+  }
+  .decision-card h4 {
+    margin: 0 0 6px;
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+  .decision-card p {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--tau-ink-2);
+    line-height: 1.6;
+  }
+</style>
+</head>
+<body>
+<main>
+  <!-- 顶部抬头 -->
+  <header class="topbar">
+    <div>
+      <h1>日记标签支持重命名 · 交互设计稿</h1>
+      <p class="lead">
+        基于桌面端 <code>DiaryNav</code>、<code>TagPicker</code>、<code>DiaryView</code> 与 <code>paper</code> 暖纸设计系统。
+        下方舞台可直接体验侧栏悬停 <code>⋯</code> / 右键、卡片 <code>#</code> 浮层、重命名改色、撞名合并与当前频道联动。
+      </p>
+    </div>
+    <div class="toolbar-controls">
+      <div class="seg" role="group" aria-label="撞名策略">
+        <button type="button" id="policyMerge" aria-pressed="true">撞名可合并（推荐）</button>
+        <button type="button" id="policyBlock" aria-pressed="false">禁止重名</button>
+      </div>
+      <button type="button" class="pill-btn" id="resetBtn">重置示例数据</button>
+      <button type="button" class="pill-btn" id="themeToggle">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l1.41 1.41"/></svg>
+        <span id="themeLabel">暖纸 · 浅色</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- 三方案切换 -->
+  <div class="scheme-tabs" role="tablist" aria-label="交互方案">
+    <button type="button" class="scheme-tab" role="tab" data-scheme="a" aria-selected="true">
+      方案 A · 一站式轻浮层 <span class="badge">推荐</span>
+    </button>
+    <button type="button" class="scheme-tab" role="tab" data-scheme="b" aria-selected="false">
+      方案 B · 全站统一弹窗 <span class="badge muted">对齐卡片 / 文章 / PDF</span>
+    </button>
+    <button type="button" class="scheme-tab" role="tab" data-scheme="c" aria-selected="false">
+      方案 C · 侧栏行内 + 浮层原位 <span class="badge muted">零弹窗最轻量</span>
+    </button>
+  </div>
+
+  <!-- 主交互舞台 -->
+  <section class="playground">
+    <div class="stage-card">
+      <div class="stage-header">
+        <div class="quick-queries">
+          <span class="label">快捷试用：</span>
+          <button type="button" class="q-chip" id="demoSidebarRename">从侧栏改名「周记」</button>
+          <button type="button" class="q-chip" id="demoPickerRename">从 # 浮层改名「阅读」</button>
+          <button type="button" class="q-chip" id="demoChannelRename">切到「周记」频道再改名</button>
+          <button type="button" class="q-chip" id="demoMerge">体验撞名（碎碎念 → 日常）</button>
+        </div>
+      </div>
+
+      <!-- 缩微桌面日记应用 -->
+      <div class="app-shell" id="appShell">
+        <!-- 左侧栏 -->
+        <aside class="sidebar">
+          <div class="sb-brand">
+            <span class="sb-logo">τ</span>
+            <span>知识库</span>
+          </div>
+          <nav class="sb-nav" aria-label="主导航">
+            <button type="button" class="sb-item" disabled style="opacity:.65;cursor:default">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+              <span>今日</span>
+            </button>
+            <button type="button" class="sb-item" disabled style="opacity:.65;cursor:default">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="3"/><path d="M7 8h10M7 12h10M7 16h6"/></svg>
+              <span>卡片库</span>
+            </button>
+            <button type="button" class="sb-item" id="navDiaryRoot">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+              <span>日记</span>
+            </button>
+            <div class="sb-sublist" id="sidebarTagList"></div>
+          </nav>
+          <div class="sb-hint">
+            提示：悬停标签点 <b>⋯</b> 或<b>右键</b>；也可悬停右侧任意碎碎念点 <b>#</b> 打开标签选择器。
+          </div>
+        </aside>
+
+        <!-- 右侧日记纸 -->
+        <section class="diary-paper" id="diaryPaper">
+          <div class="diary-toolbar" id="diaryToolbar"></div>
+          <div class="diary-stream tau-scroll" id="diaryStream"></div>
+          <div class="composer-dock" id="composerDock"></div>
+        </section>
+
+        <!-- 动态浮层 / 弹窗 / Toast 挂点 -->
+        <div id="overlayRoot"></div>
+        <div class="toast-slot" id="toastSlot"></div>
+      </div>
+    </div>
+
+    <!-- 右侧说明卡 -->
+    <aside class="notes-card" id="notesPanel"></aside>
+  </section>
+
+  <!-- 现状痛点 vs 改造后 -->
+  <h2>为什么用户会觉得「只能改颜色」？</h2>
+  <p class="section-desc">
+    核对真实代码（<code>DiaryNav.tsx</code>、<code>TagPicker.tsx</code>、<code>diary.ts</code>）发现两处入口均未提供重命名，且桌面端主进程尚未暴露 <code>rename-diary-tag-setting</code> 命令（移动端 <code>diary.rs</code> 已有重命名但禁止同名）。
+  </p>
+
+  <section class="fix-card">
+    <div class="fix-col">
+      <div class="fix-col-head"><span class="dot-bad"></span>现状（桌面端）</div>
+      <div class="fix-preview-row">
+        <div class="mini-card">
+          <div class="mini-cap">侧栏日记标签（DiaryNav.tsx）</div>
+          <div style="font-size:12px;color:var(--tau-ink-2);line-height:1.65;">
+            • 悬停无 <code>⋯</code>，入口藏在右键里<br/>
+            • 右键菜单里是 <b>7 行竖排颜色单选</b> +「清理这个标签…」<br/>
+            • 与卡片/文章/PDF 的侧栏习惯割裂
+          </div>
+        </div>
+        <div class="mini-card">
+          <div class="mini-cap">TagPicker 二级页（TagManagePanel）</div>
+          <div style="display:flex;align-items:center;gap:6px;margin-bottom:9px;">
+            <span style="color:var(--tau-ink-3);font-size:12px;">‹</span>
+            <span class="tau-tag" data-color="green" style="cursor:default;"><span class="t-dot"></span><span>周记</span></span>
+            <span style="margin-left:auto;font-size:11px;color:var(--tau-ink-3);">4 条</span>
+          </div>
+          <div class="color-row" style="gap:7px;">
+            <span class="tag-dot" data-color="red" style="width:16px;height:16px;"></span>
+            <span class="tag-dot" data-color="orange" style="width:16px;height:16px;"></span>
+            <span class="tag-dot" data-color="yellow" style="width:16px;height:16px;"></span>
+            <span class="tag-dot" data-color="green" style="width:16px;height:16px;box-shadow:0 0 0 2px var(--tau-bg-surface),0 0 0 3.5px var(--tau-ink-1);"></span>
+            <span class="tag-dot" data-color="gray" style="width:16px;height:16px;"></span>
+            <span class="tag-dot" data-color="blue" style="width:16px;height:16px;"></span>
+            <span class="tag-dot" data-color="purple" style="width:16px;height:16px;"></span>
+          </div>
+          <div style="margin-top:8px;font-size:11.5px;color:var(--tau-danger);">清理这个标签…</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="fix-col">
+      <div class="fix-col-head"><span class="dot-good"></span>改造后（以方案 A 为例）</div>
+      <div class="fix-preview-row">
+        <div class="mini-card">
+          <div class="mini-cap">侧栏日记标签</div>
+          <div style="font-size:12px;color:var(--tau-ink-2);line-height:1.65;">
+            • 悬停计数位原位切 <code>⋯</code>（行宽零抖动）<br/>
+            • 保留右键菜单，与点击 <code>⋯</code> 唤起同一份轻量编辑浮层<br/>
+            • 消灭 7 行超长颜色列表，一排色点即点即换
+          </div>
+        </div>
+        <div class="mini-card">
+          <div class="mini-cap">统一「标签属性」轻浮层</div>
+          <div class="tm-input-row" style="height:30px;">
+            <span class="tag-dot" data-color="green"></span>
+            <span style="flex:1;font-size:12.5px;font-weight:500;">每周复盘</span>
+            <span class="tm-save-inline" style="display:inline-grid;place-items:center;height:20px;font-size:11px;">保存</span>
+          </div>
+          <div class="color-row" style="gap:7px;margin-top:8px;">
+            <span class="tag-dot" data-color="red" style="width:16px;height:16px;"></span>
+            <span class="tag-dot" data-color="orange" style="width:16px;height:16px;"></span>
+            <span class="tag-dot" data-color="yellow" style="width:16px;height:16px;"></span>
+            <span class="tag-dot" data-color="green" style="width:16px;height:16px;box-shadow:0 0 0 2px var(--tau-bg-surface),0 0 0 3.5px var(--tau-ink-1);"></span>
+            <span class="tag-dot" data-color="gray" style="width:16px;height:16px;"></span>
+            <span class="tag-dot" data-color="blue" style="width:16px;height:16px;"></span>
+            <span class="tag-dot" data-color="purple" style="width:16px;height:16px;"></span>
+          </div>
+          <div style="margin-top:8px;font-size:11.5px;color:var(--tau-danger);">清理这个标签…</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 关键状态静态标本 -->
+  <h2>关键状态一览（以方案 A 轻浮层为例）</h2>
+  <p class="section-desc">直接审阅四个典型状态：默认打开、改名待保存、撞名合并确认、以及空名/前导 <code>#</code> 归一化处理。</p>
+
+  <section class="specimens-grid">
+    <!-- 状态 1：默认打开 -->
+    <div class="specimen">
+      <div class="specimen-cap">
+        <span>1. 默认打开态</span>
+        <span class="sub">名称未改时不冒多余保存按钮</span>
+      </div>
+      <div class="static-popover">
+        <div class="tm-wrap">
+          <div class="tm-head">
+            <span class="tm-head-label">编辑标签</span>
+            <span class="tm-count">4 条</span>
+          </div>
+          <div class="tm-input-row">
+            <span class="tag-dot" data-color="green"></span>
+            <span style="flex:1;font-size:13px;font-weight:500;">周记</span>
+          </div>
+          <div class="tm-section-label">颜色</div>
+          <div class="color-row">
+            <span class="color-btn"><span class="swatch" data-color="red"></span></span>
+            <span class="color-btn"><span class="swatch" data-color="orange"></span></span>
+            <span class="color-btn"><span class="swatch" data-color="yellow"></span></span>
+            <span class="color-btn" aria-checked="true"><span class="swatch" data-color="green"></span></span>
+            <span class="color-btn"><span class="swatch" data-color="gray"></span></span>
+            <span class="color-btn"><span class="swatch" data-color="blue"></span></span>
+            <span class="color-btn"><span class="swatch" data-color="purple"></span></span>
+          </div>
+          <div class="tm-sep"></div>
+          <div class="tm-action-btn danger" style="cursor:default;">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></svg>
+            清理这个标签…
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 状态 2：正在改名 -->
+    <div class="specimen">
+      <div class="specimen-cap">
+        <span>2. 修改中待提交</span>
+        <span class="sub">Enter 直接保存 · Esc 撤销改动</span>
+      </div>
+      <div class="static-popover">
+        <div class="tm-wrap">
+          <div class="tm-head">
+            <span class="tm-head-label">编辑标签</span>
+            <span class="tm-count">4 条</span>
+          </div>
+          <div class="tm-input-row" style="border-color:var(--tau-accent);box-shadow:var(--tau-focus-ring);">
+            <span class="tag-dot" data-color="green"></span>
+            <span style="flex:1;font-size:13px;font-weight:500;">每周复盘</span>
+            <span class="tm-save-inline" style="display:inline-grid;place-items:center;">保存</span>
+          </div>
+          <div class="tm-msg">回车保存，将同步更新 4 条碎碎念</div>
+          <div class="tm-section-label">颜色</div>
+          <div class="color-row">
+            <span class="color-btn"><span class="swatch" data-color="red"></span></span>
+            <span class="color-btn"><span class="swatch" data-color="orange"></span></span>
+            <span class="color-btn"><span class="swatch" data-color="yellow"></span></span>
+            <span class="color-btn" aria-checked="true"><span class="swatch" data-color="green"></span></span>
+            <span class="color-btn"><span class="swatch" data-color="gray"></span></span>
+            <span class="color-btn"><span class="swatch" data-color="blue"></span></span>
+            <span class="color-btn"><span class="swatch" data-color="purple"></span></span>
+          </div>
+          <div class="tm-sep"></div>
+          <div class="tm-action-btn danger" style="cursor:default;">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></svg>
+            清理这个标签…
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 状态 3：撞名合并 -->
+    <div class="specimen">
+      <div class="specimen-cap">
+        <span>3. 撞名合并确认</span>
+        <span class="sub">绝不失焦静默合并，需显式点合并</span>
+      </div>
+      <div class="static-popover">
+        <div class="tm-wrap">
+          <div class="tm-head">
+            <span class="tm-head-label">编辑标签</span>
+            <span class="tm-count">2 条</span>
+          </div>
+          <div class="tm-input-row warn">
+            <span class="tag-dot" data-color="purple"></span>
+            <span style="flex:1;font-size:13px;font-weight:500;">日常</span>
+            <span class="tm-save-inline warn-btn" style="display:inline-grid;place-items:center;">合并</span>
+          </div>
+          <div class="tm-banner merge">
+            「日常」已存在（5 条），确认后将把 2 条碎碎念并入「日常」并沿用其颜色，同条重复标签自动去重。
+          </div>
+          <div class="tm-section-label">颜色</div>
+          <div class="color-row">
+            <span class="color-btn"><span class="swatch" data-color="red"></span></span>
+            <span class="color-btn"><span class="swatch" data-color="orange"></span></span>
+            <span class="color-btn"><span class="swatch" data-color="yellow"></span></span>
+            <span class="color-btn"><span class="swatch" data-color="green"></span></span>
+            <span class="color-btn"><span class="swatch" data-color="gray"></span></span>
+            <span class="color-btn"><span class="swatch" data-color="blue"></span></span>
+            <span class="color-btn" aria-checked="true"><span class="swatch" data-color="purple"></span></span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 状态 4：边界与校验 -->
+    <div class="specimen">
+      <div class="specimen-cap">
+        <span>4. 空名 / 禁止重名校验</span>
+        <span class="sub">自动剥离前导 # 与首尾空白</span>
+      </div>
+      <div class="static-popover">
+        <div class="tm-wrap">
+          <div class="tm-head">
+            <span class="tm-head-label">编辑标签</span>
+            <span class="tm-count">2 条</span>
+          </div>
+          <div class="tm-input-row err">
+            <span class="tag-dot" data-color="purple"></span>
+            <span style="flex:1;font-size:13px;color:var(--tau-ink-3);">输入标签名…</span>
+          </div>
+          <div class="tm-banner error">标签名不能为空</div>
+          <div class="tm-msg" style="margin-top:10px;">
+            若输入 <code>#日常</code> 会自动归一为 <code>日常</code>；若选用「禁止重名」策略，此处会显示「已存在同名标签」并禁用提交。
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 三方案对比 -->
+  <h2>三方案对比与待确认项</h2>
+  <p class="section-desc">按用户改名效率、两处入口一致性、跨模块统一性与实现复杂度对比；拍板后按选定方案接入主进程事务与渲染端。</p>
+
+  <div class="compare-wrap">
+    <table class="compare">
+      <thead>
+        <tr>
+          <th>维度</th>
+          <th>方案 A · 一站式轻浮层（推荐）</th>
+          <th>方案 B · 全站统一弹窗</th>
+          <th>方案 C · 侧栏行内 + 浮层原位</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>侧栏入口</td>
+          <td>悬停计数位切 <code>⋯</code> + 保留右键，直接弹出 268px 轻量编辑浮层</td>
+          <td>悬停 <code>⋯</code> + 右键弹出下拉菜单（重命名… / 7 色横排 / 清理…）</td>
+          <td>悬停 <code>⋯</code> + 右键弹出下拉菜单，点「重命名」后该行原位变输入框</td>
+        </tr>
+        <tr>
+          <td>TagPicker 二级页</td>
+          <td>顶部直接放可编辑名称输入框（带色点）+ 7 色圆点 + 清理，与侧栏完全同件</td>
+          <td>保持只读标签药丸 + 7 色圆点，下方增加「重命名…」拉起弹窗</td>
+          <td>顶部直接放可编辑名称输入框 + 7 色圆点 + 清理（同方案 A）</td>
+        </tr>
+        <tr>
+          <td>连贯改名 + 改色</td>
+          <td><b>最佳</b> · 同一个浮层里打字回车 + 点色点，一次完成零跳转</td>
+          <td>需先弹窗改名关闭，再重新打开浮层改色</td>
+          <td>Picker 内连贯；侧栏需先改名再开菜单改色</td>
+        </tr>
+        <tr>
+          <td>撞名合并承载</td>
+          <td>浮层内原位展开暖黄提示条 + 按钮切「合并」（失焦绝不静默合并）</td>
+          <td><b>最宽裕</b> · 复用 440px <code>RenameTagDialog</code> 原生 impact 条与「合并」按钮</td>
+          <td>侧栏行内撞名时需升格为确认弹窗（否则窄侧栏放不下影响说明）</td>
+        </tr>
+        <tr>
+          <td>与全站其他模块关系</td>
+          <td>侧栏悬停 <code>⋯</code> 对齐全局；因日记标签独有「颜色」属性，用轻浮层一站承载最合理</td>
+          <td>与卡片 / 文章 / 待办 / PDF / 音视频 100% 复用 <code>RenameTagDialog</code></td>
+          <td>贴近文件系统侧栏直觉，但与卡片/文章等模块的菜单弹窗范式略有差异</td>
+        </tr>
+        <tr>
+          <td>频道与草稿联动</td>
+          <td colspan="3">三方案一致：当前正在浏览被改名/合并的标签频道时，<code>scope</code> 自动跟到新标签名不跳回全部；底部输入条预置标签与卡片芯片即时同步。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- 待拍板决策 -->
+  <div class="decisions-grid">
+    <div class="decision-card">
+      <h4>1. 交互方案选型</h4>
+      <p>推荐 <b>方案 A</b>：既补齐侧栏悬停 <code>⋯</code> 与重命名，又顺手把原来 7 行超长的颜色右键菜单收成紧凑轻浮层，侧栏与 <code>TagPicker</code> 零分叉。若更看重全站绝对统一可选 <b>方案 B</b>。</p>
+    </div>
+    <div class="decision-card">
+      <h4>2. 撞名策略：合并 vs 禁止重名</h4>
+      <p>桌面端卡片/文章/待办/PDF/音视频均支持<b>同名合并</b>（把整理旧标签和去重并成一步）；移动端 <code>diary.rs</code> 当前为<b>禁止重名</b>。可在页顶切换体验两种手感后拍板。</p>
+    </div>
+    <div class="decision-card">
+      <h4>3. 数据与跨端口径</h4>
+      <p>桌面端主进程 <code>DiaryTable</code> 新增 <code>rename-diary-tag-setting</code> 事务（更新 <code>diary_tag_settings</code> + 逐条重写 <code>diary_segments.tags</code> 去重保序，兼容孤儿标签与增量复制）。若拍板「允许合并」，建议同步放开移动端后端保持两端一致。</p>
+    </div>
+  </div>
+</main>
+
+<script>
+(() => {
+  /* ===== 常量与初始数据 ===== */
+  const TAG_COLORS = ["red", "orange", "yellow", "green", "gray", "blue", "purple"];
+  const COLOR_LABELS = { red: "红", orange: "橙", yellow: "黄", green: "绿", gray: "灰", blue: "蓝", purple: "紫" };
+
+  const INITIAL_TAGS = [
+    { name: "日常", color: "orange", sort: 0 },
+    { name: "周记", color: "green", sort: 1 },
+    { name: "阅读", color: "blue", sort: 2 },
+    { name: "碎碎念", color: "purple", sort: 3 },
+    { name: "月记", color: "yellow", sort: 4 },
+  ];
+
+  const INITIAL_MOMENTS = [
+    {
+      id: 101,
+      day: "2026-12-18",
+      rel: "今天",
+      dateNum: "18",
+      sub: "12月 · 周五",
+      time: "21:40",
+      text: "晚上把本周的几条零碎想法理了一遍，发现日记标签改名后如果能顺手把重复的旧标签合并掉，整个归档会清爽很多。",
+      tags: ["周记", "日常"],
+    },
+    {
+      id: 102,
+      day: "2026-12-18",
+      rel: "今天",
+      dateNum: "18",
+      sub: "12月 · 周五",
+      time: "14:15",
+      text: "下午茶翻完了《设计心理学》第四章，关于默认约束和可见反馈的例子依然不过时。",
+      tags: ["阅读"],
+    },
+    {
+      id: 103,
+      day: "2026-12-17",
+      rel: "昨天",
+      dateNum: "17",
+      sub: "12月 · 周四",
+      time: "22:08",
+      text: "雨后空气很透，绕着公园快走三公里，脑子里的焦虑散了一大半。",
+      tags: ["日常", "碎碎念"],
+    },
+    {
+      id: 104,
+      day: "2026-12-17",
+      rel: "昨天",
+      dateNum: "17",
+      sub: "12月 · 周四",
+      time: "09:30",
+      text: "想试试把「碎碎念」并进「日常」，不然两个标签意思太接近，每次打标都要犹豫两秒。",
+      tags: ["碎碎念"],
+    },
+    {
+      id: 105,
+      day: "2026-12-14",
+      rel: "",
+      dateNum: "14",
+      sub: "12月 · 周一",
+      time: "20:05",
+      text: "第 50 周小结：推进节奏比上周稳了很多，留出整块时间写设计稿确实值得。",
+      tags: ["周记"],
+    },
+    {
+      id: 106,
+      day: "2026-12-14",
+      rel: "",
+      dateNum: "14",
+      sub: "12月 · 周一",
+      time: "11:20",
+      text: "顺手记一句没有打标签的灵光，用来确认「无标签」频道不受标签改名影响。",
+      tags: [],
+    },
+  ];
+
+  const SCHEME_NOTES = {
+    a: {
+      title: "方案 A · 一站式轻浮层（推荐）",
+      summary: "把日记标签「名称 + 颜色 + 清理」三个属性收进同一份 268px 轻量暖纸浮层，侧栏与 TagPicker 两处共用同一套心智。",
+      points: [
+        "<b>侧栏可见入口</b>：补齐悬停 <code>⋯</code>（替换计数位、行宽零抖动），保留右键菜单，两者都弹出这份轻浮层，顺手消灭原来 7 行竖排颜色右键菜单。",
+        "<b>改名 + 改色一步到位</b>：名称输入框默认聚焦并全选，未改时不冒多余按钮；一改即出紧凑「保存」，回车生效；七色圆点即点即换。",
+        "<b>安全撞名合并</b>：若输入已有标签名，原位展开暖黄影响提示并切为「合并」按钮，<b>失焦绝不静默合并</b>。",
+        "<b>TagPicker 二级页零割裂</b>：卡片 <code>#</code> 与输入条 <code># 标签</code> 点 <code>⋯</code> 进入的正是同一个面板，左上角多一枚返回箭头。",
+      ],
+      meta: "<b>涉及改动</b>：新增 <code>TagManagePanel</code> 复用（<code>DiaryNav</code> + <code>TagPicker</code>）；主进程新增 <code>rename-diary-tag-setting</code> 事务。",
+    },
+    b: {
+      title: "方案 B · 全站统一弹窗",
+      summary: "严格对齐桌面端卡片 / 文章 / 待办 / PDF / 音视频的标签管理范式：菜单里点「重命名…」，统一拉起标准 <code>RenameTagDialog</code>。",
+      points: [
+        "<b>零学习成本</b>：与其他 5 个内容模块的侧栏标签完全同构，复用现成 <code>RenameTagDialog</code>（含 impact 合并说明与主按钮变「合并」）。",
+        "<b>侧栏下拉菜单精简</b>：悬停 <code>⋯</code> 与右键菜单顶部放「重命名…」，中间用紧凑 7 色圆点横排取代 7 行单选，底部「清理这个标签…」。",
+        "<b>TagPicker 最小改动</b>：保留现有只读标签药丸 + 七色圆点，只在底部清理上方补一行「重命名…」。",
+        "<b>主要权衡</b>：想在 <code>TagPicker</code> 里同时改名和改色需要进出一次模态弹窗，连贯性不如方案 A。",
+      ],
+      meta: "<b>涉及改动</b>：扩展 <code>RenameTagDialog</code> 支持 <code>entity: \"diary\"</code>；<code>DiaryNav</code> 补悬停 <code>⋯</code> + 紧凑色板菜单。",
+    },
+    c: {
+      title: "方案 C · 侧栏行内 + 浮层原位",
+      summary: "把「无弹窗」推到极致：侧栏改名像文件树一样行内原位编辑，TagPicker 内同样原位改名。",
+      points: [
+        "<b>侧栏行内编辑</b>：侧栏 <code>⋯</code> / 右键选「重命名」后，该标签行原位变成带色点的输入框，<code>Enter</code> 保存、<code>Esc</code> 取消。",
+        "<b>撞名升级确认</b>：侧栏宽仅 224px，行内不适合塞合并警告，输入已有标签名按回车时自动弹出合并确认框（或报错提示）。",
+        "<b>TagPicker 原位改名</b>：与方案 A 相同，二级面板直接编辑名称与颜色，不弹模态打断。",
+        "<b>主要权衡</b>：交互状态拆成「侧栏行内态 + 侧栏菜单 + Picker 原位态 + 撞名弹窗」四段，实现与维护略重。",
+      ],
+      meta: "<b>涉及改动</b>：<code>DiaryNav</code> 增加行内编辑态与菜单；<code>TagPicker</code> 改为原位名称输入；撞名走确认弹窗。",
+    },
+  };
+
+  /* ===== 状态 ===== */
+  let state = {
+    scheme: "a",
+    collisionPolicy: "merge", // "merge" | "block"
+    tags: structuredClone(INITIAL_TAGS),
+    moments: structuredClone(INITIAL_MOMENTS),
+    scope: { kind: "all" }, // { kind: "all" } | { kind: "tag", tag } | { kind: "untagged" }
+    composerTags: [],
+    // 浮层：null | { kind: "sidebar-edit", tag, x, y } | { kind: "sidebar-menu", tag, x, y } | { kind: "picker", source, momentId?, x, y, managing?: string | null, query?: string }
+    popover: null,
+    // 方案 C 侧栏行内重命名：{ tag, value } | null
+    inlineRename: null,
+    // 弹窗：null | { kind: "rename", tag, value } | { kind: "clear", tag } | { kind: "merge-confirm", from, to }
+    dialog: null,
+    toastTimer: null,
+  };
+
+  const $ = id => document.getElementById(id);
+
+  function cloneInitial() {
+    state.tags = structuredClone(INITIAL_TAGS);
+    state.moments = structuredClone(INITIAL_MOMENTS);
+    state.scope = { kind: "all" };
+    state.composerTags = [];
+    state.popover = null;
+    state.inlineRename = null;
+    state.dialog = null;
+  }
+
+  function normalizeTagName(raw) {
+    return raw.trim().replace(/^#+/, "").trim();
+  }
+
+  function getCounts() {
+    const map = new Map();
+    for (const m of state.moments) {
+      for (const t of m.tags) map.set(t, (map.get(t) || 0) + 1);
+    }
+    return map;
+  }
+
+  function getRankedTags() {
+    const counts = getCounts();
+    return [...state.tags].sort(
+      (a, b) => (counts.get(b.name) || 0) - (counts.get(a.name) || 0) || a.sort - b.sort
+    );
+  }
+
+  function colorOf(name) {
+    return state.tags.find(t => t.name === name)?.color || "gray";
+  }
+
+  function showToast(text) {
+    const slot = $("toastSlot");
+    slot.innerHTML = `<div class="toast">${escapeHtml(text)}</div>`;
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => {
+      slot.innerHTML = "";
+    }, 2800);
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, ch => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    }[ch]));
+  }
+
+  /* ===== 核心业务操作：改名 / 合并 / 改色 / 清理 ===== */
+  function commitRename(from, rawNext) {
+    const next = normalizeTagName(rawNext);
+    if (!next || next === from) return { ok: false, reason: "noop" };
+
+    const existing = state.tags.find(t => t.name === next);
+    if (existing && state.collisionPolicy === "block") {
+      return { ok: false, reason: "exists" };
+    }
+
+    const counts = getCounts();
+    const affected = counts.get(from) || 0;
+
+    if (existing) {
+      // 合并：删除旧标签记录，保留目标标签颜色与排序；所有携带旧标签的条目替换为目标并去重
+      state.tags = state.tags.filter(t => t.name !== from);
+      state.moments = state.moments.map(m =>
+        m.tags.includes(from)
+          ? { ...m, tags: [...new Set(m.tags.map(t => (t === from ? next : t)))] }
+          : m
+      );
+      if (state.scope.kind === "tag" && state.scope.tag === from) {
+        state.scope = { kind: "tag", tag: next };
+      }
+      state.composerTags = [...new Set(state.composerTags.map(t => (t === from ? next : t)))];
+      showToast(`已将「${from}」合并到「${next}」（共 ${getCounts().get(next) || 0} 条）`);
+      return { ok: true, merged: true, next };
+    } else {
+      // 常规改名：保留颜色与排序
+      state.tags = state.tags.map(t => (t.name === from ? { ...t, name: next } : t));
+      state.moments = state.moments.map(m =>
+        m.tags.includes(from)
+          ? { ...m, tags: [...new Set(m.tags.map(t => (t === from ? next : t)))] }
+          : m
+      );
+      if (state.scope.kind === "tag" && state.scope.tag === from) {
+        state.scope = { kind: "tag", tag: next };
+      }
+      state.composerTags = [...new Set(state.composerTags.map(t => (t === from ? next : t)))];
+      showToast(`已重命名为「${next}」${affected ? `（已更新 ${affected} 条碎碎念）` : ""}`);
+      return { ok: true, merged: false, next };
+    }
+  }
+
+  function commitRecolor(name, color) {
+    state.tags = state.tags.map(t => (t.name === name ? { ...t, color } : t));
+    render();
+  }
+
+  function commitClear(name) {
+    state.tags = state.tags.filter(t => t.name !== name);
+    state.moments = state.moments.map(m => ({ ...m, tags: m.tags.filter(t => t !== name) }));
+    if (state.scope.kind === "tag" && state.scope.tag === name) {
+      state.scope = { kind: "all" };
+    }
+    state.composerTags = state.composerTags.filter(t => t !== name);
+    state.dialog = null;
+    state.popover = null;
+    showToast(`已清理标签「${name}」`);
+    render();
+  }
+
+  function setScope(nextScope) {
+    state.scope = nextScope;
+    state.composerTags = nextScope.kind === "tag" ? [nextScope.tag] : [];
+    state.popover = null;
+    state.inlineRename = null;
+    render();
+  }
+
+  function toggleMomentTag(momentId, tagName) {
+    if (!state.tags.some(t => t.name === tagName)) {
+      const palette = TAG_COLORS.filter(c => c !== "gray");
+      state.tags.push({
+        name: tagName,
+        color: palette[state.tags.length % palette.length],
+        sort: state.tags.length,
+      });
+    }
+    if (momentId === "composer") {
+      state.composerTags = state.composerTags.includes(tagName)
+        ? state.composerTags.filter(t => t !== tagName)
+        : [...state.composerTags, tagName];
+    } else {
+      state.moments = state.moments.map(m => {
+        if (m.id !== momentId) return m;
+        const has = m.tags.includes(tagName);
+        return { ...m, tags: has ? m.tags.filter(t => t !== tagName) : [...m.tags, tagName] };
+      });
+    }
+    render();
+  }
+
+  /* ===== 定位辅助（相对 appShell） ===== */
+  function anchorPos(el, preferRight = false, panelWidth = 268, panelHeight = 250) {
+    const shell = $("appShell").getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    let x = preferRight ? r.right - shell.left + 6 : r.left - shell.left;
+    let y = preferRight ? r.top - shell.top : r.bottom - shell.top + 6;
+    if (x + panelWidth > shell.width - 10) x = Math.max(10, shell.width - panelWidth - 10);
+    if (y + panelHeight > shell.height - 10) y = Math.max(10, r.top - shell.top - panelHeight - 6);
+    return { x: Math.max(10, Math.round(x)), y: Math.max(10, Math.round(y)) };
+  }
+
+  /* ===== 图标 SVG ===== */
+  const ICON = {
+    more: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/><circle cx="5" cy="12" r="1.2"/></svg>`,
+    hash: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="20" y1="9" y2="9"/><line x1="4" x2="20" y1="15" y2="15"/><line x1="10" x2="8" y1="3" y2="21"/><line x1="16" x2="14" y1="3" y2="21"/></svg>`,
+    pencil: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>`,
+    eraser: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></svg>`,
+    back: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>`,
+    check: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>`,
+    x: `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>`,
+    plus: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>`,
+  };
+
+  /* ===== 渲染主视图 ===== */
+  function render() {
+    renderSidebar();
+    renderToolbar();
+    renderStream();
+    renderComposer();
+    renderOverlay();
+    renderNotes();
+  }
+
+  function renderSidebar() {
+    const rootBtn = $("navDiaryRoot");
+    rootBtn.className = "sb-item " + (state.scope.kind === "all" ? "current" : "section-parent");
+    rootBtn.onclick = () => setScope({ kind: "all" });
+
+    const counts = getCounts();
+    const ranked = getRankedTags();
+    const untagged = state.moments.filter(m => !m.tags.length).length;
+    const container = $("sidebarTagList");
+
+    let html = "";
+    for (const tag of ranked) {
+      const active = state.scope.kind === "tag" && state.scope.tag === tag.name;
+      const menuOpen =
+        (state.popover?.kind === "sidebar-edit" || state.popover?.kind === "sidebar-menu") &&
+        state.popover.tag === tag.name;
+
+      if (state.inlineRename && state.inlineRename.tag === tag.name) {
+        html += `
+          <div class="sb-sub-wrap">
+            <span class="sb-sub-indent"></span>
+            <div class="sb-inline-edit">
+              <span class="tag-dot sm" data-color="${tag.color}"></span>
+              <input id="inlineRenameInput" value="${escapeHtml(state.inlineRename.value)}" aria-label="重命名标签" />
+            </div>
+          </div>`;
+        continue;
+      }
+
+      html += `
+        <div class="sb-sub-wrap">
+          <span class="sb-sub-indent"></span>
+          <div class="sb-sub ${active ? "active" : ""} ${menuOpen ? "menu-open" : ""}" data-sb-tag="${escapeHtml(tag.name)}">
+            <button type="button" class="sb-sub-btn" data-select-tag="${escapeHtml(tag.name)}">
+              <span class="tag-dot sm" data-color="${tag.color}"></span>
+              <span class="sb-sub-name">${escapeHtml(tag.name)}</span>
+            </button>
+            <span class="sb-slot">
+              <span class="sb-count">${counts.get(tag.name) || 0}</span>
+              <button type="button" class="sb-more" title="编辑标签" aria-label="编辑标签 ${escapeHtml(tag.name)}" data-sb-more="${escapeHtml(tag.name)}">${ICON.more}</button>
+            </span>
+          </div>
+        </div>`;
+    }
+
+    if (untagged > 0) {
+      const active = state.scope.kind === "untagged";
+      html += `
+        <div class="sb-sub-wrap">
+          <span class="sb-sub-indent"></span>
+          <div class="sb-sub ${active ? "active" : ""}">
+            <button type="button" class="sb-sub-btn" id="selectUntaggedBtn">
+              <span style="display:grid;place-items:center;width:8px;color:var(--tau-ink-3);">${ICON.hash}</span>
+              <span class="sb-sub-name">无标签</span>
+            </button>
+            <span class="sb-slot"><span class="sb-count">${untagged}</span></span>
+          </div>
+        </div>`;
+    }
+
+    container.innerHTML = html;
+
+    // 绑定事件
+    container.querySelectorAll("[data-select-tag]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const name = btn.getAttribute("data-select-tag");
+        if (state.scope.kind === "tag" && state.scope.tag === name) setScope({ kind: "all" });
+        else setScope({ kind: "tag", tag: name });
+      });
+    });
+
+    const untaggedBtn = $("selectUntaggedBtn");
+    if (untaggedBtn) {
+      untaggedBtn.addEventListener("click", () => {
+        if (state.scope.kind === "untagged") setScope({ kind: "all" });
+        else setScope({ kind: "untagged" });
+      });
+    }
+
+    const openSidebarTrigger = (tagName, anchorEl) => {
+      const pos = anchorPos(anchorEl, true, state.scheme === "a" ? 268 : 204, state.scheme === "a" ? 240 : 160);
+      if (state.scheme === "a") {
+        state.popover = { kind: "sidebar-edit", tag: tagName, draft: tagName, ...pos };
+      } else {
+        state.popover = { kind: "sidebar-menu", tag: tagName, ...pos };
+      }
+      state.inlineRename = null;
+      render();
+    };
+
+    container.querySelectorAll("[data-sb-more]").forEach(btn => {
+      btn.addEventListener("click", e => {
+        e.stopPropagation();
+        const tagName = btn.getAttribute("data-sb-more");
+        openSidebarTrigger(tagName, btn.closest(".sb-sub"));
+      });
+    });
+
+    container.querySelectorAll("[data-sb-tag]").forEach(row => {
+      row.addEventListener("contextmenu", e => {
+        e.preventDefault();
+        const tagName = row.getAttribute("data-sb-tag");
+        openSidebarTrigger(tagName, row);
+      });
+    });
+
+    // 方案 C 行内输入框聚焦与按键
+    const inlineInput = $("inlineRenameInput");
+    if (inlineInput) {
+      inlineInput.focus();
+      inlineInput.select();
+      const submitInline = () => {
+        if (!state.inlineRename) return;
+        const { tag } = state.inlineRename;
+        const next = normalizeTagName(inlineInput.value);
+        if (!next || next === tag) {
+          state.inlineRename = null;
+          render();
+          return;
+        }
+        const exists = state.tags.some(t => t.name === next);
+        if (exists) {
+          if (state.collisionPolicy === "block") {
+            showToast(`「${next}」已存在，请选择其他名称`);
+            inlineInput.focus();
+            inlineInput.select();
+            return;
+          }
+          // 撞名升格确认框
+          state.inlineRename = null;
+          state.dialog = { kind: "merge-confirm", from: tag, to: next };
+          render();
+          return;
+        }
+        commitRename(tag, next);
+        state.inlineRename = null;
+        render();
+      };
+      inlineInput.addEventListener("keydown", e => {
+        if (e.isComposing) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          submitInline();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          state.inlineRename = null;
+          render();
+        }
+      });
+      inlineInput.addEventListener("blur", () => {
+        // 失焦取消未提交的撞名，非撞名则轻柔提交
+        if (!state.inlineRename) return;
+        const { tag } = state.inlineRename;
+        const next = normalizeTagName(inlineInput.value);
+        if (next && next !== tag && !state.tags.some(t => t.name === next)) {
+          commitRename(tag, next);
+        }
+        state.inlineRename = null;
+        render();
+      });
+    }
+  }
+
+  function renderToolbar() {
+    const filtered = getFilteredMoments();
+    let scopeHtml = "";
+    if (state.scope.kind === "tag") {
+      const name = state.scope.tag;
+      scopeHtml = `
+        <span class="diary-slash">/</span>
+        <button type="button" class="tau-tag" data-color="${colorOf(name)}" id="clearScopeTag" title="回到全部日记">
+          <span class="t-dot"></span>
+          <span class="t-txt">${escapeHtml(name)}</span>
+          <span class="t-x">${ICON.x}</span>
+        </button>`;
+    } else if (state.scope.kind === "untagged") {
+      scopeHtml = `
+        <span class="diary-slash">/</span>
+        <button type="button" class="tau-tag" data-color="gray" id="clearScopeTag" title="回到全部日记">
+          <span class="t-txt">无标签</span>
+          <span class="t-x">${ICON.x}</span>
+        </button>`;
+    }
+
+    const summaryHtml =
+      state.scope.kind === "all"
+        ? `<span>本月 <b>${state.moments.length}</b> 条</span><span style="color:var(--tau-ink-3)">·</span><span>连续记录 <b>6</b> 天</span>`
+        : `<span><b>${filtered.length}</b> 条</span>`;
+
+    $("diaryToolbar").innerHTML = `
+      <h1 class="diary-title">日记 ${scopeHtml}</h1>
+      <div class="diary-summary">${summaryHtml}</div>`;
+
+    const clearBtn = $("clearScopeTag");
+    if (clearBtn) clearBtn.addEventListener("click", () => setScope({ kind: "all" }));
+  }
+
+  function getFilteredMoments() {
+    if (state.scope.kind === "tag") {
+      return state.moments.filter(m => m.tags.includes(state.scope.tag));
+    }
+    if (state.scope.kind === "untagged") {
+      return state.moments.filter(m => !m.tags.length);
+    }
+    return state.moments;
+  }
+
+  function renderStream() {
+    const filtered = getFilteredMoments();
+    const groups = [];
+    for (const m of filtered) {
+      const last = groups[groups.length - 1];
+      if (last && last.day === m.day) last.items.push(m);
+      else groups.push({ day: m.day, rel: m.rel, dateNum: m.dateNum, sub: m.sub, items: [m] });
+    }
+
+    if (!groups.length) {
+      $("diaryStream").innerHTML = `
+        <div style="text-align:center;padding:84px 20px;color:var(--tau-ink-3);">
+          <div style="font-size:14px;color:var(--tau-ink-2);font-weight:500;margin-bottom:4px;">这个频道下还没有记录</div>
+          <div style="font-size:12px;">在下方写一条，会自动带上当前标签。</div>
+        </div>`;
+      return;
+    }
+
+    $("diaryStream").innerHTML = groups.map(g => `
+      <div class="day-row">
+        <div class="day-col">
+          ${g.rel ? `<div class="day-rel">${g.rel}</div>` : ""}
+          <div class="day-num">${g.dateNum}</div>
+          <div class="day-sub">${g.sub}</div>
+        </div>
+        <div class="moments-col">
+          ${g.items.map(m => {
+            const isOpen = state.popover?.kind === "picker" && state.popover.momentId === m.id;
+            return `
+              <article class="moment ${isOpen ? "picker-open" : ""}" data-moment-id="${m.id}">
+                <div class="moment-head">
+                  <span class="moment-time">${m.time}</span>
+                  <div class="moment-acts">
+                    <button type="button" class="icon-btn" title="标签" aria-label="编辑标签" aria-expanded="${isOpen}" data-open-picker="${m.id}">${ICON.hash}</button>
+                    <button type="button" class="icon-btn" title="更多" aria-label="更多" disabled style="opacity:.45;cursor:default;">${ICON.more}</button>
+                  </div>
+                </div>
+                <p class="moment-body">${escapeHtml(m.text)}</p>
+                ${m.tags.length ? `
+                  <div class="moment-tags">
+                    ${m.tags.map(t => `
+                      <button type="button" class="tau-tag" data-color="${colorOf(t)}" data-chip-tag="${escapeHtml(t)}" title="只看「${escapeHtml(t)}」">
+                        <span class="t-dot"></span>
+                        <span class="t-txt">${escapeHtml(t)}</span>
+                      </button>`).join("")}
+                  </div>` : ""}
+              </article>`;
+          }).join("")}
+        </div>
+      </div>`).join("");
+
+    $("diaryStream").querySelectorAll("[data-chip-tag]").forEach(btn => {
+      btn.addEventListener("click", () => setScope({ kind: "tag", tag: btn.getAttribute("data-chip-tag") }));
+    });
+
+    $("diaryStream").querySelectorAll("[data-open-picker]").forEach(btn => {
+      btn.addEventListener("click", e => {
+        e.stopPropagation();
+        const momentId = Number(btn.getAttribute("data-open-picker"));
+        if (state.popover?.kind === "picker" && state.popover.momentId === momentId) {
+          state.popover = null;
+        } else {
+          const pos = anchorPos(btn, false, 268, 286);
+          state.popover = { kind: "picker", momentId, managing: null, query: "", draft: "", ...pos };
+        }
+        render();
+      });
+    });
+  }
+
+  function renderComposer() {
+    const chips = state.composerTags.map(name => `
+      <span class="tau-tag" data-color="${colorOf(name)}">
+        <span class="t-dot"></span>
+        <span class="t-txt">${escapeHtml(name)}</span>
+        <span class="t-x" data-remove-composer-tag="${escapeHtml(name)}" title="移除">${ICON.x}</span>
+      </span>`).join("");
+
+    $("composerDock").innerHTML = `
+      <div class="composer-now">
+        <b>此刻</b>
+        <span>22:14</span>
+      </div>
+      <div class="composer-box">
+        <div class="composer-placeholder">此刻在想什么？</div>
+        <div class="composer-bar">
+          ${chips}
+          <button type="button" class="composer-tag-btn" id="composerTagTrigger">${ICON.hash}<span>标签</span></button>
+        </div>
+      </div>`;
+
+    $("composerDock").querySelectorAll("[data-remove-composer-tag]").forEach(x => {
+      x.addEventListener("click", e => {
+        e.stopPropagation();
+        const name = x.getAttribute("data-remove-composer-tag");
+        state.composerTags = state.composerTags.filter(t => t !== name);
+        render();
+      });
+    });
+
+    $("composerTagTrigger").addEventListener("click", e => {
+      e.stopPropagation();
+      if (state.popover?.kind === "picker" && state.popover.momentId === "composer") {
+        state.popover = null;
+      } else {
+        const pos = anchorPos(e.currentTarget, false, 268, 286);
+        state.popover = { kind: "picker", momentId: "composer", managing: null, query: "", draft: "", ...pos };
+      }
+      render();
+    });
+  }
+
+  /* ===== 渲染浮层与弹窗 ===== */
+  function renderOverlay() {
+    const root = $("overlayRoot");
+    let html = "";
+
+    // 1. 方案 A 侧栏轻浮层
+    if (state.popover?.kind === "sidebar-edit") {
+      const tag = state.tags.find(t => t.name === state.popover.tag);
+      if (tag) {
+        html += `
+          <div class="float-layer popover-panel" style="left:${state.popover.x}px;top:${state.popover.y}px;" data-stop-close>
+            ${renderManagePanelHtml(tag, false, state.popover.draft ?? tag.name)}
+          </div>`;
+      }
+    }
+
+    // 2. 方案 B / C 侧栏下拉菜单
+    if (state.popover?.kind === "sidebar-menu") {
+      const tag = state.tags.find(t => t.name === state.popover.tag);
+      if (tag) {
+        html += `
+          <div class="float-layer ctx-menu" style="left:${state.popover.x}px;top:${state.popover.y}px;" data-stop-close>
+            <button type="button" class="mi" id="ctxRenameBtn">${ICON.pencil}<span>${state.scheme === "b" ? "重命名…" : "重命名"}</span></button>
+            <div class="m-sep"></div>
+            <div class="m-group">颜色</div>
+            <div class="m-colors">
+              ${TAG_COLORS.map(c => `
+                <button type="button" class="color-btn" role="radio" aria-checked="${tag.color === c}" title="${COLOR_LABELS[c]}" data-recolor="${c}" data-target-tag="${escapeHtml(tag.name)}">
+                  <span class="swatch" data-color="${c}"></span>
+                </button>`).join("")}
+            </div>
+            <div class="m-sep"></div>
+            <button type="button" class="mi danger" id="ctxClearBtn">${ICON.eraser}<span>清理这个标签…</span></button>
+          </div>`;
+      }
+    }
+
+    // 3. TagPicker 浮层（卡片 # / 输入条 # 标签）
+    if (state.popover?.kind === "picker") {
+      const p = state.popover;
+      const managed = p.managing ? state.tags.find(t => t.name === p.managing) : null;
+      if (managed) {
+        const inner =
+          state.scheme === "b"
+            ? renderManagePanelSchemeBHtml(managed)
+            : renderManagePanelHtml(managed, true, p.draft ?? managed.name);
+        html += `
+          <div class="float-layer popover-panel" style="left:${p.x}px;top:${p.y}px;" data-stop-close>
+            ${inner}
+          </div>`;
+      } else {
+      html += `
+        <div class="float-layer popover-panel" style="left:${p.x}px;top:${p.y}px;" data-stop-close>
+          <div class="tp-body">
+            <label class="tp-search">
+              <span style="color:var(--tau-ink-3);display:grid;place-items:center;">${ICON.hash}</span>
+              <input id="pickerSearchInput" value="${escapeHtml(p.query || "")}" placeholder="搜索或新建标签…" />
+            </label>
+            <div class="tp-list tau-scroll" id="tpListSlot">${renderPickerListHtml(p)}</div>
+            <div class="tp-foot">
+              <span>悬停行末 ⋯ 编辑标签</span>
+            </div>
+          </div>
+        </div>`;
+      }
+    }
+
+    // 4. 弹窗（方案 B 重命名弹窗 / 方案 C 撞名确认 / 清理确认）
+    if (state.dialog?.kind === "rename") {
+      const counts = getCounts();
+      const from = state.dialog.tag;
+      const fromCount = counts.get(from) || 0;
+      const val = state.dialog.value;
+      const info = evaluateRename(from, val);
+
+      html += `
+        <div class="dialog-scrim" id="dialogScrim">
+          <div class="dialog-box" data-stop-close>
+            <h3 class="dialog-title">重命名标签</h3>
+            <p class="dialog-sub">「${escapeHtml(from)}」用在 ${fromCount} 条碎碎念上</p>
+            <input class="dialog-input" id="dialogRenameInput" value="${escapeHtml(val)}" placeholder="输入新的标签名" />
+            <div id="dialogImpactSlot">${renderDialogImpactHtml(info)}</div>
+            <div class="dialog-foot">
+              <button type="button" class="btn secondary" id="dialogCancel">取消</button>
+              <button type="button" class="btn primary" id="dialogSubmit" ${!info.canSubmit ? "disabled" : ""}>
+                ${info.merging ? "合并" : "重命名"}
+              </button>
+            </div>
+          </div>
+        </div>`;
+    } else if (state.dialog?.kind === "merge-confirm") {
+      const counts = getCounts();
+      const { from, to } = state.dialog;
+      html += `
+        <div class="dialog-scrim" id="dialogScrim">
+          <div class="dialog-box" data-stop-close>
+            <h3 class="dialog-title">合并同名标签</h3>
+            <p class="dialog-sub">「${escapeHtml(to)}」已存在（${counts.get(to) || 0} 条碎碎念）。</p>
+            <div class="dialog-impact">
+              确认后将把「${escapeHtml(from)}」下的 ${counts.get(from) || 0} 条碎碎念并入「${escapeHtml(to)}」并沿用其颜色，同条重复标签自动去重。
+            </div>
+            <div class="dialog-foot">
+              <button type="button" class="btn secondary" id="dialogCancel">取消</button>
+              <button type="button" class="btn primary" id="dialogConfirmMerge">合并</button>
+            </div>
+          </div>
+        </div>`;
+    } else if (state.dialog?.kind === "clear") {
+      const counts = getCounts();
+      const name = state.dialog.tag;
+      const c = counts.get(name) || 0;
+      html += `
+        <div class="dialog-scrim" id="dialogScrim">
+          <div class="dialog-box" data-stop-close>
+            <h3 class="dialog-title">清理标签「${escapeHtml(name)}」</h3>
+            <p class="dialog-sub">标签会从标签列表里删除，并从所有碎碎念上移除；碎碎念本身不受影响。</p>
+            ${c ? `<div class="dialog-impact danger">${c} 条碎碎念会失去这个标签</div>` : ""}
+            <div class="dialog-foot">
+              <button type="button" class="btn secondary" id="dialogCancel">取消</button>
+              <button type="button" class="btn danger" id="dialogConfirmClear">清理</button>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    root.innerHTML = html;
+    bindOverlayEvents(root);
+  }
+
+  function evaluateRename(from, draft) {
+    const counts = getCounts();
+    const count = counts.get(from) || 0;
+    const next = normalizeTagName(draft);
+    const dirty = draft !== from;
+    const empty = dirty && !next;
+    const existing = next && next !== from ? state.tags.find(t => t.name === next) : null;
+    const merging = Boolean(existing && state.collisionPolicy === "merge");
+    const blocked = Boolean(existing && state.collisionPolicy === "block");
+    const canSubmit = Boolean(next && next !== from && !blocked);
+    return { count, next, dirty, empty, existing, existingCount: existing ? (counts.get(next) || 0) : 0, merging, blocked, canSubmit };
+  }
+
+  function renderDialogImpactHtml(info) {
+    if (info.merging) {
+      return `<div class="dialog-impact">「${escapeHtml(info.next)}」已经存在（${info.existingCount} 条碎碎念），确定后两个标签合并为「${escapeHtml(info.next)}」，并沿用其颜色。</div>`;
+    }
+    if (info.blocked) {
+      return `<div class="dialog-impact danger">已存在同名标签「${escapeHtml(info.next)}」，请换一个名称。</div>`;
+    }
+    return "";
+  }
+
+  function renderManageFeedbackHtml(info) {
+    if (info.empty) return `<div class="tm-banner error">标签名不能为空</div>`;
+    if (info.blocked) return `<div class="tm-banner error">已存在同名标签「${escapeHtml(info.next)}」</div>`;
+    if (info.merging) {
+      return `<div class="tm-banner merge">「${escapeHtml(info.next)}」已存在（${info.existingCount} 条），确认后将合并并沿用其颜色。</div>`;
+    }
+    if (info.canSubmit) return `<div class="tm-msg">回车保存，将同步更新 ${info.count} 条碎碎念</div>`;
+    return "";
+  }
+
+  function renderPickerListHtml(p) {
+    const selected =
+      p.momentId === "composer"
+        ? state.composerTags
+        : state.moments.find(m => m.id === p.momentId)?.tags || [];
+    const counts = getCounts();
+    const q = (p.query || "").trim();
+    const list = getRankedTags().filter(t => t.name.toLowerCase().includes(q.toLowerCase()));
+    const creatable = q && !state.tags.some(t => t.name === q) ? q : null;
+    return (
+      list.map(t => `
+        <div class="tp-row" data-toggle-tag="${escapeHtml(t.name)}">
+          <span class="tp-check">${selected.includes(t.name) ? ICON.check : ""}</span>
+          <span class="tag-dot" data-color="${t.color}"></span>
+          <span class="tp-name">${escapeHtml(t.name)}</span>
+          <span class="tp-cnt">${counts.get(t.name) || 0}</span>
+          <button type="button" class="tp-more" title="重命名、颜色与清理" data-manage-tag="${escapeHtml(t.name)}">${ICON.more}</button>
+        </div>`).join("") +
+      (creatable
+        ? `<div class="tp-row" style="color:var(--tau-accent-text);" data-create-tag="${escapeHtml(creatable)}">
+            ${ICON.plus}
+            <span class="tp-name">创建「${escapeHtml(creatable)}」</span>
+          </div>`
+        : "")
+    );
+  }
+
+  /* 方案 A / C 的原位管理面板 HTML */
+  function renderManagePanelHtml(tag, withBack, draft) {
+    const info = evaluateRename(tag.name, draft);
+    const rowCls = info.empty || info.blocked ? "err" : info.merging ? "warn" : "";
+
+    return `
+      <div class="tm-wrap">
+        <div class="tm-head">
+          ${withBack ? `<button type="button" class="icon-btn" id="tmBackBtn" title="返回">${ICON.back}</button>` : ""}
+          <span class="tm-head-label">编辑标签</span>
+          <span class="tm-count">${info.count} 条</span>
+        </div>
+        <div class="tm-input-row ${rowCls}" id="tmInputRow">
+          <span class="tag-dot" data-color="${tag.color}"></span>
+          <input id="tmNameInput" value="${escapeHtml(draft)}" placeholder="输入标签名…" aria-label="标签名称" />
+          <span id="tmSaveSlot">${info.canSubmit ? `<button type="button" class="tm-save-inline ${info.merging ? "warn-btn" : ""}" id="tmSaveBtn">${info.merging ? "合并" : "保存"}</button>` : ""}</span>
+        </div>
+        <div id="tmFeedbackSlot">${renderManageFeedbackHtml(info)}</div>
+        <div class="tm-section-label">颜色</div>
+        <div class="color-row">
+          ${TAG_COLORS.map(c => `
+            <button type="button" class="color-btn" role="radio" aria-checked="${tag.color === c}" title="${COLOR_LABELS[c]}" data-recolor="${c}" data-target-tag="${escapeHtml(tag.name)}">
+              <span class="swatch" data-color="${c}"></span>
+            </button>`).join("")}
+        </div>
+        <div class="tm-sep"></div>
+        <button type="button" class="tm-action-btn danger" id="tmClearBtn">
+          ${ICON.eraser}
+          <span>清理这个标签…</span>
+        </button>
+      </div>`;
+  }
+
+  /* 方案 B 的 TagPicker 二级管理面板 HTML（保留只读 pill + 补「重命名…」按钮） */
+  function renderManagePanelSchemeBHtml(tag) {
+    const count = getCounts().get(tag.name) || 0;
+    return `
+      <div class="tm-wrap">
+        <div class="tm-head">
+          <button type="button" class="icon-btn" id="tmBackBtn" title="返回">${ICON.back}</button>
+          <span class="tau-tag" data-color="${tag.color}" style="cursor:default;">
+            <span class="t-dot"></span>
+            <span class="t-txt">${escapeHtml(tag.name)}</span>
+          </span>
+          <span class="tm-count">${count} 条</span>
+        </div>
+        <div class="color-row">
+          ${TAG_COLORS.map(c => `
+            <button type="button" class="color-btn" role="radio" aria-checked="${tag.color === c}" title="${COLOR_LABELS[c]}" data-recolor="${c}" data-target-tag="${escapeHtml(tag.name)}">
+              <span class="swatch" data-color="${c}"></span>
+            </button>`).join("")}
+        </div>
+        <div class="tm-sep"></div>
+        <button type="button" class="tm-action-btn" id="tmRenameDialogBtn">
+          ${ICON.pencil}
+          <span>重命名…</span>
+        </button>
+        <button type="button" class="tm-action-btn danger" id="tmClearBtn">
+          ${ICON.eraser}
+          <span>清理这个标签…</span>
+        </button>
+      </div>`;
+  }
+
+  function bindOverlayEvents(root) {
+    root.querySelectorAll("[data-stop-close]").forEach(el => {
+      el.addEventListener("click", e => e.stopPropagation());
+    });
+
+    // 颜色切换（即时落库）
+    root.querySelectorAll("[data-recolor]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const color = btn.getAttribute("data-recolor");
+        const target = btn.getAttribute("data-target-tag");
+        commitRecolor(target, color);
+      });
+    });
+
+    // 返回 TagPicker 列表
+    const backBtn = $("tmBackBtn");
+    if (backBtn) {
+      backBtn.addEventListener("click", () => {
+        if (state.popover?.kind === "picker") {
+          state.popover.managing = null;
+          render();
+        }
+      });
+    }
+
+    // 方案 A / C 面板内名称输入
+    const tmInput = $("tmNameInput");
+    if (tmInput) {
+      // 仅首次打开或未处于输入状态时自动聚焦全选
+      if (document.activeElement !== tmInput) {
+        tmInput.focus();
+        const len = tmInput.value.length;
+        tmInput.setSelectionRange(0, len);
+      }
+      const currentTag =
+        state.popover?.kind === "sidebar-edit"
+          ? state.popover.tag
+          : state.popover?.managing;
+
+      const doCommit = () => {
+        const res = commitRename(currentTag, tmInput.value);
+        if (res.ok) {
+          if (state.popover?.kind === "sidebar-edit") {
+            state.popover = null;
+          } else if (state.popover?.kind === "picker") {
+            state.popover.managing = res.next;
+            state.popover.draft = res.next;
+          }
+          render();
+        }
+      };
+
+      const updateTmFeedback = () => {
+        if (!state.popover) return;
+        state.popover.draft = tmInput.value;
+        const info = evaluateRename(currentTag, tmInput.value);
+        const row = $("tmInputRow");
+        if (row) {
+          row.className = "tm-input-row " + (info.empty || info.blocked ? "err" : info.merging ? "warn" : "");
+        }
+        const saveSlot = $("tmSaveSlot");
+        if (saveSlot) {
+          saveSlot.innerHTML = info.canSubmit
+            ? `<button type="button" class="tm-save-inline ${info.merging ? "warn-btn" : ""}" id="tmSaveBtn">${info.merging ? "合并" : "保存"}</button>`
+            : "";
+          const btn = $("tmSaveBtn");
+          if (btn) btn.addEventListener("click", doCommit);
+        }
+        const fbSlot = $("tmFeedbackSlot");
+        if (fbSlot) fbSlot.innerHTML = renderManageFeedbackHtml(info);
+      };
+
+      tmInput.addEventListener("input", updateTmFeedback);
+      tmInput.addEventListener("keydown", e => {
+        if (e.isComposing) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          doCommit();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          if (tmInput.value !== currentTag) {
+            tmInput.value = currentTag;
+            updateTmFeedback();
+          } else if (state.popover?.kind === "picker") {
+            state.popover.managing = null;
+            render();
+          } else {
+            state.popover = null;
+            render();
+          }
+        }
+      });
+      const saveBtn = $("tmSaveBtn");
+      if (saveBtn) saveBtn.addEventListener("click", doCommit);
+    }
+
+    // 清理按钮（浮层内）
+    const clearBtn = $("tmClearBtn");
+    if (clearBtn) {
+      clearBtn.addEventListener("click", () => {
+        const target =
+          state.popover?.kind === "sidebar-edit"
+            ? state.popover.tag
+            : state.popover?.managing;
+        state.popover = null;
+        state.dialog = { kind: "clear", tag: target };
+        render();
+      });
+    }
+
+    // 方案 B TagPicker 内「重命名…」→ 弹窗
+    const tmRenameDialogBtn = $("tmRenameDialogBtn");
+    if (tmRenameDialogBtn) {
+      tmRenameDialogBtn.addEventListener("click", () => {
+        const target = state.popover?.managing;
+        state.popover = null;
+        state.dialog = { kind: "rename", tag: target, value: target };
+        render();
+      });
+    }
+
+    // 方案 B / C 侧栏菜单项
+    const ctxRename = $("ctxRenameBtn");
+    if (ctxRename) {
+      ctxRename.addEventListener("click", () => {
+        const target = state.popover?.tag;
+        state.popover = null;
+        if (state.scheme === "b") {
+          state.dialog = { kind: "rename", tag: target, value: target };
+        } else {
+          state.inlineRename = { tag: target, value: target };
+        }
+        render();
+      });
+    }
+    const ctxClear = $("ctxClearBtn");
+    if (ctxClear) {
+      ctxClear.addEventListener("click", () => {
+        const target = state.popover?.tag;
+        state.popover = null;
+        state.dialog = { kind: "clear", tag: target };
+        render();
+      });
+    }
+
+    // TagPicker 列表视图交互（仅刷新列表槽位，不销毁搜索框以保障中文 IME）
+    const bindPickerListRows = container => {
+      container.querySelectorAll("[data-toggle-tag]").forEach(row => {
+        row.addEventListener("click", () => {
+          toggleMomentTag(state.popover.momentId, row.getAttribute("data-toggle-tag"));
+        });
+      });
+      container.querySelectorAll("[data-create-tag]").forEach(row => {
+        row.addEventListener("click", () => {
+          const name = row.getAttribute("data-create-tag");
+          state.popover.query = "";
+          toggleMomentTag(state.popover.momentId, name);
+        });
+      });
+      container.querySelectorAll("[data-manage-tag]").forEach(btn => {
+        btn.addEventListener("click", e => {
+          e.stopPropagation();
+          const name = btn.getAttribute("data-manage-tag");
+          state.popover.managing = name;
+          state.popover.draft = name;
+          render();
+        });
+      });
+    };
+
+    const tpListSlot = $("tpListSlot");
+    if (tpListSlot) bindPickerListRows(tpListSlot);
+
+    const searchInput = $("pickerSearchInput");
+    if (searchInput) {
+      searchInput.focus();
+      const len = searchInput.value.length;
+      searchInput.setSelectionRange(len, len);
+      searchInput.addEventListener("input", () => {
+        if (!state.popover) return;
+        state.popover.query = searchInput.value;
+        const slot = $("tpListSlot");
+        if (slot) {
+          slot.innerHTML = renderPickerListHtml(state.popover);
+          bindPickerListRows(slot);
+        }
+      });
+    }
+
+    // 弹窗事件
+    const scrim = $("dialogScrim");
+    if (scrim) {
+      scrim.addEventListener("click", () => {
+        state.dialog = null;
+        render();
+      });
+    }
+    const cancelBtn = $("dialogCancel");
+    if (cancelBtn) {
+      cancelBtn.addEventListener("click", () => {
+        state.dialog = null;
+        render();
+      });
+    }
+    const dialogRenameInput = $("dialogRenameInput");
+    if (dialogRenameInput) {
+      if (document.activeElement !== dialogRenameInput) {
+        dialogRenameInput.focus();
+        dialogRenameInput.select();
+      }
+      const submitDialog = () => {
+        const res = commitRename(state.dialog.tag, dialogRenameInput.value);
+        if (res.ok) {
+          state.dialog = null;
+          render();
+        }
+      };
+      dialogRenameInput.addEventListener("input", () => {
+        if (!state.dialog) return;
+        state.dialog.value = dialogRenameInput.value;
+        const info = evaluateRename(state.dialog.tag, dialogRenameInput.value);
+        const impactSlot = $("dialogImpactSlot");
+        if (impactSlot) impactSlot.innerHTML = renderDialogImpactHtml(info);
+        const submitBtn = $("dialogSubmit");
+        if (submitBtn) {
+          submitBtn.disabled = !info.canSubmit;
+          submitBtn.textContent = info.merging ? "合并" : "重命名";
+        }
+      });
+      dialogRenameInput.addEventListener("keydown", e => {
+        if (e.isComposing) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          submitDialog();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          state.dialog = null;
+          render();
+        }
+      });
+      const submitBtn = $("dialogSubmit");
+      if (submitBtn) submitBtn.addEventListener("click", submitDialog);
+    }
+    const confirmMerge = $("dialogConfirmMerge");
+    if (confirmMerge) {
+      confirmMerge.addEventListener("click", () => {
+        const { from, to } = state.dialog;
+        commitRename(from, to);
+        state.dialog = null;
+        render();
+      });
+    }
+    const confirmClear = $("dialogConfirmClear");
+    if (confirmClear) {
+      confirmClear.addEventListener("click", () => commitClear(state.dialog.tag));
+    }
+  }
+
+  function renderNotes() {
+    const info = SCHEME_NOTES[state.scheme];
+    $("notesPanel").innerHTML = `
+      <h3>${info.title}</h3>
+      <p class="summary">${info.summary}</p>
+      <ul class="notes-list">
+        ${info.points.map(p => `<li>${p}</li>`).join("")}
+      </ul>
+      <div class="notes-meta">${info.meta}</div>`;
+  }
+
+  /* ===== 全局控件事件 ===== */
+  document.addEventListener("click", () => {
+    if (state.popover) {
+      state.popover = null;
+      render();
+    }
+  });
+
+  document.querySelectorAll(".scheme-tab").forEach(tab => {
+    tab.addEventListener("click", () => {
+      state.scheme = tab.getAttribute("data-scheme");
+      state.popover = null;
+      state.inlineRename = null;
+      state.dialog = null;
+      document.querySelectorAll(".scheme-tab").forEach(t =>
+        t.setAttribute("aria-selected", String(t === tab))
+      );
+      render();
+    });
+  });
+
+  $("policyMerge").addEventListener("click", () => {
+    state.collisionPolicy = "merge";
+    $("policyMerge").setAttribute("aria-pressed", "true");
+    $("policyBlock").setAttribute("aria-pressed", "false");
+    renderOverlay();
+  });
+  $("policyBlock").addEventListener("click", () => {
+    state.collisionPolicy = "block";
+    $("policyMerge").setAttribute("aria-pressed", "false");
+    $("policyBlock").setAttribute("aria-pressed", "true");
+    renderOverlay();
+  });
+
+  $("resetBtn").addEventListener("click", () => {
+    cloneInitial();
+    showToast("已重置示例数据");
+    render();
+  });
+
+  $("themeToggle").addEventListener("click", () => {
+    const html = document.documentElement;
+    const dark = html.getAttribute("data-mode") === "dark";
+    html.setAttribute("data-mode", dark ? "light" : "dark");
+    $("themeLabel").textContent = dark ? "暖纸 · 浅色" : "暖纸 · 深色";
+  });
+
+  /* ===== 快捷试用按钮 ===== */
+  $("demoSidebarRename").addEventListener("click", e => {
+    e.stopPropagation();
+    const targetTag = state.tags.find(t => t.name === "周记") ? "周记" : state.tags[0]?.name;
+    if (!targetTag) return;
+    const row = document.querySelector(`[data-sb-tag="${CSS.escape(targetTag)}"]`);
+    if (!row) return;
+    const pos = anchorPos(row, true, state.scheme === "a" ? 268 : 204, 240);
+    if (state.scheme === "a") {
+      state.popover = { kind: "sidebar-edit", tag: targetTag, draft: targetTag, ...pos };
+    } else if (state.scheme === "b") {
+      state.dialog = { kind: "rename", tag: targetTag, value: targetTag };
+    } else {
+      state.inlineRename = { tag: targetTag, value: targetTag };
+    }
+    render();
+  });
+
+  $("demoPickerRename").addEventListener("click", e => {
+    e.stopPropagation();
+    setScope({ kind: "all" });
+    const targetTag = state.tags.find(t => t.name === "阅读") ? "阅读" : state.tags[0]?.name;
+    const trigger = document.querySelector('[data-open-picker="102"]') || document.querySelector("[data-open-picker]");
+    if (!trigger || !targetTag) return;
+    const pos = anchorPos(trigger, false, 268, 260);
+    state.popover = {
+      kind: "picker",
+      momentId: Number(trigger.getAttribute("data-open-picker")),
+      managing: targetTag,
+      query: "",
+      draft: targetTag,
+      ...pos,
+    };
+    render();
+  });
+
+  $("demoChannelRename").addEventListener("click", e => {
+    e.stopPropagation();
+    const targetTag = state.tags.find(t => t.name === "周记") ? "周记" : state.tags[0]?.name;
+    if (!targetTag) return;
+    setScope({ kind: "tag", tag: targetTag });
+    const row = document.querySelector(`[data-sb-tag="${CSS.escape(targetTag)}"]`);
+    if (!row) return;
+    const pos = anchorPos(row, true, 268, 240);
+    if (state.scheme === "a") {
+      state.popover = { kind: "sidebar-edit", tag: targetTag, draft: "每周复盘", ...pos };
+    } else if (state.scheme === "b") {
+      state.dialog = { kind: "rename", tag: targetTag, value: "每周复盘" };
+    } else {
+      state.inlineRename = { tag: targetTag, value: "每周复盘" };
+    }
+    render();
+  });
+
+  $("demoMerge").addEventListener("click", e => {
+    e.stopPropagation();
+    if (!state.tags.some(t => t.name === "碎碎念") || !state.tags.some(t => t.name === "日常")) {
+      cloneInitial();
+      render();
+    }
+    const row = document.querySelector('[data-sb-tag="碎碎念"]');
+    if (!row) return;
+    const pos = anchorPos(row, true, 268, 260);
+    if (state.scheme === "a") {
+      state.popover = { kind: "sidebar-edit", tag: "碎碎念", draft: "日常", ...pos };
+    } else if (state.scheme === "b") {
+      state.dialog = { kind: "rename", tag: "碎碎念", value: "日常" };
+    } else {
+      state.dialog = { kind: "merge-confirm", from: "碎碎念", to: "日常" };
+    }
+    render();
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

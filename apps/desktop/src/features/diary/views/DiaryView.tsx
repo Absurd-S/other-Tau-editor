@@ -24,6 +24,7 @@ import {
   filterMoments,
   groupByDay,
   monthsOf,
+  normalizeTagName,
   onThisDay,
   parseScope,
   plainText,
@@ -318,6 +319,32 @@ export function DiaryView() {
   );
 
   const openTag = useCallback((name: string) => setScope({ kind: "tag", tag: name }), [setScope]);
+  const renameTag = useCallback(
+    async (name: string, nextName: string) => {
+      const target = normalizeTagName(nextName);
+      if (!target || target === name) return;
+      const viewingRenamed = scope.kind === "tag" && scope.tag === name;
+      const pending = mutations.renameTag(name, target);
+      if (viewingRenamed) {
+        setScope({ kind: "tag", tag: target });
+      }
+      try {
+        const res = await pending;
+        toast.success(
+          res.merged
+            ? t("tag.merged", { from: name, to: target })
+            : t("tag.renamed", { from: name, to: target })
+        );
+      } catch {
+        if (viewingRenamed) {
+          setScope({ kind: "tag", tag: name });
+        }
+        toast.error(t("tag.renameFailed"));
+        throw new Error("重命名标签失败");
+      }
+    },
+    [mutations, scope, setScope, t]
+  );
   const recolor = useCallback(
     (name: string, color: Parameters<typeof mutations.recolor>[1]) =>
       void mutations.recolor(name, color),
@@ -511,6 +538,7 @@ export function DiaryView() {
                               mutations={mutations}
                               onOpenTag={openTag}
                               onDelete={scheduleDelete}
+                              onRenameTag={renameTag}
                               onClearTag={setClearing}
                             />
                           </div>
@@ -546,6 +574,7 @@ export function DiaryView() {
                 counts={counts}
                 scopeTag={scope.kind === "tag" ? scope.tag : null}
                 onSubmit={submit}
+                onRenameTag={renameTag}
                 onRecolor={recolor}
                 onClearTag={setClearing}
                 above={

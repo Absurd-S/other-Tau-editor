@@ -37,6 +37,7 @@ export interface MomentItemProps {
   mutations: DiaryMutations;
   onOpenTag: (name: string) => void;
   onDelete: (moment: DiaryMoment) => void;
+  onRenameTag: (name: string, nextName: string) => Promise<void>;
   onClearTag: (name: string) => void;
 }
 
@@ -50,6 +51,7 @@ export const MomentItem = memo(function MomentItem({
   mutations,
   onOpenTag,
   onDelete,
+  onRenameTag,
   onClearTag,
 }: MomentItemProps) {
   const { t, locale } = useDiaryI18n();
@@ -180,6 +182,7 @@ export const MomentItem = memo(function MomentItem({
             onChange={next => void mutations.setTags(moment.id, next)}
             tags={tags}
             counts={counts}
+            onRename={onRenameTag}
             onRecolor={(name, color) => void mutations.recolor(name, color)}
             onClear={onClearTag}
             trigger={

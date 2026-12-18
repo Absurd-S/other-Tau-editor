@@ -347,6 +347,11 @@ export function monthsOf(groups: DayGroup[]): string[] {
 
 /* ───────── 标签 ───────── */
 
+/** 归一化用户输入的新标签名：去首尾空白并剥离前导 # */
+export function normalizeTagName(raw: string): string {
+  return raw.trim().replace(/^#+/, "").trim();
+}
+
 const isTagColor = (c: string): c is TagColor => (TAG_COLORS as readonly string[]).includes(c);
 
 /**
