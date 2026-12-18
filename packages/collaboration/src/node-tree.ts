@@ -11,11 +11,13 @@ import {
 import { setSharedValue, sharedValueEquals } from "./shared-values";
 import {
   createNodeTreeHistory,
+  nodeInitializationRanges,
   preserveNodeInitialization,
   NodeTreeHistory,
   type NodeTreeHistoryOptions,
 } from "./node-tree-history";
 import { NODE_TREE_LIMITS, WhiteboardBudgetError } from "./model-limits";
+import { orderTreeSpans, type RawTreeSpan } from "./node-tree-order";
 import { TextSegments } from "./text-segments";
 
 export function observedNodeIds(blocks: readonly ContentNode[]): string[] {
@@ -32,7 +34,7 @@ export interface NodePlacement {
   parent: string | null;
   token: string;
   split?: { after: string; node: string; source: string; segment: string };
-  order?: { after: string; before?: string };
+  order?: { after: string; before?: string; pinBefore?: true };
 }
 
 interface NodeReference {
@@ -88,6 +90,7 @@ export class NodeTree {
   private cachedRouting?: Routing;
   private snapshots = new Map<string, ContentNode>();
   private rootSnapshot?: readonly ContentNode[];
+  private draft?: NodeTree;
   private changes = new WeakMap<Y.Transaction, { structural: boolean; nodes: Set<string> }>();
 
   constructor(
@@ -207,7 +210,67 @@ export class NodeTree {
     this.cachedRouting = undefined;
     this.rootSnapshot = undefined;
     this.snapshots.clear();
+    this.releaseDraft();
   };
+
+  private readonly releaseDraft = () => {
+    this.draft?.doc.destroy();
+    this.draft = undefined;
+  };
+
+  /** 在独立根上执行并检查本次结构操作，只有通过检查的增量可进入正文和撤销历史。 */
+  commitCheckedStructure(write: (candidate: NodeTree) => void, origin: unknown): void {
+    this.assertActive();
+    if (this.doc.store.pendingStructs || this.doc.store.pendingDs)
+      throw new Error("正文尚未收到完整的结构更新");
+    // 一次粘贴可能连续提交多个块，只在同一轮同步调用内复用候选。
+    if (!this.draft) {
+      const doc = new Y.Doc({ gc: false });
+      Y.applyUpdateV2(doc, Y.encodeStateAsUpdateV2(this.doc));
+      doc.clientID = this.doc.clientID;
+      this.draft = new NodeTree(doc, {
+        rootId: this.rootId,
+        initializationId: this.initializationId,
+      });
+      queueMicrotask(this.releaseDraft);
+    } else {
+      const doc = this.draft.doc;
+      const delta = Y.encodeStateAsUpdate(this.doc, Y.encodeStateVector(doc));
+      doc.transact(tx => {
+        Y.applyUpdate(doc, delta);
+        tx.local = true;
+      });
+      doc.clientID = this.doc.clientID;
+    }
+    const candidate = this.draft;
+    try {
+      let update: Uint8Array | undefined;
+      const capture = (bytes: Uint8Array) => {
+        update = bytes;
+      };
+      candidate.doc.on("update", capture);
+      const checked = candidate.doc.transact(tx => {
+        write(candidate);
+        return tx;
+      });
+      candidate.doc.off("update", capture);
+      const bytes = update;
+      if (!bytes) return;
+      this.doc.transact(tx => {
+        const local = tx.local;
+        for (const range of nodeInitializationRanges(checked))
+          preserveNodeInitialization(tx, range);
+        Y.applyUpdate(this.doc, bytes, origin);
+        tx.local = local;
+        // 外层手势事务可能继续读写，此时深层观察器还没有运行。
+        this.segments.invalidateIndex();
+        this.invalidate({ structural: true, nodes: new Set() });
+      }, origin);
+    } catch (error) {
+      this.releaseDraft();
+      throw error;
+    }
+  }
 
   createUndoManager(options: NodeTreeHistoryOptions): NodeTreeHistory {
     this.assertActive();
@@ -378,6 +441,16 @@ export class NodeTree {
     return value;
   }
 
+  // 只为本次离开可见序列的位置保留排序关系。旧快照里的隐藏引用仍按原有顺序读取。
+  private retainAnchor(id: string) {
+    if (this.isDeleted(id)) return;
+    const placement = this.placement(id);
+    if (!placement.split && !placement.order) return;
+    const record = this.record(id);
+    const key = `anchor:${placement.token}`;
+    if (!record.has(key)) record.set(key, placement);
+  }
+
   private routing(): Routing {
     if (this.cachedRouting) return this.cachedRouting;
     const parents = new Map<string, string | null>();
@@ -449,8 +522,7 @@ export class NodeTree {
   }
 
   private readSpans(parent: string | null, routing: Routing): TreeSpan[] {
-    const spans: TreeSpan[] = [];
-    const raw: (TreeSpan & { reference?: NodeReference })[] = [];
+    const raw: RawTreeSpan[] = [];
     const pieces =
       parent === null
         ? [{ source: null, start: 0, end: this.root.length, id: undefined }]
@@ -487,70 +559,35 @@ export class NodeTree {
           });
       }
     }
-    const groups = new Map<string, typeof raw>();
-    const active = new Map<string, (typeof raw)[number]>();
+    const positions = new Map<string, NodePlacement>();
+    const active = new Set<string>();
+    const tokens = new Set<string>();
     for (const span of raw) {
       const ref = span.reference;
-      if (!ref || !routing.parents.has(ref.node)) continue;
-      const placement = this.placement(ref.node);
-      const logicalParent = placement.parent === null ? null : this.mergedOwner(placement.parent);
-      if (
-        placement.token !== ref.token ||
-        logicalParent !== parent ||
-        routing.parents.get(ref.node) !== parent ||
-        routing.recovered.has(ref.node)
-      )
-        continue;
-      active.set(ref.token, span);
-      const anchor = placement.split ?? placement.order;
-      if (anchor) {
-        const entries = groups.get(anchor.after) ?? [];
-        entries.push(span);
-        groups.set(anchor.after, entries);
+      if (!ref) continue;
+      tokens.add(ref.token);
+      const current =
+        routing.parents.get(ref.node) === parent && !routing.recovered.has(ref.node)
+          ? this.placement(ref.node)
+          : undefined;
+      let placement: NodePlacement;
+      if (current && current.token === ref.token) {
+        placement = current;
+        active.add(ref.token);
+      } else {
+        const retained = this.nodes.get(ref.node)?.get(`anchor:${ref.token}`) as
+          | NodePlacement
+          | undefined;
+        if (!retained || retained.token !== ref.token) continue;
+        placement = retained;
       }
+      positions.set(ref.token, placement);
     }
-    const orders = new Map<string, string[]>();
-    for (const entries of groups.values())
-      entries.sort((left, right) => {
-        const leftReference = left.reference;
-        const rightReference = right.reference;
-        if (!leftReference || !rightReference) return raw.indexOf(left) - raw.indexOf(right);
-        const leftPlacement = this.placement(leftReference.node),
-          rightPlacement = this.placement(rightReference.node);
-        if (leftPlacement.order?.before === rightReference.token) return -1;
-        if (rightPlacement.order?.before === leftReference.token) return 1;
-        const a = leftPlacement.split,
-          b = rightPlacement.split;
-        if (!a || !b) return raw.indexOf(left) - raw.indexOf(right);
-        let order = orders.get(a.node);
-        if (!order) {
-          order = this.segments.list(a.node, true).map(piece => piece.id);
-          orders.set(a.node, order);
-        }
-        return order.indexOf(a.segment) - order.indexOf(b.segment);
-      });
-    const emitted = new Set<string>();
-    const emit = (span: (typeof raw)[number]) => {
-      const ref = span.reference;
-      if (!ref) {
-        spans.push(span);
-        return;
-      }
-      if (emitted.has(ref.token)) return;
-      emitted.add(ref.token);
-      if (active.has(ref.token)) {
-        const { reference: _reference, ...visible } = span;
-        spans.push(visible);
-      }
-      for (const child of groups.get(ref.token) ?? []) emit(child);
-    };
-    const tokens = new Set(raw.flatMap(span => (span.reference ? [span.reference.token] : [])));
-    for (const span of raw) {
-      const placement =
-        span.reference && active.has(span.reference.token) && this.placement(span.reference.node);
-      const anchor = placement && (placement.split ?? placement.order);
-      if (!anchor || !tokens.has(anchor.after)) emit(span);
-    }
+    const spans = tokens.size
+      ? orderTreeSpans(raw, positions, active, tokens, id =>
+          this.segments.list(id, true).map(piece => piece.id)
+        )
+      : raw;
     if (parent === null) {
       for (const id of [...routing.recovered].sort()) {
         spans.push({ value: { node: id }, offset: this.root.length, length: 1, source: null });
@@ -639,6 +676,16 @@ export class NodeTree {
 
   physicalOffset(parent: string | null, index: number): number {
     return this.textLocation(parent, index).offset;
+  }
+
+  private nodeLocation(parent: string | null, index: number) {
+    // 首个可见块可能挂在已删除的前置锚点上，开头插入必须位于整个锚点链之前。
+    if (index === 0) {
+      if (parent === null) return { source: null, offset: 0 };
+      const first = this.segments.list(parent)[0];
+      if (first) return { source: first.source, offset: first.start };
+    }
+    return this.textLocation(parent, index);
   }
 
   textLocation(
@@ -742,9 +789,22 @@ export class NodeTree {
       const target = this.insertNode(next, parent, sibling, origin, true);
       const cut = this.segments.cut(pieces[part], at.offset, transaction);
       this.segments.move([cut, ...pieces.slice(part + 1).map(piece => piece.id)], target);
+      const inserted = this.placement(target);
+      // 在同源拆段之间补段时，沿用原文字分界排序，不依赖可能被图片替换的空段。
+      const shared =
+        placement.split &&
+        inserted.order?.after === placement.split.after &&
+        placement.split.source === pieces[part].source
+          ? placement.split
+          : undefined;
       this.record(target).set("placement", {
-        ...this.placement(target),
-        split: { after: placement.token, node: id, source: pieces[part].source, segment: cut },
+        ...inserted,
+        split: {
+          after: shared?.after ?? placement.token,
+          node: shared?.node ?? id,
+          source: pieces[part].source,
+          segment: cut,
+        },
       });
       for (const span of children) {
         if (typeof span.value !== "string" && moved.has(span.value.node)) {
@@ -779,6 +839,7 @@ export class NodeTree {
       for (const child of children)
         this.record(child).set("placement", { ...this.placement(child), parent: target });
       const deletion = this.createId();
+      this.retainAnchor(source);
       (this.record(source).get("deletions") as Y.Map<boolean>).set(deletion, true);
       this.record(source).set("mergeTarget", { target, deletion });
       this.invalidate({ structural: true, nodes: new Set() });
@@ -792,7 +853,7 @@ export class NodeTree {
     origin: unknown,
     preserveIds = false
   ): string {
-    const location = this.textLocation(parent, index);
+    const location = this.nodeLocation(parent, index);
     const order = this.positionOrder(parent, index);
     const ids = new Map<object, string>();
     const allocated = new Set<string>();
@@ -906,8 +967,13 @@ export class NodeTree {
       if (offset === index && previous) {
         const before = next ? this.placement(next) : undefined;
         const after = this.placement(previous);
+        if (after.split && before?.split?.after === after.split.after)
+          return { after: after.split.after, before: before.token, pinBefore: true };
         if (after.split || after.order || before?.split || before?.order)
-          return { after: after.token, ...(before ? { before: before.token } : {}) };
+          return {
+            after: after.token,
+            ...(before ? { before: before.token, pinBefore: true } : {}),
+          };
         return undefined;
       }
       previous = next;
@@ -997,7 +1063,7 @@ export class NodeTree {
         this.record(recovered).set("placement", { parent: null, token: recoveryToken });
       }
       this.cachedRouting = undefined;
-      const at = this.textLocation(parent, adjusted);
+      const at = this.nodeLocation(parent, adjusted);
       const client = this.doc.clientID,
         clock = Y.getState(this.doc.store, client);
       this.content(at.source).insertEmbed(at.offset, { node: id, token });
@@ -1006,6 +1072,7 @@ export class NodeTree {
         clock,
         len: Y.getState(this.doc.store, client) - clock,
       });
+      this.retainAnchor(id);
       record.set("placement", { parent, token, ...(order ? { order } : {}) });
       this.invalidate({ structural: true, nodes: new Set() });
     }, origin);
@@ -1025,6 +1092,7 @@ export class NodeTree {
     if (!targets.length) return;
     const deletion = this.createId();
     this.doc.transact(() => {
+      for (const id of ids) this.retainAnchor(id);
       for (const target of targets) target.set(deletion, true);
       this.invalidate({ structural: true, nodes: new Set() });
     }, origin);

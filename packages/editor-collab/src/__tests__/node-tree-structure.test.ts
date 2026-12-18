@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { Editor, Node, Transforms, createEditor, type Descendant } from "slate";
 import { NodeTree } from "@tau/collaboration";
+import { setOrInsertNode } from "@tau/editor/api";
 import { withNodeTree } from "../withNodeTree";
 import { projectNodeTree } from "../nodeTreeProjection";
 
@@ -175,6 +176,140 @@ function merge(editor: ReturnType<typeof withNodeTree>, path = [1, 0]) {
 }
 
 describe("片段位置、格式与历史", () => {
+  it.each([false, true])(
+    "并发拆段收敛后在中间插图，重开仍与编辑顺序一致，交换客户端 %s",
+    reverse => {
+      const { left, right, exchange, dispose } = setup(["甲乙丙"]);
+      const restored = new NodeTree(new Y.Doc());
+      try {
+        for (const peer of [left, right]) peer.editor.isVoid = node => node.type === "image";
+        split(left.editor, [0, 0], reverse ? 2 : 1);
+        split(right.editor, [0, 0], reverse ? 1 : 2);
+        expect(exchange()).toEqual(["甲", "乙", "丙"]);
+        split(left.editor, [1, 0], 0);
+        Transforms.select(left.editor, Editor.end(left.editor, [1]));
+        setOrInsertNode(left.editor, {
+          type: "image",
+          url: "甲.png",
+          children: [{ type: "formatted", text: "" }],
+        });
+        Y.applyUpdate(restored.doc, Y.encodeStateAsUpdate(left.tree.doc));
+        expect(restored.read()).toEqual(left.editor.children);
+        expect(exchange()).toEqual(["甲", "", "乙", "丙"]);
+        expect(right.tree.read()[1]).toMatchObject({ type: "image", url: "甲.png" });
+      } finally {
+        restored.doc.destroy();
+        dispose();
+      }
+    }
+  );
+
+  it("在恢复到根部的块之后插入时，不允许提交落在该块之前的候选", () => {
+    const { left, dispose } = setup(["父块"]);
+    const { tree, editor } = left;
+    try {
+      tree.insertNode(
+        { type: "paragraph", collabId: "child", children: [{ text: "保留" }] },
+        "node-0",
+        0,
+        null,
+        true
+      );
+      tree.removeNode("node-0", null);
+      expect(editor.children.map(node => Node.string(node))).toEqual(["保留"]);
+      const saved = Y.encodeStateAsUpdate(tree.doc);
+      expect(() =>
+        Transforms.insertNodes(
+          editor,
+          {
+            type: "paragraph",
+            children: [{ type: "formatted", text: "新增" }],
+          },
+          { at: [1] }
+        )
+      ).toThrow();
+      expect(Y.encodeStateAsUpdate(tree.doc)).toEqual(saved);
+      expect(editor.children).toEqual(tree.read());
+      Transforms.insertNodes(
+        editor,
+        { type: "paragraph", children: [{ type: "formatted", text: "前言" }] },
+        { at: [0] }
+      );
+      expect(tree.read().map(node => node.children?.[0].text)).toEqual(["前言", "保留"]);
+      editor.undo();
+      expect(tree.read().map(node => node.children?.[0].text)).toEqual(["保留"]);
+      expect(editor.children).toEqual(tree.read());
+    } finally {
+      dispose();
+    }
+  });
+
+  it("编辑视图与正文顺序不一致时，拒绝按旧下标插入并保留两边的内容", () => {
+    const { left, dispose } = setup(["甲", "乙"]);
+    const { editor, tree } = left;
+    try {
+      const saved = Y.encodeStateAsUpdate(tree.doc);
+      editor.children = [...editor.children].reverse();
+      expect(() =>
+        Transforms.insertNodes(
+          editor,
+          { type: "paragraph", children: [{ type: "formatted", text: "新" }] },
+          { at: [1] }
+        )
+      ).toThrow();
+      expect(editor.children.map(node => Node.string(node))).toEqual(["乙", "甲"]);
+      expect(Y.encodeStateAsUpdate(tree.doc)).toEqual(saved);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("在中间预留的空段插图后，其他题目与图片在重开、撤销和重做时仍按编辑顺序排列", () => {
+    // 反馈 48270：空段同时是下一题的位置锚点，编辑时正常，重开后下一题跳到了末尾。
+    const { left, right, exchange, dispose } = setup(["50"]);
+    const { editor, tree } = left;
+    const restored = new NodeTree(new Y.Doc());
+    try {
+      for (const peer of [left, right]) peer.editor.isVoid = node => node.type === "image";
+      split(editor, [0, 0], 2);
+      editor.insertText("52");
+      split(editor, [0, 0], 2);
+      split(editor, [1, 0], 0);
+      editor.insertText("51");
+      expect(exchange()).toEqual(["50", "", "51", "52"]);
+      const insertImage = (index: number, url: string) => {
+        Transforms.select(editor, Editor.end(editor, [index]));
+        setOrInsertNode(editor, {
+          type: "image",
+          url,
+          children: [{ type: "formatted", text: "" }],
+        });
+      };
+      editor.undoManager.stopCapturing();
+      insertImage(1, "50.png");
+      expect(exchange()).toEqual(["50", "", "51", "52"]);
+      expect(right.tree.read()[1]).toMatchObject({ type: "image", url: "50.png" });
+      editor.undo();
+      expect(exchange()).toEqual(["50", "", "51", "52"]);
+      expect(right.tree.read()[1].type).toBe("paragraph");
+      editor.redo();
+      split(editor, [2, 0], 2);
+      insertImage(3, "51.png");
+      Y.applyUpdate(restored.doc, Y.encodeStateAsUpdate(tree.doc));
+      expect(restored.read()).toEqual(editor.children);
+      expect(restored.read().map(node => node.url ?? node.children?.[0].text)).toEqual([
+        "50",
+        "50.png",
+        "51",
+        "51.png",
+        "52",
+      ]);
+    } finally {
+      restored.doc.destroy();
+      dispose();
+    }
+  });
+
   it("输入只使受影响片段的节点快照失效", () => {
     const { left, right, exchange, dispose } = setup(["甲乙丙丁戊己"]);
     try {

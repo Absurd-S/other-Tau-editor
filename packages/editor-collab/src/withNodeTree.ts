@@ -1,6 +1,7 @@
 import * as Y from "yjs";
 import { currentElementDefinition, registerUndoStepSplitter } from "@tau/editor/core";
 import {
+  createEditor,
   Editor,
   Element,
   Node,
@@ -451,6 +452,30 @@ export function withNodeTree<T extends Editor>(
     }
   };
 
+  const checkOrder = (target: NodeTree, view: Editor, operation: Operation, paths: Path[]) => {
+    for (const path of paths) {
+      const parent = Node.get(view, path);
+      if (Text.isText(parent)) throw new Error("节点父级无效");
+      const parentId = Editor.isEditor(parent) ? null : requireIdentity(parent);
+      const actual = target
+        .spans(parentId)
+        .flatMap(({ value }) => (typeof value === "string" ? [] : [value.node]));
+      const expected = parent.children.filter(node => Element.isElement(node)).map(requireIdentity);
+      const index = expected.findIndex((id, i) => id !== actual[i]);
+      if (index < 0 && actual.length === expected.length) continue;
+      console.error("[content] 正文块顺序不一致", {
+        operation: operation.type,
+        depth: path.length,
+        firstMismatch: index < 0 ? expected.length : index,
+        editorBlocks: expected.length,
+        treeBlocks: actual.length,
+      });
+      const message = "正文顺序发生变化，已停止本次操作，请重新打开后核对。";
+      notifierOf(editor).error(message);
+      throw new Error(message);
+    }
+  };
+
   editor.apply = (input: Operation) => {
     if (disposed) throw new Error("编辑器节点绑定已释放");
     if (connected && !projecting) history.assertActive(tree.doc);
@@ -653,9 +678,50 @@ export function withNodeTree<T extends Editor>(
       }
     };
     if (operation.type !== "set_selection") {
+      const structural =
+        operation.type === "insert_node"
+          ? Element.isElement(operation.node)
+          : (operation.type === "move_node" ||
+              operation.type === "remove_node" ||
+              operation.type === "split_node" ||
+              operation.type === "merge_node") &&
+            Element.isElement(Node.get(editor, operation.path));
+      const paths = structural ? [Path.parent(operation.path)] : [];
+      if (
+        operation.type === "move_node" &&
+        structural &&
+        !Path.equals(paths[0], Path.parent(operation.newPath))
+      )
+        paths.push(Path.parent(operation.newPath));
+      if (structural) checkOrder(tree, editor, operation, paths);
+      const trial = (candidate: NodeTree) => {
+        write(candidate);
+        if (!structural || operation.type === "set_selection") return;
+        // 只应用这一条 Slate 操作，不运行规范化或改变真实选区。
+        const view = createEditor();
+        view.children = editor.children;
+        Transforms.transform(view, operation);
+        const affected = paths.map(path => Path.transform(path, operation) ?? path);
+        if (operation.type === "split_node")
+          affected.push(operation.path, Path.next(operation.path));
+        if (operation.type === "merge_node") affected.push(Path.previous(operation.path));
+        checkOrder(candidate, view, operation, affected);
+      };
       if (configuration.mutate) {
         try {
-          configuration.mutate(write, writeOrigin, textEdit);
+          let checked = false;
+          configuration.mutate(
+            target => {
+              if (!structural) return write(target);
+              if (target.doc !== tree.doc) {
+                trial(target);
+                checked = true;
+              } else if (checked) write(target);
+              else target.commitCheckedStructure(trial, writeOrigin);
+            },
+            writeOrigin,
+            textEdit
+          );
         } catch (error) {
           projecting = true;
           try {
@@ -665,7 +731,8 @@ export function withNodeTree<T extends Editor>(
           }
           throw error;
         }
-      } else write(tree);
+      } else if (structural) tree.commitCheckedStructure(trial, writeOrigin);
+      else write(tree);
     }
     apply(operation);
     rememberSelection();

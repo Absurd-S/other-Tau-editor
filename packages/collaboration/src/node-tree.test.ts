@@ -46,6 +46,130 @@ function setup(initial = [paragraph("A"), paragraph("B"), paragraph("C")]) {
 }
 
 describe("稳定节点身份与位置引用", () => {
+  function splitAroundGap(tree: NodeTree) {
+    tree.splitNode("A", 1, paragraph("C", ""), null);
+    tree.splitNode("A", 1, paragraph("gap", ""), null);
+    tree.splitNode("gap", 0, paragraph("B", ""), null);
+    expect(ids(tree)).toEqual(["A", "gap", "B", "C"]);
+  }
+
+  it("旧文档的隐藏空段不重新参与排序，重开并继续插图保留原有段落顺序", () => {
+    const { left, right, dispose } = setup([paragraph("A", "ABC")]);
+    const restored = new NodeTree(new Y.Doc());
+    try {
+      left.splitNode("A", 1, paragraph("C", ""), null);
+      left.insertNode(paragraph("gap", ""), null, 1, null, true);
+      left.insertNode(paragraph("B", ""), null, 2, null, true);
+      // 旧版仅写删除标记，已保存的可见顺序为 A、C、B。
+      const deletions = left.record("gap").get("deletions");
+      if (!(deletions instanceof Y.Map)) throw new Error("旧文档缺少删除记录");
+      deletions.set("legacy", true);
+      Y.applyUpdate(right.doc, Y.encodeStateAsUpdate(left.doc));
+      expect(ids(right)).toEqual(["A", "C", "B"]);
+      right.insertText("B", 0, "补充", null);
+      right.insertNode(
+        { type: "image", collabId: "image", children: [{ text: "" }] },
+        null,
+        1,
+        null,
+        true
+      );
+      Y.applyUpdate(restored.doc, Y.encodeStateAsUpdate(right.doc));
+      expect(ids(restored)).toEqual(["A", "image", "C", "B"]);
+      expect(body(restored, "B")).toBe("补充");
+    } finally {
+      restored.doc.destroy();
+      dispose();
+    }
+  });
+
+  it.each([false, true])("删除空段不能覆盖另一端对后继块的显式移动，交换客户端 %s", reverse => {
+    const { left, right, exchange, dispose } = setup([paragraph("A")]);
+    try {
+      left.splitNode("A", 1, paragraph("C", ""), null);
+      left.insertNode(paragraph("gap", ""), null, 1, null, true);
+      left.insertNode(paragraph("B"), null, 2, null, true);
+      exchange();
+      const [deleting, moving] = reverse ? [right, left] : [left, right];
+      deleting.removeNode("gap", null);
+      moving.moveNode("B", null, 0, null);
+      exchange();
+      expect(ids(left)).toEqual(["B", "A", "C"]);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("删除仍被后继引用的空段后，重开保留后继在下一题之前的位置", () => {
+    const { left, right, dispose } = setup([paragraph("A")]);
+    try {
+      left.splitNode("A", 1, paragraph("C", ""), null);
+      left.insertNode(paragraph("gap", ""), null, 1, null, true);
+      left.insertNode(paragraph("B"), null, 2, null, true);
+      left.removeNode("gap", null);
+      Y.applyUpdate(right.doc, Y.encodeStateAsUpdate(left.doc));
+      expect(ids(right)).toEqual(["A", "B", "C"]);
+    } finally {
+      dispose();
+    }
+  });
+
+  it.each(["删除", "合并", "移动"])("%s中间空段时，后续段落保留顺序和并发输入", action => {
+    const { left, right, exchange, dispose } = setup([paragraph("A")]);
+    try {
+      splitAroundGap(left);
+      exchange();
+      if (action === "删除") left.removeNode("gap", "left");
+      else if (action === "合并") left.mergeNodes("gap", "A", "left");
+      else left.moveNode("gap", null, 3, "left");
+      right.insertText("B", 0, "下一题", "right");
+      exchange();
+      expect(ids(right)).toEqual(action === "移动" ? ["A", "B", "C", "gap"] : ["A", "B", "C"]);
+      expect(body(left, "B")).toBe("下一题");
+    } finally {
+      dispose();
+    }
+  });
+
+  it("首段被删除后，在依赖它的段落前插图仍位于文首", () => {
+    const { left, exchange, dispose } = setup([paragraph("A", "AB")]);
+    try {
+      left.splitNode("A", 1, paragraph("B", ""), null);
+      left.removeNode("A", null);
+      left.insertNode(
+        { type: "image", collabId: "cover", children: [{ text: "" }] },
+        null,
+        0,
+        null,
+        true
+      );
+      exchange();
+      expect(ids(left)).toEqual(["cover", "B"]);
+      expect(body(left, "B")).toBe("B");
+    } finally {
+      dispose();
+    }
+  });
+
+  it("批量删除相邻空段时，后继段落保留原位，恢复删除也不改变顺序", () => {
+    const { left, exchange, dispose } = setup([paragraph("A")]);
+    try {
+      splitAroundGap(left);
+      left.splitNode("gap", 0, paragraph("second", ""), null);
+      left.splitNode("second", 0, paragraph("next", ""), null);
+      const before = ids(left);
+      const deletion = left.removeNodes(["second", "gap"], null);
+      if (!deletion) throw new Error("缺少删除身份");
+      exchange();
+      expect(ids(left)).toEqual(["A", "next", "B", "C"]);
+      left.restoreRemoval(["gap", "second"], deletion, null);
+      exchange();
+      expect(ids(left)).toEqual(before);
+    } finally {
+      dispose();
+    }
+  });
+
   it("双端移动同一块只保留一个位置，同时保留两端文本编辑", () => {
     const { left, right, exchange, dispose } = setup();
     try {

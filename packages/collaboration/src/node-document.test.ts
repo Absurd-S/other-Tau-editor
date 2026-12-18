@@ -45,6 +45,89 @@ async function setup() {
 }
 
 describe("节点文档协议与增量准入", () => {
+  it.each([false, true])(
+    "并发删除空段和拆开引用块后，后继正文仍可见且只出现一次，交换客户端 %s",
+    async reverse => {
+      // 位置修正曾覆盖另一端写入的父节点，导致未删除的段落在重开后消失。
+      const paragraph = await prepareContentContract("test", {
+        type: "paragraph",
+        dataVersion: 1,
+        kind: "block",
+      });
+      const quote = await prepareContentContract("test", {
+        type: "blockquote",
+        dataVersion: 1,
+        kind: "block",
+      });
+      const block = (collabId: string, text = "") => ({
+        type: "paragraph",
+        collabId,
+        tauContract: paragraph.id,
+        children: [{ text }],
+      });
+      const container = (collabId: string) => ({
+        type: "blockquote",
+        collabId,
+        tauContract: quote.id,
+        children: [],
+      });
+      const doc = await createNodeDocument(
+        identity,
+        {
+          title: "",
+          bannerBg: "",
+          bannerPosition: "center",
+          content: [{ ...container("P"), children: [block("A", "甲丙")] }],
+        },
+        { [paragraph.id]: paragraph.contract, [quote.id]: quote.contract }
+      );
+      const docs = [doc];
+      try {
+        const base = new NodeTree(doc);
+        base.splitNode("A", 1, block("C"), null);
+        base.insertNode(block("gap"), "P", 1, null, true);
+        base.insertNode(block("B", "乙"), "P", 2, null, true);
+        const vector = Y.encodeStateVector(doc);
+        const [deleting, splitting] = (reverse ? [300, 200] : [200, 300]).map(client => {
+          const fork = new Y.Doc();
+          docs.push(fork);
+          Y.applyUpdate(fork, Y.encodeStateAsUpdate(doc));
+          fork.clientID = client;
+          return new NodeTree(fork);
+        });
+        deleting.removeNode("gap", null);
+        splitting.splitNode("P", 2, container("Q"), null);
+        const a = Y.encodeStateAsUpdate(deleting.doc, vector);
+        const b = Y.encodeStateAsUpdate(splitting.doc, vector);
+        for (const [first, second] of [
+          [a, b],
+          [b, a],
+        ]) {
+          const half = await applyNodeDocumentUpdate(doc, first, identity);
+          docs.push(half);
+          const merged = await applyNodeDocumentUpdate(half, second, identity);
+          const restored = new Y.Doc();
+          docs.push(merged, restored);
+          Y.applyUpdate(restored, Y.encodeStateAsUpdate(merged));
+          await validateNodeDocument(restored, identity);
+          expect(
+            readNodeDocument(restored).content.map(node =>
+              node.children?.map(child => [child.collabId, child.children?.[0].text])
+            )
+          ).toEqual([
+            [["A", "甲"]],
+            [
+              ["B", "乙"],
+              ["C", "丙"],
+            ],
+          ]);
+        }
+      } finally {
+        docs.forEach(value => value.destroy());
+      }
+    }
+  );
+
   it("首次规范化保留模型允许的深层属性，并冻结等待期间的输入", async () => {
     const f = await setup(),
       content = readNodeDocument(f.doc),

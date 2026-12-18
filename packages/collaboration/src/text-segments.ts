@@ -23,7 +23,7 @@ export interface TextSegment {
 export class TextSegments {
   private index?: { children: Map<string, SegmentReference[]>; sources: Map<string, string[]> };
   private rangeCache = new Map<string, Map<string, { start: number; end: number }>>();
-  private readonly invalidateIndex = () => {
+  readonly invalidateIndex = () => {
     this.index = undefined;
     this.clearRanges();
   };
