@@ -187,6 +187,8 @@ export function PluginSettingsView() {
         <ErrorBoundary>
           {setting.definition.target === "tts" ||
           setting.definition.target === "asr" ||
+          setting.definition.target === "video" ||
+          setting.definition.target === "audio" ||
           setting.definition.target === "images" ? (
             <MobileProviderSettings entry={setting} />
           ) : Component ? (

@@ -26,6 +26,7 @@ mod library_files;
 mod library_resources;
 mod logger;
 mod mcp_settings;
+mod media_cache;
 mod models;
 mod plugin_ai;
 mod plugin_ai_skills;
@@ -567,6 +568,23 @@ pub fn run() {
             database::random_walk_neighbors,
             database::random_walk_mark_seen,
             database::random_walk_mute,
+            database::media_note_list,
+            database::media_note_get,
+            database::media_note_create,
+            database::media_note_update_meta,
+            database::media_note_batch_update,
+            database::media_note_record_progress,
+            database::media_note_suppress_autocomplete,
+            database::media_note_save_transcript,
+            database::media_note_note_create,
+            database::media_note_note_rename,
+            database::media_note_note_delete,
+            database::media_note_delete_impact,
+            database::media_note_delete_batch,
+            media_cache::media_cache_status,
+            media_cache::media_cache_prepare,
+            media_cache::media_cache_cancel,
+            media_cache::media_audio_peaks,
             request_background
         ])
         .setup(|app| {

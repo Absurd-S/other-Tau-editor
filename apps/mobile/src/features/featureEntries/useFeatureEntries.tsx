@@ -4,7 +4,15 @@ import type { MobileMessageKey } from "../../services/i18n";
 // 「我的」功能宫格与平板左导航条的自选段都从这里取，两处顺序始终一致。
 
 import type { ReactNode } from "react";
-import { Article, Cards, FolderOpen, Footprints, ListChecks, Timer } from "@phosphor-icons/react";
+import {
+  Article,
+  Cards,
+  FilmSlate,
+  FolderOpen,
+  Footprints,
+  ListChecks,
+  Timer,
+} from "@phosphor-icons/react";
 import type { Icon } from "@phosphor-icons/react";
 import type { RouteEntry } from "../../router";
 import { useNavigator } from "../../router";
@@ -50,6 +58,14 @@ const BUILTINS: readonly BuiltinSpec[] = [
     icon: Article,
     tone: "var(--tau-accent)",
     soft: "var(--tau-accent-soft)",
+  },
+  {
+    key: "mediaNotes",
+    page: "mediaNotes",
+    labelKey: "feature.mediaNotes",
+    icon: FilmSlate,
+    tone: "var(--tau-tag-2)",
+    soft: "var(--tau-tag-2-soft)",
   },
   {
     key: "project",
@@ -106,7 +122,8 @@ export function useFeatureEntries(): FeatureEntry[] {
         </span>
       ),
       glyph: <Glyph size={22} weight="regular" aria-hidden="true" />,
-      owns: entry => entry.key === spec.page,
+      owns: entry =>
+        entry.key === spec.page || (spec.key === "mediaNotes" && entry.key === "mediaNoteDetail"),
       open: () => {
         if (spec.key === "todo") {
           const databaseName =

@@ -1,3 +1,6 @@
+import { PluginPageComponentScope } from "../../app/plugins/component-page-scope";
+import { ErrorBoundary } from "@tau/ui";
+import { copyJson } from "@tau/plugins/host";
 import {
   pluginControlsTranslator,
   pluginControlsCount,
@@ -26,6 +29,9 @@ export function MobileProviderSettings({ entry }: { entry: Entry }) {
   if (entry.definition.target === "images") return <ImagePluginAccounts entry={entry} />;
   if (entry.definition.target === "tts") return <TtsPluginAccounts entry={entry} />;
   if (entry.definition.target === "asr") return <AsrPluginSettings entry={entry} />;
+  if (entry.definition.target === "video" || entry.definition.target === "audio") {
+    return <MediaPluginSettings entry={entry} target={entry.definition.target} />;
+  }
   return null;
 }
 function TtsPluginAccounts({ entry }: { entry: Entry }) {
@@ -132,4 +138,57 @@ function AsrPluginSettings({ entry }: { entry: Entry }) {
       />
     </>
   );
+}
+
+function MediaPluginSettings({ entry, target }: { entry: Entry; target: "video" | "audio" }) {
+  usePluginControlsI18n();
+  const app = useAppContext();
+  const setting = app.syncSettings.safeSetting;
+  if (!setting) return null;
+  const database = setting.database.active;
+  const stored = (
+    target === "audio"
+      ? (setting.onlineAudio?.configurations?.[entry.context.pluginId] ??
+        setting.onlineVideo?.configurations?.[entry.context.pluginId] ??
+        {})
+      : (setting.onlineVideo?.configurations?.[entry.context.pluginId] ?? {})
+  ) as JsonValue;
+
+  const save = (config: JsonValue) =>
+    enqueueProviderConfigWrite(async () => {
+      entry.context.signal.throwIfAborted();
+      const saved = await savePluginProviderConfig(
+        database,
+        target,
+        entry.context.pluginId,
+        copyJson(config)
+      );
+      if (getMobileSettingSnapshot()?.database.active !== database) return;
+      app.syncSettings.updateSetting(previous =>
+        previous.database.active === database ? mergeProviderSettings(previous, saved) : previous
+      );
+    });
+  const Component = entry.definition.component;
+  if (Component) {
+    const config = { value: copyJson(stored), save };
+    return (
+      <ErrorBoundary>
+        <PluginPageComponentScope context={entry.context}>
+          <Component
+            context={entry.context}
+            {...(target === "video" ? { videoConfig: config } : { audioConfig: config })}
+          />
+        </PluginPageComponentScope>
+      </ErrorBoundary>
+    );
+  }
+  return entry.definition.form ? (
+    <ProviderConfigForm
+      errorText={pluginControlsFailure}
+      form={entry.definition.form}
+      context={entry.context}
+      stored={stored}
+      save={save}
+    />
+  ) : null;
 }

@@ -78,6 +78,7 @@ type ProjectDetailPageProps = {
   onOpenDocEditor: (item: ProjectItem, projectTitle: string) => void;
   onOpenCard: (cardId: number) => void;
   onOpenArticle: (articleId: number) => void;
+  onOpenMediaNote?: (kind: "video" | "audio", id: number) => void;
   onError: (error: unknown, fallback: string) => void;
 };
 
@@ -203,9 +204,21 @@ export function ProjectDetailPage(props: ProjectDetailPageProps) {
     );
   };
 
+  const resolveMediaRef = (item: ProjectItem): { kind: "video" | "audio"; id: number } | null => {
+    if (item.refId <= 0) return null;
+    if (item.projectItemType === "video-note" || item.refType === "video-note") {
+      return { kind: "video", id: item.refId };
+    }
+    if (item.projectItemType === "audio-note" || item.refType === "audio-note") {
+      return { kind: "audio", id: item.refId };
+    }
+    return null;
+  };
+
   const canOpenItemContent = (item: ProjectItem) =>
     (item.refType === "card" && item.refId > 0) ||
     (item.refType === "article" && item.refId > 0) ||
+    Boolean(resolveMediaRef(item) && props.onOpenMediaNote) ||
     (item.projectItemType === "document" && Boolean(item.contentId && item.contentId > 0));
 
   const openItemContent = (item: ProjectItem): boolean => {
@@ -215,6 +228,11 @@ export function ProjectDetailPage(props: ProjectDetailPageProps) {
     }
     if (item.refType === "article" && item.refId > 0) {
       props.onOpenArticle(item.refId);
+      return true;
+    }
+    const mediaRef = resolveMediaRef(item);
+    if (mediaRef && props.onOpenMediaNote) {
+      props.onOpenMediaNote(mediaRef.kind, mediaRef.id);
       return true;
     }
     if (item.projectItemType === "document" && item.contentId && item.contentId > 0) {

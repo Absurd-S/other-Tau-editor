@@ -44,5 +44,7 @@ export function mergeProviderSettings(
       active: snapshot.imageBed.active,
       plugin: snapshot.imageBed.plugin,
     },
+    onlineVideo: snapshot.onlineVideo ?? previous.onlineVideo,
+    onlineAudio: snapshot.onlineAudio ?? previous.onlineAudio,
   };
 }

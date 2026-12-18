@@ -48,5 +48,6 @@
   "feature.project": "Projects",
   "feature.flashcard": "Flashcards",
   "feature.pomodoro": "Pomodoro",
-  "feature.walk": "Walk"
+  "feature.walk": "Walk",
+  "feature.mediaNotes": "Media"
 }

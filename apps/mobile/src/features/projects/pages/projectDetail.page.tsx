@@ -43,6 +43,7 @@ function ProjectDetailScreen() {
       }
       onOpenCard={cardId => navigator.push("contentDetail", { cardId })}
       onOpenArticle={articleId => navigator.push("articleEditor", { articleId })}
+      onOpenMediaNote={(kind, id) => navigator.push("mediaNoteDetail", { kind, id })}
       onError={(error, fallback) => {
         app.presentError(error, fallback);
       }}

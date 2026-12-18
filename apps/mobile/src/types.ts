@@ -847,6 +847,12 @@ export interface SettingCompat {
     largeFileThresholdMB?: number;
     plugin?: { id: string; configurations: Record<string, import("@tau/plugins").JsonValue> };
   };
+  onlineVideo?: {
+    configurations: Record<string, import("@tau/plugins").JsonValue>;
+  };
+  onlineAudio?: {
+    configurations: Record<string, import("@tau/plugins").JsonValue>;
+  };
 
   /** 外观类设置（与桌面端 setting.json 的 appearance 节同构）：image 为图片渲染默认外观；
    *  highlight.style 为背景高亮笔触（缺省平涂）；codeBlock 为代码块未单独设置时的显示方式；

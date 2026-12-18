@@ -236,6 +236,7 @@ pub fn resource_upload_begin(
     window: WebviewWindow,
     file_name: String,
     mime_type: String,
+    original_generation: Option<String>,
     database: Option<String>,
     collaboration: Option<crate::collaboration_assets::AssetContext>,
 ) -> Result<String, String> {
@@ -246,7 +247,15 @@ pub fn resource_upload_begin(
     }
     let token =
         crate::plugin_transport::host_token(&crate::setting::get_active_database_name(&setting))?;
-    let provider = if let Some(mut context) = collaboration {
+    let original = original_generation.is_some();
+    let provider = if let Some(generation) = original_generation {
+        let name = crate::setting::get_active_database_name(&setting);
+        let scope = crate::library_resources::capture_resource_scope(&app, &name)?;
+        if scope.expected_generation != generation {
+            return Err("DATABASE_REPLACED".into());
+        }
+        ResourceProvider::Local(scope)
+    } else if let Some(mut context) = collaboration {
         context.server_url = crate::collaboration::normalize_server_url(&context.server_url)?;
         crate::collaboration_assets::validate_upload(&app, &context, &file_name, &mime_type)?;
         ResourceProvider::Collaboration(context)
@@ -258,7 +267,8 @@ pub fn resource_upload_begin(
         )
         .map_err(format_error)?
     };
-    let compress = !matches!(&provider, ResourceProvider::Collaboration(_))
+    let compress = !original
+        && !matches!(&provider, ResourceProvider::Collaboration(_))
         && as_bool(setting.pointer("/imageBed/enableCompression"));
     let file = TemporaryFile::new(&app)?;
     let lease = FileLease::open(&token, &file.path, true)?;

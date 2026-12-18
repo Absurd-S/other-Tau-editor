@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="paper" data-mode="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>移动端音视频笔记管理 · 交互设计稿（手机 + 平板）</title>
+  <link rel="stylesheet" href="../../../../packages/themes/src/tokens.css" />
+  <link rel="stylesheet" href="./tokens.css" />
+  <link rel="stylesheet" href="./frames.css" />
+  <link rel="stylesheet" href="./library.css" />
+  <link rel="stylesheet" href="./detail.css" />
+</head>
+<body>
+  <header class="doc-head">
+    <div class="doc-head-row">
+      <div class="doc-title-wrap">
+        <h1 class="doc-title">移动端音视频笔记管理 · 交互设计稿（手机 + 平板）</h1>
+        <p class="doc-sub">
+          基于 <code>@tau/themes</code> 移动端 Token · 笔记统一复用 Slate 富文本编辑器 · 宿主按 <code>pickerSize</code> 直接挂载插件 Picker · 兼容桌面全量同步数据
+        </p>
+      </div>
+      <div class="doc-controls">
+        <div class="vp-switch" role="group" aria-label="设备视口切换">
+          <button class="vp-btn on" data-vp="compare" type="button">手机 + 平板对比</button>
+          <button class="vp-btn" data-vp="phone" type="button">手机 375</button>
+          <button class="vp-btn" data-vp="tablet-port" type="button">平板竖屏 820</button>
+          <button class="vp-btn" data-vp="tablet-land" type="button">平板横屏 1180</button>
+        </div>
+        <select id="theme-family" class="ctrl-select" aria-label="主题族">
+          <option value="paper">暖纸</option>
+          <option value="ocean">海盐</option>
+          <option value="mint">薄荷</option>
+          <option value="wisteria">紫藤</option>
+          <option value="sakura">樱花</option>
+          <option value="ink">水墨</option>
+        </select>
+        <button id="theme-mode" class="ctrl-btn" type="button">浅色</button>
+        <button id="btn-reset" class="ctrl-btn" type="button">重置演示</button>
+      </div>
+    </div>
+
+    <nav class="scene-bar" aria-label="交互场景切换">
+      <button class="scene-pill" data-scene="entry" type="button">1. 入口定位</button>
+      <button class="scene-pill" data-scene="library" type="button">2. 音视频库</button>
+      <button class="scene-pill on" data-scene="video" type="button">3. 视频详情（剧场双栏）<span class="badge-dot"></span></button>
+      <button class="scene-pill" data-scene="keyboard" type="button">3+ 软键盘弹出态<span class="badge-dot"></span></button>
+      <button class="scene-pill" data-scene="audio" type="button">4. 桌面同步播客（波形+说话人）</button>
+      <button class="scene-pill" data-scene="recording" type="button">5. 手机实时录音 + 编辑器</button>
+      <button class="scene-pill" data-scene="captions-edge" type="button">6. 手机新建 · 拉取 B站字幕</button>
+      <button class="scene-pill" data-scene="synced-unpulled" type="button">7. 同步条目 · 原文件待拉取</button>
+      <button class="scene-pill" data-scene="batch" type="button">8. 批量整理</button>
+      <button class="scene-pill" data-scene="add-picker" type="button">9. 添加与插件 Picker 适配<span class="badge-dot"></span></button>
+    </nav>
+  </header>
+
+  <main class="stage-wrap">
+    <div class="stage-banner">
+      <div id="stage-banner-text"></div>
+      <div class="stage-banner-pills">
+        <span class="mini-hint-pill">点场景「3+ 软键盘弹出态」或编辑器右下角「键盘」按钮实测书写空间</span>
+        <span class="mini-hint-pill neutral">切到场景 9 可实测插件 Picker 挂载</span>
+      </div>
+    </div>
+
+    <div id="frames-row" class="frames-row"></div>
+  </main>
+
+  <section class="spec-section" aria-label="移动端架构与插件 Picker 适配说明">
+    <div class="spec-grid">
+      <article class="spec-card">
+        <h3>笔记正文两端统一（同一套 Slate 富文本编辑器）</h3>
+        <ul>
+          <li>每篇笔记 Tab 仍指向 <code>contents.id</code>，移动端直接复用现有的 <code>@tau/editor</code> Slate 编辑器，不是聊天式一条条卡片。</li>
+          <li>行内时间戳芯片、视频截帧图块、转录引用块、双向链接、标题与列表在手机/平板/桌面两端完全同源；底部配备移动端配件栏一键插入时间点与截帧。</li>
+        </ul>
+      </article>
+      <article class="spec-card">
+        <h3>插件 Picker 宿主直接复用，绝大多数插件零改 UI</h3>
+        <ul>
+          <li><b>md 表单型（Bilibili / 小宇宙）：</b>现有 Picker 已用 <code>@tau/ui</code> + 单列 <code>flex-col</code> 编写，宿主在手机用 BottomSheet、平板用 500px 居中卡直接挂载，无需插件重写 UI。</li>
+          <li><b>lg 目录型（OpenList / 夸克网盘）：</b>宿主在手机升格为 92% 高 SnapSheet、平板用 660px 宽卡挂载，插件仅需少量 360px 窄容器微调。</li>
+          <li><b>桌面独占依赖（YouTube / yt-dlp）：</b>依赖 <code>context.services.videoExtractor</code>，保持 <code>targets.desktop</code>，不出现在移动端列表。</li>
+        </ul>
+      </article>
+      <article class="spec-card">
+        <h3>桌面全量同步数据完整消费</h3>
+        <ul>
+          <li>桌面同步过来的 <code>transcript_segments</code>、<code>speakers</code>、<code>insights</code>（章节）、多笔记 Tab 与截帧图在移动端直接可读可编可跳播。</li>
+          <li>详情仅保留「笔记 / 转录」两栏，状态/标签/元数据收在顶栏轻胶囊（对齐桌面 <code>MediaDetailMetaPill</code>）。</li>
+        </ul>
+      </article>
+      <article class="spec-card">
+        <h3>移动端 Rust 媒体合并职责收口</h3>
+        <ul>
+          <li><b>Bilibili DASH 合并：</b>纯 Rust <code>shiguredo_mp4</code> 无损封装 <code>video.m4s + audio.m4s → .mp4</code>。</li>
+          <li><b>音频合并：</b>留给播客插件使用（<code>shiguredo_mp4</code> / 已有 <code>symphonia + opusic-sys + ogg</code>），录音保持单段 M4A 直录。</li>
+        </ul>
+      </article>
+    </div>
+  </section>
+
+  <script src="./icons.js"></script>
+  <script src="./data.js"></script>
+  <script src="./render-library.js"></script>
+  <script src="./render-detail.js"></script>
+  <script src="./render-overlays.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,1132 @@
+/* 详情页（视频 / 音频 / 实时录音）、暖纸控制栏、统一富文本 Slate 编辑器、
+ * 转录流（桌面同步转写+章节+说话人 / 插件字幕）、顶栏状态轻胶囊与插件 Picker 容器尺寸适配。
+ */
+
+.detail-shell {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.detail-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.detail-body.two-col {
+  flex-direction: row;
+}
+
+.detail-media-col {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--tau-line-1);
+}
+
+.detail-body.two-col .detail-media-col {
+  width: 46%;
+  border-bottom: 0;
+  border-right: 1px solid var(--tau-line-1);
+  overflow-y: auto;
+}
+
+/* 平板竖屏：限制视频舞台最大宽 540px 居中，防止 16:9 傻大占掉半屏高度 */
+.device.tablet-port .detail-media-col {
+  align-items: center;
+  background: var(--tau-bg-surface);
+}
+.device.tablet-port .video-stage,
+.device.tablet-port .paper-controls,
+.device.tablet-port .audio-stage {
+  width: 100%;
+  max-width: 540px;
+}
+.device.tablet-port .video-stage {
+  margin-top: 10px;
+  border-radius: 14px;
+}
+
+/* 键盘弹出时：手机与平板竖屏自动把大视频/大波形折叠为 54px 迷你播放条，释放 320px+ 写字空间 */
+.mini-player-bar {
+  flex: none;
+  height: 54px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.mini-player-thumb {
+  width: 64px;
+  height: 36px;
+  border-radius: 7px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  color: #fff8ef;
+  position: relative;
+  overflow: hidden;
+}
+
+.mini-player-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mini-player-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--tau-ink-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mini-player-time {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--tau-ink-2);
+}
+
+/* 模拟系统软键盘（真实占高：手机 256px / 平板 260px） */
+.mock-keyboard {
+  flex: none;
+  background: color-mix(in srgb, var(--tau-bg-track) 72%, var(--tau-bg-page));
+  border-top: 1px solid var(--tau-line-1);
+  padding: 8px 6px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  user-select: none;
+}
+
+.kb-row {
+  display: flex;
+  justify-content: center;
+  gap: 5px;
+}
+
+.kb-key {
+  flex: 1;
+  max-width: 44px;
+  height: 38px;
+  border-radius: 7px;
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-1);
+  font-size: 15px;
+  font-weight: 500;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 1px 0 rgba(67, 57, 44, 0.22);
+}
+
+.device.tablet-port .kb-key,
+.device.tablet-land .kb-key {
+  max-width: 68px;
+  height: 40px;
+}
+
+.kb-key.wide {
+  flex: 1.6;
+  max-width: 96px;
+  font-size: 12.5px;
+  background: color-mix(in srgb, var(--tau-bg-surface) 75%, var(--tau-bg-track));
+}
+
+.kb-key.space {
+  flex: 5;
+  max-width: 320px;
+  font-size: 12.5px;
+  color: var(--tau-ink-2);
+}
+
+.kb-key.done {
+  flex: 1.8;
+  max-width: 110px;
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.detail-work-col {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* ── 顶栏状态/标签/信息轻胶囊（对齐桌面端 MediaDetailMetaPill） ── */
+.meta-pill-btn {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-2);
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  flex: none;
+  transition:
+    background 0.14s ease,
+    color 0.14s ease;
+}
+
+.meta-pill-btn:hover {
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-1);
+}
+
+.st-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.st-dot.unwatched {
+  background: var(--tau-ink-3);
+}
+.st-dot.watching {
+  background: var(--tau-warn);
+}
+.st-dot.done {
+  background: var(--tau-ok);
+}
+.st-dot.archived {
+  background: var(--tau-info);
+}
+
+/* ── 视频舞台 + 画面下方独立暖纸控制栏 ── */
+.video-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #1e1914;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  color: #fff8ef;
+  flex: none;
+}
+
+.video-stage-inner {
+  position: relative;
+  z-index: 2;
+  text-align: center;
+  padding: 14px 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+}
+
+.video-stage-sub {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  bottom: 10px;
+  z-index: 3;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.video-cc-line {
+  background: rgba(24, 19, 14, 0.84);
+  color: #fff8ef;
+  font-size: 12.5px;
+  line-height: 1.45;
+  padding: 5px 10px;
+  border-radius: 8px;
+  max-width: 94%;
+  text-align: center;
+}
+
+.paper-controls {
+  background: var(--tau-bg-surface);
+  padding: 9px 14px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  border-top: 1px solid var(--tau-line-2);
+}
+
+.timeline-wrap {
+  position: relative;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+.timeline-track {
+  position: relative;
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--tau-bg-track);
+}
+
+.timeline-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  border-radius: 999px;
+  background: var(--tau-accent);
+}
+
+.timeline-chapter-cut {
+  position: absolute;
+  top: -1px;
+  bottom: -1px;
+  width: 2px;
+  background: var(--tau-bg-surface);
+  z-index: 2;
+  pointer-events: none;
+}
+
+.timeline-dot {
+  position: absolute;
+  top: 50%;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--tau-accent);
+  border: 2px solid var(--tau-bg-surface);
+  box-shadow: var(--tau-shadow-lift);
+  transform: translate(-50%, -50%);
+  z-index: 4;
+}
+
+.timeline-anchor {
+  position: absolute;
+  top: 50%;
+  width: 6px;
+  height: 10px;
+  border-radius: 2px;
+  background: var(--tau-info);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.ctrl-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ctrl-play {
+  width: 35px;
+  height: 35px;
+  border-radius: 50%;
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+
+.ctrl-play:hover {
+  background: var(--tau-accent-hover);
+}
+
+.ctrl-time {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--tau-ink-2);
+  margin-left: 2px;
+  white-space: nowrap;
+}
+
+.ctrl-sp {
+  flex: 1;
+}
+
+.ctrl-chip {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.ctrl-chip:hover {
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-1);
+}
+
+.ctrl-chip.on {
+  background: var(--tau-accent-soft);
+  border-color: color-mix(in srgb, var(--tau-accent) 34%, transparent);
+  color: var(--tau-accent-text);
+}
+
+/* ── Bilibili DASH 音视频分离流缓存与 Rust 合并进度条 ── */
+.mux-banner {
+  margin: 0 14px 10px;
+  padding: 9px 12px;
+  border-radius: 13px;
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mux-banner.ready {
+  border-color: color-mix(in srgb, var(--tau-ok) 35%, transparent);
+}
+
+.mux-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.mux-title {
+  font-weight: 600;
+  color: var(--tau-ink-1);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mux-sub {
+  font-size: 11.5px;
+  color: var(--tau-ink-2);
+  line-height: 1.45;
+}
+
+.mux-bar {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--tau-bg-track);
+  overflow: hidden;
+}
+
+.mux-bar > i {
+  display: block;
+  height: 100%;
+  background: var(--tau-accent);
+  transition: width 0.25s ease;
+}
+
+/* ── 音频详情真实波形轨道与实时录音 ── */
+.audio-stage {
+  padding: 12px 14px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  background: var(--tau-bg-surface);
+}
+
+.audio-head-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.audio-wave-track {
+  position: relative;
+  height: 74px;
+  padding: 10px 6px;
+  border-radius: 14px;
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  display: flex;
+  align-items: center;
+  gap: 2.5px;
+  cursor: pointer;
+}
+
+.audio-wave-track .wbar {
+  flex: 1;
+  border-radius: 2px;
+  background: var(--tau-bg-track);
+  transition: background 0.12s ease;
+}
+
+.audio-wave-track .wbar.played {
+  background: var(--tau-accent);
+}
+
+.audio-wave-track .wbar.rec-live {
+  background: var(--tau-danger);
+}
+
+.wave-cursor {
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
+  background: var(--tau-accent-text);
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+.wave-note-pin {
+  position: absolute;
+  bottom: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tau-info);
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.rec-banner {
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--tau-danger) 32%, transparent);
+  background: var(--tau-danger-soft);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.rec-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--tau-danger);
+  flex: none;
+  animation: pulse-rec 1.3s ease-in-out infinite;
+}
+
+@keyframes pulse-rec {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.82);
+  }
+}
+
+.rec-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.rec-time {
+  font-family: var(--mono);
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--tau-ink-1);
+}
+
+.rec-segs {
+  font-size: 11.5px;
+  color: var(--tau-ink-2);
+  margin-top: 1px;
+}
+
+.rec-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rec-btn {
+  height: 36px;
+  padding: 0 13px;
+  border-radius: 11px;
+  font-size: 13px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-1);
+}
+
+.rec-btn.primary {
+  background: var(--tau-accent);
+  border-color: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+}
+
+/* ── 详情工作区：仅「笔记 / 转录」两栏 ── */
+.work-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 14px 0;
+  border-bottom: 1px solid var(--tau-line-2);
+  flex: none;
+}
+
+.work-tab {
+  position: relative;
+  height: 36px;
+  padding: 0 12px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--tau-ink-2);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.work-tab.on {
+  color: var(--tau-accent-text);
+}
+
+.work-tab.on::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 0;
+  height: 2.5px;
+  border-radius: 2px 2px 0 0;
+  background: var(--tau-accent);
+}
+
+.note-tabs-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px 6px;
+  border-bottom: 1px solid var(--tau-line-2);
+  flex: none;
+}
+
+.note-tab-pill {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--tau-ink-2);
+  background: transparent;
+  white-space: nowrap;
+  flex: none;
+}
+
+.note-tab-pill:hover {
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-1);
+}
+
+.note-tab-pill.on {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+}
+
+/* ── 统一 Slate 富文本编辑器画布（与移动端卡片/文章/桌面端 NotesStage 同一正文排版） ── */
+.editor-surface {
+  flex: 1;
+  min-height: 0;
+  padding: 14px 18px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  font-size: var(--tau-text-body);
+  line-height: 1.75;
+  color: var(--tau-ink-1);
+}
+
+.editor-h2 {
+  font-size: 17px;
+  font-weight: 800;
+  line-height: 1.4;
+  color: var(--tau-ink-1);
+  margin-top: 6px;
+  outline: none;
+}
+
+.editor-h2:first-child {
+  margin-top: 0;
+}
+
+.editor-p {
+  font-size: 15.5px;
+  line-height: 1.75;
+  color: var(--tau-ink-1);
+  outline: none;
+}
+
+.inline-ts {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  vertical-align: 1px;
+  margin-right: 6px;
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: var(--tau-info-soft);
+  color: var(--tau-info);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.inline-ts:hover {
+  filter: brightness(0.95);
+}
+
+.editor-quote {
+  margin: 2px 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--tau-accent);
+  border-radius: 0 10px 10px 0;
+  background: var(--tau-bg-hover);
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--tau-ink-2);
+}
+
+.editor-shot {
+  width: 100%;
+  max-width: 300px;
+  aspect-ratio: 16 / 9;
+  border-radius: 12px;
+  overflow: hidden;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 8px 10px;
+  color: #fff8ef;
+  box-shadow: var(--tau-shadow-lift);
+  cursor: pointer;
+}
+
+.editor-shot-cap {
+  font-size: 11.5px;
+  font-weight: 600;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.55);
+}
+
+.editor-placeholder {
+  font-size: 15px;
+  color: var(--tau-ink-3);
+  line-height: 1.7;
+  outline: none;
+  min-height: 72px;
+}
+
+/* 移动端编辑器底部配件工具栏（对齐桌面 NotesStage 的时间戳/截帧 + 移动端键盘上方工具条） */
+.editor-accessory-bar {
+  flex: none;
+  padding: 7px 12px 10px;
+  border-top: 1px solid var(--tau-line-2);
+  background: var(--tau-bg-surface);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.acc-pill {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 9px;
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  flex: none;
+}
+
+.acc-pill.neutral {
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-2);
+}
+
+.acc-pill.neutral:hover {
+  color: var(--tau-ink-1);
+}
+
+.acc-fmt {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--tau-ink-2);
+  flex: none;
+}
+
+.acc-fmt:hover {
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-1);
+}
+
+/* ── 转录流 ── */
+.work-scroll {
+  flex: 1;
+  min-height: 0;
+  padding: 11px 14px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.sub-head-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.chapter-head {
+  margin-top: 4px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: var(--tau-bg-hover);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--tau-ink-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+}
+
+.speaker-turn {
+  margin: 4px 0 0 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 6px;
+  align-self: flex-start;
+}
+
+.speaker-turn.tag-1 {
+  background: var(--tau-tag-1-soft);
+  color: var(--tau-tag-1);
+}
+.speaker-turn.tag-2 {
+  background: var(--tau-tag-2-soft);
+  color: var(--tau-tag-2);
+}
+.speaker-turn.tag-3 {
+  background: var(--tau-tag-3-soft);
+  color: var(--tau-tag-3);
+}
+.speaker-turn.tag-4 {
+  background: var(--tau-tag-4-soft);
+  color: var(--tau-tag-4);
+}
+.speaker-turn.tag-5 {
+  background: var(--tau-tag-5-soft);
+  color: var(--tau-tag-5);
+}
+
+.sub-row {
+  padding: 8px 10px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  cursor: pointer;
+  transition:
+    background 0.14s ease,
+    border-color 0.14s ease;
+}
+
+.sub-row:hover {
+  background: var(--tau-bg-hover);
+}
+
+.sub-row.quoted {
+  background: color-mix(in srgb, var(--tau-warn-soft) 55%, transparent);
+}
+
+.sub-row.active {
+  background: var(--tau-bg-selected);
+  border-color: color-mix(in srgb, var(--tau-accent) 30%, transparent);
+}
+
+.sub-ts {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--tau-ink-3);
+  padding-top: 2px;
+  flex: none;
+  width: 44px;
+}
+
+.sub-row.active .sub-ts {
+  color: var(--tau-accent-text);
+  font-weight: 700;
+}
+
+.sub-txt {
+  flex: 1;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--tau-ink-1);
+}
+
+.sub-quote-btn {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-2);
+  font-size: 11px;
+  font-weight: 600;
+  flex: none;
+}
+
+.sub-quote-btn:hover {
+  color: var(--tau-accent-text);
+  border-color: var(--tau-accent);
+}
+
+/* ── 插件 Picker 容器（支持 pickerSize: md / lg）与表单控件 ── */
+.sheet-panel.mode-lg {
+  max-height: 92%;
+}
+
+.device.tablet-port .sheet-panel.mode-lg,
+.device.tablet-land .sheet-panel.mode-lg {
+  left: 50%;
+  right: auto;
+  top: 50%;
+  bottom: auto;
+  width: 660px;
+  max-height: 84%;
+  transform: translate(-50%, -50%);
+  border-radius: 24px;
+  padding-bottom: 12px;
+}
+
+.picker-host-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 7px;
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-2);
+}
+
+.picker-list-box {
+  border: 1px solid var(--tau-line-1);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--tau-bg-surface);
+}
+
+.picker-list-head {
+  padding: 8px 11px;
+  border-bottom: 1px solid var(--tau-line-2);
+  font-size: 12px;
+  color: var(--tau-ink-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.picker-list-row {
+  width: 100%;
+  padding: 9px 11px;
+  border-bottom: 1px solid var(--tau-line-2);
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  font-size: 13px;
+  color: var(--tau-ink-1);
+}
+
+.picker-list-row:last-child {
+  border-bottom: 0;
+}
+
+.picker-list-row:hover {
+  background: var(--tau-bg-hover);
+}
+
+.picker-list-row.on {
+  background: var(--tau-bg-selected);
+}
+
+.field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.field-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--tau-ink-2);
+}
+
+.field-input,
+.field-textarea {
+  width: 100%;
+  border-radius: 11px;
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  padding: 9px 11px;
+  font-size: 14px;
+  color: var(--tau-ink-1);
+  outline: none;
+}
+
+.field-input:focus,
+.field-textarea:focus {
+  border-color: var(--tau-accent);
+  box-shadow: var(--tau-focus-ring);
+}
+
+.primary-btn {
+  height: 40px;
+  padding: 0 16px;
+  border-radius: 12px;
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+  font-size: 14px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.primary-btn:hover {
+  background: var(--tau-accent-hover);
+}
+
+.secondary-btn {
+  height: 40px;
+  padding: 0 14px;
+  border-radius: 12px;
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  color: var(--tau-ink-1);
+  font-size: 14px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.secondary-btn:hover {
+  background: var(--tau-bg-hover);
+}
+
+.danger-btn {
+  height: 40px;
+  padding: 0 16px;
+  border-radius: 12px;
+  background: var(--tau-danger);
+  color: #fff8ef;
+  font-size: 14px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.option-row {
+  padding: 11px 13px;
+  border-radius: 14px;
+  border: 1px solid var(--tau-line-1);
+  background: var(--tau-bg-surface);
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  text-align: left;
+  width: 100%;
+}
+
+.option-row:hover {
+  background: var(--tau-bg-hover);
+}
+
+.option-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 11px;
+  font-size: 13.5px;
+  color: var(--tau-ink-1);
+  width: 100%;
+  text-align: left;
+}
+
+.tree-row:hover {
+  background: var(--tau-bg-hover);
+}
+
+.tree-row.on {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+  font-weight: 700;
+}
+
+.tree-count {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--tau-ink-3);
+}
