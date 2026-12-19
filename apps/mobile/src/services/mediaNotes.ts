@@ -3,6 +3,7 @@ import {
   assertContentWriteContext,
   type ContentWriteContext,
 } from "./content-write-context";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { runLibraryRequest } from "./database-runtime";
 import { prepareCreatedContent } from "./tauri";
@@ -176,12 +177,10 @@ export interface MediaCacheIdentity {
   cacheKey: string;
   pluginId: string;
   mediaRef: Record<string, unknown>;
-  mediaKind?: MediaNoteKind;
-  extension?: string;
 }
 
 export interface MediaCachePreparePayload extends MediaCacheIdentity {
-  kind: "file" | "split" | "audio";
+  kind: "file" | "split";
   stream?: MediaStreamInput;
   video?: MediaStreamInput;
   audio?: MediaStreamInput;
@@ -345,6 +344,174 @@ export function getMediaNoteDeleteImpact(refs: MediaNoteRef[]): Promise<MediaNot
 
 export function deleteMediaNotesBatch(refs: MediaNoteRef[]): Promise<number> {
   return invokeMedia("media_note_delete_batch", { payload: { refs } });
+}
+
+export interface PlaybackStream extends MediaStreamInput {
+  kind: "stream" | "hls";
+  mimeType?: string;
+  expiresAt?: number;
+}
+
+export interface OpenedMediaStream {
+  sessionId: string;
+  mode: PlaybackStream["kind"];
+  url: string;
+}
+
+type RefreshRequest = { sessionId: string; requestId: string };
+type RefreshStream = (signal: AbortSignal) => Promise<PlaybackStream>;
+interface StreamBinding {
+  context: ContentWriteContext;
+  signal: AbortSignal;
+  mode: PlaybackStream["kind"];
+  refresh: RefreshStream;
+  onAbort: () => void;
+  refreshing?: AbortController;
+}
+
+const streams = new Map<string, StreamBinding>();
+let opening = 0;
+let listener: Promise<UnlistenFn> | undefined;
+let unlisten: UnlistenFn | undefined;
+
+function detachListenerIfIdle() {
+  if (opening || streams.size || !listener) return;
+  listener = undefined;
+  const stop = unlisten;
+  unlisten = undefined;
+  if (stop) void Promise.resolve(stop()).catch(() => undefined);
+}
+
+async function refreshRequested(request: RefreshRequest) {
+  const binding = streams.get(request.sessionId);
+  const controller = new AbortController();
+  let settled = false;
+  const reply = (next?: PlaybackStream) => {
+    if (settled) return;
+    settled = true;
+    const payload = next
+      ? {
+          ...request,
+          ok: true,
+          url: next.url,
+          headers: next.headers,
+          mimeType: next.mimeType,
+          expiresAt: next.expiresAt,
+        }
+      : { ...request, ok: false };
+    void invoke("media_stream_resolve_refresh", { payload }).catch(() => {
+      if (next)
+        void invoke("media_stream_resolve_refresh", { payload: { ...request, ok: false } }).catch(
+          () => undefined
+        );
+    });
+  };
+  if (!binding) {
+    reply();
+    return;
+  }
+  binding.refreshing?.abort();
+  binding.refreshing = controller;
+  const deadline = setTimeout(() => controller.abort(), 14_500);
+  const cancel = () => {
+    clearTimeout(deadline);
+    reply();
+  };
+  controller.signal.addEventListener("abort", cancel, { once: true });
+  try {
+    binding.signal.throwIfAborted();
+    assertContentWriteContext(binding.context);
+    const next = await binding.refresh(controller.signal);
+    assertContentWriteContext(binding.context);
+    if (
+      !binding.signal.aborted &&
+      streams.get(request.sessionId) === binding &&
+      next.kind === binding.mode
+    )
+      reply(next);
+  } catch {
+    // 即使插件拒绝或已经停用，也要让等待签名的原生请求立即结束。
+  } finally {
+    clearTimeout(deadline);
+    controller.signal.removeEventListener("abort", cancel);
+    if (binding.refreshing === controller) binding.refreshing = undefined;
+    reply();
+  }
+}
+
+function releaseNativeStream(sessionId: string) {
+  return runLibraryRequest(
+    "media_stream_close",
+    () => invoke<void>("media_stream_close", { sessionId }),
+    { replacementControl: true }
+  );
+}
+
+export async function openMediaStream(
+  source: PlaybackStream,
+  context: ContentWriteContext,
+  signal: AbortSignal,
+  refresh: RefreshStream
+): Promise<OpenedMediaStream> {
+  signal.throwIfAborted();
+  assertContentWriteContext(context);
+  opening++;
+  try {
+    listener ??= listen<RefreshRequest>("media_stream_refresh_requested", event => {
+      void refreshRequested(event.payload);
+    });
+    unlisten = await listener;
+    return await runLibraryRequest("media_stream_open", async () => {
+      signal.throwIfAborted();
+      assertContentWriteContext(context);
+      const { database, generation } = context;
+      const opened = await invoke<OpenedMediaStream>("media_stream_open", {
+        payload: {
+          kind: source.kind,
+          url: source.url,
+          headers: source.headers,
+          mimeType: source.mimeType,
+          expiresAt: source.expiresAt,
+          refreshable: true,
+        },
+        context: { database, generation },
+      });
+      try {
+        signal.throwIfAborted();
+        assertContentWriteContext(context);
+        const onAbort = () => {
+          void closeMediaStream(opened.sessionId).catch(() => undefined);
+        };
+        streams.set(opened.sessionId, { context, signal, mode: opened.mode, refresh, onAbort });
+        signal.addEventListener("abort", onAbort, { once: true });
+        return opened;
+      } catch (error) {
+        // 打开命令返回前页面可能已离开，仍需回收刚分配的 token。
+        await releaseNativeStream(opened.sessionId);
+        throw error;
+      }
+    });
+  } finally {
+    opening--;
+    detachListenerIfIdle();
+  }
+}
+
+export async function closeMediaStream(sessionId: string): Promise<void> {
+  const binding = streams.get(sessionId);
+  if (!binding) return;
+  streams.delete(sessionId);
+  binding.signal.removeEventListener("abort", binding.onAbort);
+  binding.refreshing?.abort();
+  detachListenerIfIdle();
+  await releaseNativeStream(sessionId);
+}
+
+export async function checkMediaStreamHealth(sessionId: string): Promise<boolean> {
+  const binding = streams.get(sessionId);
+  if (!binding || binding.signal.aborted) return false;
+  const alive = await invokeMedia<boolean>("media_stream_health", { sessionId }, binding.context);
+  return alive && streams.get(sessionId) === binding && !binding.signal.aborted;
 }
 
 export function getMediaCacheStatus(

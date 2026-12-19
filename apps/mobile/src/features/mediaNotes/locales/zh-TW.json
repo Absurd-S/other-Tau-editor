@@ -7,7 +7,6 @@
   "media.noUrl": "缺少媒體連結",
   "plugin.disabled": "未安裝或未啟用對應來源外掛",
   "prepare.video": "正在準備影片…",
-  "stream.unsupported": "移動端暫不支援需要自定義請求頭或簽名重新整理的流媒體",
   "cache.video": "正在快取影片…",
   "cache.finishing": "即將就緒…",
   "source.unsupported": "當前來源暫不支援在移動端直接播放",

@@ -7,7 +7,6 @@
   "media.noUrl": "Missing media URL",
   "plugin.disabled": "Install or enable the source plugin",
   "prepare.video": "Preparing video…",
-  "stream.unsupported": "Mobile playback does not support streams that require custom headers or signature renewal.",
   "cache.video": "Caching video…",
   "cache.finishing": "Almost ready…",
   "source.unsupported": "This source cannot be played on mobile",

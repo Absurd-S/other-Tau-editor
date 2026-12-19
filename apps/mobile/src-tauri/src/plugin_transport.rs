@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tokio::sync::oneshot;
 
 use crate::setting::{get_active_database_name, load_or_init_setting};
@@ -15,6 +15,7 @@ struct Host {
 }
 #[derive(Default)]
 struct Transport {
+    streams: Option<crate::media_stream::Sessions>,
     host: Option<Host>,
     pending: HashMap<String, oneshot::Sender<Reply>>,
 }
@@ -94,6 +95,9 @@ pub(crate) fn with_database<T>(
 
 fn release(state: &mut Transport) {
     state.host = None;
+    if let Some(streams) = state.streams.take() {
+        streams.close_all();
+    }
     crate::plugin_ai::invalidate();
     crate::database::plugin_own_data::clear_reservations();
     for (_, pending) in state.pending.drain() {
@@ -140,6 +144,11 @@ pub fn plugin_transport_connect(
     let mut state = transport().lock().map_err(|_| "插件传输状态不可用")?;
     release(&mut state);
     let token = uuid::Uuid::new_v4().to_string();
+    state.streams = Some(
+        app.state::<crate::media_stream::MediaStreamManager>()
+            .sessions
+            .clone(),
+    );
     state.host = Some(Host {
         token: token.clone(),
         database,

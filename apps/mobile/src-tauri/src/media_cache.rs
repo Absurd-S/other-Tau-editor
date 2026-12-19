@@ -36,7 +36,7 @@ pub struct Context {
 }
 
 impl Context {
-    fn scope(&self) -> ResourceScope {
+    pub(crate) fn scope(&self) -> ResourceScope {
         ResourceScope {
             expected_database_name: self.database.clone(),
             expected_generation: self.generation.clone(),
@@ -92,56 +92,6 @@ pub struct Identity {
     plugin_id: String,
     cache_key: String,
     media_ref: serde_json::Value,
-    #[serde(default)]
-    media_kind: Option<String>,
-    #[serde(default)]
-    extension: Option<String>,
-}
-
-fn resolve_ext(identity: &Identity) -> Result<&'static str, String> {
-    let is_audio = identity.media_kind.as_deref() == Some("audio");
-    match identity.extension.as_deref() {
-        None | Some("") => Ok(if is_audio { "m4a" } else { "mp4" }),
-        Some("mp4") => Ok("mp4"),
-        Some("m4a") => Ok("m4a"),
-        Some("mp3") => Ok("mp3"),
-        Some("wav") => Ok("wav"),
-        Some("ogg") => Ok("ogg"),
-        Some("flac") => Ok("flac"),
-        Some("aac") => Ok("aac"),
-        Some("webm") => Ok("webm"),
-        _ => Err("MEDIA_CACHE_EXT".into()),
-    }
-}
-
-fn validate_audio_file(path: &Path) -> Result<(), String> {
-    use symphonia::core::{
-        codecs::CODEC_TYPE_NULL, formats::FormatOptions, io::MediaSourceStream,
-        meta::MetadataOptions, probe::Hint,
-    };
-    let file = File::open(path).map_err(|_| "MEDIA_CACHE_IO")?;
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
-    }
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
-    let probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .map_err(|_| "MEDIA_CACHE_INVALID_AUDIO")?;
-    let has_audio = probed
-        .format
-        .tracks()
-        .iter()
-        .any(|t| t.codec_params.codec != CODEC_TYPE_NULL);
-    if !has_audio {
-        return Err("MEDIA_CACHE_INVALID_AUDIO".into());
-    }
-    Ok(())
 }
 
 fn target(app: &AppHandle, context: &Context, identity: &Identity) -> Result<PathBuf, String> {
@@ -149,27 +99,16 @@ fn target(app: &AppHandle, context: &Context, identity: &Identity) -> Result<Pat
     if identity.cache_key.is_empty() || !identity.media_ref.is_object() {
         return Err("MEDIA_CACHE_IDENTITY".into());
     }
-    let is_audio = identity.media_kind.as_deref() == Some("audio");
-    let ext = resolve_ext(identity)?;
     let source = check_scope(app, &context.scope())?;
     let settings = crate::setting::load_or_init_setting(app)?;
     crate::provider_settings::check_database(&settings, &context.database)?;
-    let config = if is_audio {
-        let audio_cfg = &settings["onlineAudio"]["configurations"][&identity.plugin_id];
-        if !audio_cfg.is_null() {
-            audio_cfg
-        } else {
-            &settings["onlineVideo"]["configurations"][&identity.plugin_id]
-        }
-    } else {
-        &settings["onlineVideo"]["configurations"][&identity.plugin_id]
-    };
+    let config = &settings["onlineVideo"]["configurations"][&identity.plugin_id];
     let mut key = serde_json::json!([
         source,
         context.database,
         context.generation,
-        if is_audio { "audio" } else { "video" },
-        ext,
+        "video",
+        "mp4",
         identity.plugin_id,
         identity.media_ref,
         identity.cache_key,
@@ -178,7 +117,7 @@ fn target(app: &AppHandle, context: &Context, identity: &Identity) -> Result<Pat
     key.sort_all_objects();
     let dir = resolve_app_dir(app)?.join("online-media-cache");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir.join(format!("{}.{ext}", hash_key(&key.to_string()))))
+    Ok(dir.join(format!("{}.mp4", hash_key(&key.to_string()))))
 }
 
 fn cached(path: &Path) -> Option<MediaCacheResult> {
@@ -471,10 +410,9 @@ pub async fn media_cache_prepare(
             percent,
         });
     };
-    let is_audio_kind = payload.kind == "audio";
     let download_all = async {
         match payload.kind.as_str() {
-            "file" | "audio" => {
+            "file" => {
                 download(
                     payload.stream.ok_or("MEDIA_CACHE_STREAM")?,
                     &tmp.0,
@@ -521,8 +459,6 @@ pub async fn media_cache_prepare(
                 report("muxing", 90 + (p * 9.0) as u8);
                 Ok(())
             })?;
-        } else if is_audio_kind {
-            validate_audio_file(&tmp.0)?;
         } else {
             mux::validate_mp4(&tmp.0, false)?;
         }

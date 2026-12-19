@@ -43,9 +43,12 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 rustls = { version = "0.23", default-features = false }
 flate2 = { version = "1", features = ["zlib-rs"] }
 bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
 sha1 = "0.10"
 base64 = "0.22"
 url = "2.5"
@@ -72,8 +75,3 @@ rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2 = "0.6"
-
-[dev-dependencies]
-http-body-util = "0.1"
-hyper = { version = "1", features = ["server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }

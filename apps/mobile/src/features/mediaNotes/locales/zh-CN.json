@@ -7,7 +7,6 @@
   "media.noUrl": "缺少媒体链接",
   "plugin.disabled": "未安装或未启用对应来源插件",
   "prepare.video": "正在准备视频…",
-  "stream.unsupported": "移动端暂不支持需要自定义请求头或签名刷新的流媒体",
   "cache.video": "正在缓存视频…",
   "cache.finishing": "即将就绪…",
   "source.unsupported": "当前来源暂不支持在移动端直接播放",

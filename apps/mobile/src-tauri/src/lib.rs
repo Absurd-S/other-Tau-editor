@@ -27,6 +27,7 @@ mod library_resources;
 mod logger;
 mod mcp_settings;
 mod media_cache;
+mod media_stream;
 mod models;
 mod plugin_ai;
 mod plugin_ai_skills;
@@ -97,6 +98,7 @@ pub fn run() {
     init_sqlite_extensions();
 
     tauri::Builder::default()
+        .manage(media_stream::MediaStreamManager::default())
         .register_asynchronous_uri_scheme_protocol("taupages", |context, request, responder| {
             let owner = context.webview_label().to_owned();
             tauri::async_runtime::spawn_blocking(move || {
@@ -118,6 +120,8 @@ pub fn run() {
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 if window.label() == "main" {
+                    use tauri::Manager;
+                    window.state::<media_stream::MediaStreamManager>().sessions.close_all();
                     collaboration_assets::transfer::close_all();
                 }
                 database::replica_snapshot::pages::release_window(window.label());
@@ -581,6 +585,10 @@ pub fn run() {
             database::media_note_note_delete,
             database::media_note_delete_impact,
             database::media_note_delete_batch,
+            media_stream::media_stream_open,
+            media_stream::media_stream_close,
+            media_stream::media_stream_resolve_refresh,
+            media_stream::media_stream_health,
             media_cache::media_cache_status,
             media_cache::media_cache_prepare,
             media_cache::media_cache_cancel,
