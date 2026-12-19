@@ -84,7 +84,7 @@ import {
   codecAdmissionChanges,
   type ReplicaRowAddress,
 } from "./codec-admissions";
-import { installationScope } from "./installation-scope";
+import { installationScope, sameLogicalRow } from "./installation-scope";
 import { ReplicaConstraintPlanner } from "./constraint-planner";
 import { createHash, randomUUID } from "./crypto";
 import {
@@ -120,6 +120,7 @@ import {
 } from "./transfer-receipt";
 import { ReplicaFrameReader, type ReplicaFramePage } from "./frame-pages";
 import { readReplicaInputs, type InputLedger } from "./inputs";
+import { independentPublications, rememberAccess } from "./affected-events";
 import { withReplicaInstallScope } from "./install-scope";
 import {
   encodeCapturedPacket,
@@ -440,6 +441,8 @@ export interface ReplicaStoreOptions {
   readonly localScope?: ReplicaLocalScope;
   readonly projector?: ReplicaProjectorFactory;
   readonly lateEventPolicy?: LateEventPolicy;
+  /** 只允许行键和已声明引用能确定影响范围的写入。 */
+  readonly replayByRow?: (event: ReplicaEvent) => boolean;
   readonly eventWindow?: false | EventWindowLimits;
   readonly publicationPolicy?: (
     database: Database.Database,
@@ -662,6 +665,7 @@ export class ReplicaStore {
   #privateCandidates?: PrivateCandidates;
   #pageLocalTables?: ReadonlySet<string>;
   readonly #lateEventPolicy: LateEventPolicy | undefined;
+  readonly #replayByRow: ReplicaStoreOptions["replayByRow"];
   #eventWindow: ReplicaEventWindow | undefined;
   #publicationReplayRequired = true;
   readonly #publicationQueue: ReplicaPublicationQueue | undefined;
@@ -871,6 +875,7 @@ export class ReplicaStore {
         this.diagnostics
       );
     this.#lateEventPolicy = options.lateEventPolicy;
+    this.#replayByRow = options.replayByRow;
     this.#eventWindow =
       options.eventWindow === false ? undefined : new ReplicaEventWindow(options.eventWindow);
   }
@@ -2823,8 +2828,10 @@ export class ReplicaStore {
         const before = new Map(windowEntry.before.map(row => [referenceKey(row.ref), row]));
         if (!windowEntry.retainBefore) this.#eventWindow.clear(!this.#publicationReplayRequired);
         else this.#eventWindow.append(windowEntry.event, before, this.driver.db);
-        if (this.#lateEventPolicy && !this.#publicationReplayRequired)
+        if (this.#lateEventPolicy && !this.#publicationReplayRequired) {
+          if (this.#replayByRow) rememberAccess(this.#eventWindow.tail, windowEntry.event);
           this.#eventWindow.tail.remember([windowEntry.event], before, this.#lateEventPolicy);
+        }
       } catch (error) {
         this.#eventWindow.clear();
         this.diagnostics.changed("plan", "stale", { role: this.#diagnosticRole }, error);
@@ -3064,7 +3071,7 @@ export class ReplicaStore {
     return true;
   }
   /** 后台封组前独立计数可能在组内或组后结算。整个尾段仍须连续且没有其他待封事务。 */
-  private isPendingLocalSuffix(members: readonly string[]): boolean {
+  private isPendingLocalSuffix(members: readonly string[], allowGaps = true): boolean {
     if (
       this.#publicationReplayRequired ||
       this.#verifiedFactsStamp !== this.driver.stamp() ||
@@ -3128,8 +3135,43 @@ export class ReplicaStore {
     }
     return (
       matched === members.length &&
-      (suffix.length === matched || this.independentPublicationGaps(suffix, selected))
+      (suffix.length === matched ||
+        (allowGaps && this.independentPublicationGaps(suffix, selected)))
     );
+  }
+  private independentLocalBatch(plan: PublicationPlan): boolean {
+    const allowed = this.#replayByRow;
+    if (
+      !allowed ||
+      !this.#eventWindow ||
+      this.#history.hasFutureSchema ||
+      plan.ready.length < 2 ||
+      plan.after ||
+      plan.waiting.length ||
+      plan.failed.length
+    )
+      return false;
+    const members = plan.ready.flatMap(group => group.events);
+    if (!this.isPendingLocalSuffix(members, false)) return false;
+    const db = this.driver.db;
+    if (
+      db.prepare("SELECT 1 FROM replica_publication_pending LIMIT 1 OFFSET ?").get(members.length)
+    )
+      return false;
+    // 封组处于写事务中，只允许对小批量原件做同步核对。
+    let budget = Math.min(this.#eventWindow.maxBytes, 256 * 1024);
+    const load = db
+      .prepare(`SELECT payload FROM replica_events WHERE id=? AND ${packetLengthSql("payload")}<=?`)
+      .pluck();
+    return independentPublications(plan.ready, id => {
+      const packed = load.get(id, budget) as Buffer | undefined;
+      if (!packed) return;
+      const bytes = readPacket(db, packed);
+      budget -= bytes.length;
+      if (budget < 0) return;
+      const event = this.replayEvent(bytes);
+      if (allowed(event)) return event;
+    });
   }
   private recordPublication(
     group: ReplicaPublicationGroup,
@@ -3288,13 +3330,26 @@ export class ReplicaStore {
           .safeIntegers(true)
           .pluck()
           .get() as bigint);
+    let independent = false;
     let verifiedStamp: string | undefined;
     const install = this.driver.db.transaction(() => {
       if (prepared && !prepared.current()) throw new ReplicaPlanningInputStale();
       const owned = this.#verifiedFactsStamp === this.driver.stamp();
-      const result = queue.install(
-        prepared?.plan ?? queue.prepare(limit, queue.cursor, undefined, undefined, committedChanges)
-      );
+      const plan =
+        prepared?.plan ??
+        queue.prepare(limit, queue.cursor, undefined, undefined, committedChanges);
+      // 逐组封存会改变连接水位，必须在第一组落库前核对完整尾段。
+      if (owned) {
+        try {
+          independent = this.independentLocalBatch(plan);
+        } catch {
+          // 取不到独立性证明时，仍由逐组封存决定是否需要重放。
+          independent = false;
+        }
+      }
+      const result = queue.install(plan);
+      independent &&=
+        result.sealed.length === plan.ready.length && !result.pending && !result.failed.length;
       if (owned) verifiedStamp = this.driver.stamp();
       return result;
     });
@@ -3302,6 +3357,11 @@ export class ReplicaStore {
       prepared && !prepared.plan.ready.length && !prepared.plan.failed.length
         ? install()
         : install.immediate();
+    if (independent) {
+      // 原子提交成功后只撤销本批逐组封存的重放要求，不再沿用封组前的单笔边界。
+      this.#publicationReplayRequired = false;
+      this.#eventWindow?.clear();
+    }
     if (verifiedStamp) this.#verifiedFactsStamp = verifiedStamp;
     return result;
   }
@@ -4007,15 +4067,23 @@ export class ReplicaStore {
       this.profile.hash,
       this.protocolEpoch,
       this.compatibleReadEpochs,
+      ...this.replayReceiptVersion(),
     ]);
   }
-  private pageProjectionContext(scope = this.#verificationScope?.()): string | undefined {
-    if (!scope || !this.projectionTables.length) return;
+  // 旧的按行回放未证明切点前的生命期，不能用它签发的映像跳过本次修正。
+  private replayReceiptVersion() {
+    return this.#replayByRow ? ["row-replay-v2"] : [];
+  }
+  private pageProjectionContext(
+    scope = this.#verificationScope?.(),
+    projections = this.#projections
+  ): string | undefined {
+    if (!scope || !projections.tables.length) return;
     return canonicalJson([
       scope,
       new Date().getTimezoneOffset(),
-      this.projectionTables,
-      this.#projections.ignoredUpdateColumns ?? {},
+      projections.tables,
+      projections.ignoredUpdateColumns ?? {},
     ]);
   }
   private restorePageProjection(projection: PageProjection | undefined) {
@@ -5316,6 +5384,7 @@ export class ReplicaStore {
         allowWindow && this.#lateEventPolicy && this.#eventWindow
           ? {
               policy: this.#lateEventPolicy,
+              byRow: verified && !this.#history.hasFutureSchema ? this.#replayByRow : undefined,
               tail: this.#eventWindow.tail,
               current: ref => this.rowStorage.current(ref),
               baseline: ref => this.rowStorage.baseline(ref),
@@ -5551,6 +5620,31 @@ export class ReplicaStore {
       };
       const progress = this.#upgradeProgress ?? this.#openingProgress;
       let replayed = 0;
+      if (window?.previousEvents?.length) {
+        // 用旧组单独还原，证明回退依据与当前所有字段、来源和生命期一致。
+        const previous = window.previousEvents;
+        const restored = reconcileReplicaEvents(
+          this.profile,
+          checkpoint,
+          previous,
+          () => undefined,
+          [],
+          planner.codecs,
+          knownApplied,
+          undefined,
+          this.publicationsFor(previous)
+        );
+        const byKey = new Map(current.map(row => [referenceKey(row.ref), row]));
+        if (
+          restored.outcomes.some(item => item.status !== "applied") ||
+          restored.rows.length !== byKey.size ||
+          restored.rows.some(row => {
+            const existing = byKey.get(referenceKey(row.ref));
+            return !existing || !sameLogicalRow(existing, row);
+          })
+        )
+          throw new EventWindowFallback("受影响记录的重放依据不完整");
+      }
       progress?.({ stage: "applying", completed: 0, total: decoded.length });
       let validateMs = 0;
       const plan = reconcileReplicaEvents(
@@ -5579,6 +5673,9 @@ export class ReplicaStore {
               if (!nextWindow || deferredEvents.size) return;
               if (!window?.sparse && (window || incremental))
                 nextWindow.appendUnit(events, before, this.driver.db);
+              if (this.#replayByRow)
+                for (const event of events)
+                  rememberAccess(nextWindow.tail, data.references?.get(event) ?? event);
               if (this.#lateEventPolicy)
                 nextWindow.tail.remember(events, before, this.#lateEventPolicy);
             }
@@ -5593,7 +5690,19 @@ export class ReplicaStore {
             outcome => outcome.status === "applied" || outcome.reason === "publication-dependency"
           )
         );
-        if (window) throw new EventWindowFallback("尾段存在冲突或依赖等待");
+        if (
+          window &&
+          plan.outcomes.some(
+            outcome =>
+              outcome.status !== "applied" &&
+              !(
+                outcome.status === "waiting" &&
+                outcome.reason === "publication-dependency" &&
+                window.waitingForMembers?.has(outcome.event)
+              )
+          )
+        )
+          throw new EventWindowFallback("尾段存在冲突或依赖等待");
       }
       const result = planner.result(plan.rows);
       const merged = Date.now();
@@ -6178,6 +6287,7 @@ export class ReplicaStore {
       this.configuration.actor,
       this.profile.hash,
       this.protocolEpoch,
+      ...this.replayReceiptVersion(),
     ]);
     const evidence: ReplicaImageEvidence =
       operation === "save"

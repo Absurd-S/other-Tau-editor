@@ -13,6 +13,7 @@ import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import { reserveDesktopRollup } from "../../main/modules/database-replication/rollup-process";
 import { desktopIncrementalPlanner } from "../../main/modules/database-replication/incremental-plan";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { walkVisitsReplicationPolicy } from "@tau/db-schema/schema/main/50_learning.replication";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import type { EventWindowLimits } from "@tau/database-replication/event-window";
 
@@ -961,6 +962,146 @@ it("尾段重算保留协同文字、仅删除更新、计数集合与记录内�
   expect(warm.replayDiagnostics.mode).toBe("window");
   expect(warm.driver.db.prepare("SELECT body FROM notes").pluck().get()).toBe("远端本机");
   equal(warm, cold);
+});
+
+// 只比较旧事件重放后的终值，可能漏掉切点前的删除，把迟到的屏蔽写到新建记录上。
+it.each([true, false])("迟到的访问修改不能越过删除重建，重建=%s", async recreated => {
+  const { lateEventPolicy, replayByRow } = mainReplicaStoreOptions({}, {});
+  async function open(actor: string, checkpoint?: ReplicaCheckpoint, full = false) {
+    const store = await peer(checkpoint, ":memory:", actor, {
+      initialize(db) {
+        db.exec(`CREATE TABLE walk_visits(kind TEXT NOT NULL,entity_id INTEGER NOT NULL,last_seen_time INTEGER NOT NULL,
+        seen_count INTEGER NOT NULL DEFAULT 0,muted INTEGER NOT NULL DEFAULT 0,create_time INTEGER NOT NULL,
+        update_time INTEGER NOT NULL,PRIMARY KEY(kind,entity_id))`);
+        for (const table of [
+          "cards",
+          "articles",
+          "project_item",
+          "diary_segments",
+          "pdf_annotations",
+          "ebook_annotations",
+        ])
+          db.exec(
+            `CREATE TABLE ${table}(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL)`
+          );
+        if (!checkpoint) {
+          db.exec("INSERT INTO articles VALUES(1,'original')");
+          if (recreated) db.exec("INSERT INTO walk_visits VALUES('article',1,1,1,0,1,1)");
+        }
+      },
+      codecs: standardReplicaCodecs,
+      policies: { ...policies, walk_visits: walkVisitsReplicationPolicy },
+      storeOptions: {
+        eventWindow: full ? false : { maxTransactions: 4 },
+        lateEventPolicy,
+        replayByRow,
+      },
+    });
+    stores.push(store);
+    return store;
+  }
+  const remote = await open("remote");
+  const base = remote.checkpoint();
+  const source = await open("source", base);
+  const warm = await open("warm", base);
+  const full = await open("full", base, true);
+  const unrelated = () => source.write(db => db.exec("INSERT INTO opaque(wide)VALUES(1)"));
+  if (recreated) {
+    remote.write(db => db.exec("INSERT INTO folders(title)VALUES('other')"));
+    source.write(db => db.exec("DELETE FROM walk_visits"));
+    unrelated();
+    source.write(db => db.exec("INSERT INTO walk_visits VALUES('article',1,3,1,0,3,3)"));
+    remote.write(db => db.exec("UPDATE walk_visits SET muted=1,update_time=2"));
+  } else {
+    source.write(db => db.exec("INSERT INTO walk_visits VALUES('article',1,1,1,0,1,1)"));
+    source.registerPublication({ id: "initial", events: ["source#1"] });
+    await apply(remote, source.frames());
+    remote.write(db =>
+      db.exec("UPDATE walk_visits SET seen_count=seen_count+1,last_seen_time=4,update_time=4")
+    );
+    source.write(db =>
+      db.exec("UPDATE walk_visits SET seen_count=seen_count+1,last_seen_time=2,update_time=2")
+    );
+  }
+  for (let i = 0; i < 8; i++) unrelated();
+  for (const store of [source, remote]) {
+    const actor = store.configuration.actor;
+    const first = store === source && !recreated ? 2 : 1;
+    for (let i = first; i <= Number(store.localSequence()); i++)
+      store.registerPublication({ id: actor + "-" + i, events: [actor + "#" + i] });
+  }
+  for (const store of [warm, full]) {
+    if (recreated) await apply(store, remote.frames().slice(0, 1));
+    await apply(store, source.frames());
+    await apply(store, remote.frames().slice(recreated ? 1 : 0, recreated ? 2 : 1));
+  }
+  equal(warm, full);
+  const row = warm.driver.db.prepare("SELECT muted,seen_count FROM walk_visits").get();
+  expect(row).toEqual({ muted: 0n, seen_count: recreated ? 1n : 3n });
+  if (!recreated) expect(warm.replayDiagnostics.events).toBeLessThan(source.frames().length);
+});
+
+// 离线端将漫步记录和一组修改分两批补回时，曾在缺片和到齐时各重放一次整库。
+it.each([false, true])("迟到组只重算相交的完整发布组，涉及删除时回退，删除=%s", async removed => {
+  const { lateEventPolicy, replayByRow } = mainReplicaStoreOptions({}, {});
+  const open = async (actor: string, checkpoint?: ReplicaCheckpoint, full = false) => {
+    const store = await peer(checkpoint, ":memory:", actor, {
+      initialize(db) {
+        db.exec(`CREATE TABLE walk_daily_decks(date TEXT PRIMARY KEY NOT NULL,items TEXT NOT NULL);
+          CREATE TABLE walk_visits(kind TEXT PRIMARY KEY NOT NULL,seen_count INTEGER NOT NULL);
+          CREATE TABLE plugin_kv(key TEXT PRIMARY KEY NOT NULL,value TEXT NOT NULL)`);
+        if (!checkpoint) db.exec("INSERT INTO plugin_kv VALUES('setting','start')");
+      },
+      policies: {
+        ...policies,
+        walk_daily_decks: { identity: "natural" },
+        walk_visits: { identity: "natural" },
+        plugin_kv: { identity: "natural" },
+      },
+      storeOptions: {
+        eventWindow: full ? false : { maxTransactions: 4 },
+        lateEventPolicy,
+        replayByRow,
+      },
+    });
+    stores.push(store);
+    return store;
+  };
+  const remote = await open("remote");
+  const checkpoint = remote.checkpoint();
+  const source = await open("source", checkpoint);
+  const warm = await open("warm", checkpoint);
+  const full = await open("full", checkpoint, true);
+  remote.write(db => db.exec("INSERT INTO walk_daily_decks VALUES('today','late')"));
+  remote.write(db => db.exec("INSERT INTO walk_visits VALUES('article',1)"));
+  remote.write(db => db.exec("UPDATE plugin_kv SET value='remote'"));
+  remote.registerPublication({ id: "remote-deck", events: ["remote#1", "remote#3"] });
+  source.write(db => db.exec("INSERT INTO walk_daily_decks VALUES('today','local')"));
+  source.write(db => db.exec("UPDATE plugin_kv SET value='local'"));
+  source.registerPublication({ id: "source-deck", events: ["source#1", "source#2"] });
+  if (removed) source.write(db => db.exec("DELETE FROM walk_daily_decks"));
+  for (let i = 0; i < 8; i++)
+    source.write(db => db.prepare("INSERT INTO folders(title) VALUES(?)").run(String(i)));
+  const [first, visit, last] = remote.frames();
+  if (!first || !visit || !last) throw new Error("缺少迟到组或独立漫步记录");
+  for (const store of [warm, full]) {
+    await apply(store, source.frames());
+    await apply(store, [first, visit]);
+  }
+  equal(warm, full);
+  expect(
+    warm
+      .outcomes()
+      .filter(o => o.status === "waiting")
+      .map(o => o.event)
+  ).toEqual(["remote#1"]);
+  expect(warm.replayDiagnostics.events).toBeLessThan(source.frames().length);
+  for (const store of [warm, full]) await apply(store, [last]);
+  equal(warm, full);
+  expect(warm.outcomes().filter(o => o.status === "waiting")).toEqual([]);
+  expect(warm.replayDiagnostics.mode).toBe(removed ? "full" : "window");
+  if (!removed) expect(warm.replayDiagnostics.events).toBeLessThan(source.frames().length);
+  warm.assertOriginalReplay();
 });
 
 // 普通窗口已被独立后台写入挤出，迟到正文仍须以整组前值撤回另一端编辑。

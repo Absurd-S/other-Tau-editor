@@ -4,6 +4,7 @@ import { canonicalJson, compareStamp, referenceKey } from "@tau/db-schema/replic
 import type { LogicalRow, ReplicaEvent, RowReference } from "@tau/db-schema/replication";
 import { createHash } from "./crypto";
 import { packetLengthSql } from "./packet-storage";
+import type { EventAccess } from "./affected-events";
 
 export interface EventWindowLimits {
   readonly maxTransactions?: number;
@@ -18,6 +19,8 @@ interface Entry {
 }
 export interface EventWindowSelection {
   readonly sparse?: boolean;
+  readonly waitingForMembers?: ReadonlySet<string>;
+  readonly previousEvents?: readonly ReplicaEvent[];
   readonly events: readonly ReplicaEvent[];
   readonly beforeClock: bigint;
   readonly previousRows: readonly LogicalRow[];
@@ -112,6 +115,7 @@ export class ReplicaEventWindow {
   empty(beforeClock?: bigint): ReplicaEventWindow {
     const next = new ReplicaEventWindow(this);
     if (beforeClock !== undefined) {
+      next.tail.access = new Map(this.tail.access);
       next.#beforeClock = beforeClock;
       next.#initialized = true;
     }
@@ -232,6 +236,7 @@ export interface TailReader {
   current(ref: RowReference): LogicalRow | undefined;
   baseline(ref: RowReference): LogicalRow | undefined;
   policy: LateEventPolicy;
+  byRow?: (event: ReplicaEvent) => boolean;
 }
 const rowDigest = (row: LogicalRow) =>
   createHash("sha256").update(canonicalJson(row)).digest("hex");
@@ -310,6 +315,7 @@ function restoreUpdate(
 }
 
 export class PublicationTail {
+  access = new Map<string, EventAccess>();
   readonly #entries = new Map<string, TailEntry>();
   #bytes = 0;
   #high = 0n;
@@ -318,6 +324,7 @@ export class PublicationTail {
   snapshot() {
     return {
       entries: this.#entries,
+      access: this.access,
       bytes: this.#bytes,
       high: this.#high,
       fromReceipt: this.#fromReceipt,
@@ -328,6 +335,7 @@ export class PublicationTail {
     snapshot: ReturnType<PublicationTail["snapshot"]>
   ) {
     const copy = new PublicationTail(limits);
+    copy.access = new Map(snapshot.access);
     for (const [key, entry] of snapshot.entries) copy.#entries.set(key, entry);
     copy.#bytes = snapshot.bytes;
     copy.#high = snapshot.high;
@@ -439,6 +447,14 @@ export class PublicationTail {
       this.#bytes -= this.#entries.get(oldest)?.bytes ?? 0;
       this.#entries.delete(oldest);
     }
+  }
+  // 单笔更新可以直接取回应用前值，持久提示仍须按原件重建并核对整行摘要。
+  beforeUpdate(id: string, reader: TailReader, budget: number) {
+    const entry = this.#entries.get(id);
+    if (!entry) return;
+    const update = "origins" in entry ? restoreUpdate(id, entry, reader, budget) : entry;
+    if (update && update.events.length === 1 && update.bytes <= budget)
+      return new Map(update.before);
   }
   select(
     db: Database.Database,

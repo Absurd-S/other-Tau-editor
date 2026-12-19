@@ -1,4 +1,5 @@
 import { bytesHash } from "./objects";
+import { affectedEvents } from "./affected-events";
 import { replicaWork } from "./diagnostics";
 import { boundedSize } from "./event-window";
 import { readPacket } from "./packet-storage";
@@ -490,8 +491,9 @@ function latePublication(
     LEFT JOIN replica_events e ON e.id=sibling.event_id WHERE m.event_id=? LIMIT 129`);
   const invalid = actorClockConflict(db, verifiedPrefix);
   let cut = high + 1n,
-    firstIndependent = high + 1n,
-    missing = 0;
+    firstIndependent = high + 1n;
+  const missing = new Set<string>();
+  let outsidePolicy = false;
   for (const event of pending) {
     const clock = BigInt(event.clock),
       sequence = BigInt(event.sequence);
@@ -500,7 +502,7 @@ function latePublication(
     if (group.length > 128 || group.some(m => m.lamport !== null && !byId.has(m.id)))
       return "late-group";
     if (group.some(m => m.lamport === null)) {
-      missing++;
+      missing.add(event.id);
       continue;
     }
     const rank = group.reduce(
@@ -511,10 +513,16 @@ function latePublication(
       const kind = reader.policy(event);
       if (kind === "independent" && group.length <= 1) {
         if (clock < firstIndependent) firstIndependent = clock;
-      } else if (kind !== "update" && kind !== "edit") return "late-policy";
+      } else if (kind !== "update" && kind !== "edit") outsidePolicy = true;
       if (rank < cut) cut = rank;
     }
   }
-  if (missing) return missing === pending.length ? "waiting" : "late-group";
-  return reader.tail.select(db, pending, cut, firstIndependent, reader);
+  if (missing.size === pending.length) return "waiting";
+  const selection = missing.size
+    ? "late-group"
+    : outsidePolicy
+      ? "late-policy"
+      : reader.tail.select(db, pending, cut, firstIndependent, reader);
+  if (typeof selection !== "string") return selection;
+  return affectedEvents(db, pending, missing, reader) ?? selection;
 }

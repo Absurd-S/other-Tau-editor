@@ -300,6 +300,51 @@ it.each([false, true])("本机延迟封组只接续连续已应用尾段，穿�
   source.assertOriginalReplay();
 });
 
+// 两篇正文先后保存，历史反序补齐。逐组判断曾把同一事务中的另一组当成未知间隔。
+it.each(["独立", "同一行", "未声明"])(
+  "多组本机写入交错时遵守依赖和行级核验范围，%s",
+  async mode => {
+    let ready = false;
+    const source = await peer(undefined, ":memory:", "author", {
+      initialize: db =>
+        db.exec("INSERT INTO notes(id,title,body) VALUES(1,'first',''),(2,'second','')"),
+      storeOptions: {
+        replayByRow: event =>
+          mode !== "未声明" &&
+          event.mutations.every(m => m.kind === "update" && m.row.table === "notes"),
+        publicationPolicy: () => ({
+          scopes: event => [event.sequence === "1" || event.sequence === "4" ? "first" : "second"],
+          ready: () => ready,
+        }),
+      },
+    });
+    owned.push(source);
+    const change = (id: number, value: string) =>
+      source.write(db => db.prepare("UPDATE notes SET body=? WHERE id=?").run(value, id));
+    change(1, "a");
+    // 同一行上的因果依赖必须优先把整组连起来。
+    for (const title of ["b", "bb"])
+      source.write(db =>
+        db.prepare("UPDATE notes SET title=? WHERE id=?").run(title, mode === "同一行" ? 1 : 2)
+      );
+    change(1, "aa");
+    ready = true;
+    expect(source.flushPublications()).toMatchObject({ pending: false, failed: [] });
+    const members = source.publications().map(group => group.events);
+    expect(members).toEqual(
+      mode === "同一行"
+        ? [["author#1", "author#2", "author#3", "author#4"]]
+        : expect.arrayContaining([
+            ["author#1", "author#4"],
+            ["author#2", "author#3"],
+          ])
+    );
+    source.reconcile();
+    expect(source.replayDiagnostics.mode).toBe(mode === "未声明" ? "full" : "append");
+    source.assertOriginalReplay();
+  }
+);
+
 it("一笔跨正文修改先归并所有未发布依赖，全部范围就绪后才封存", async () => {
   const source = await queued();
   source.write(db => db.exec("UPDATE notes SET title='first' WHERE id=7"));

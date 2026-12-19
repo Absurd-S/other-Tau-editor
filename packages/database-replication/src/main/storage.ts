@@ -57,6 +57,7 @@ export function mainReplicaStoreOptions(
   | "deferApply"
   | "readAdmission"
   | "lateEventPolicy"
+  | "replayByRow"
   | "metadataStorage"
   | "verificationScope"
   | "verificationScopeKind"
@@ -80,6 +81,34 @@ export function mainReplicaStoreOptions(
   });
   return {
     metadataStorage: 2,
+    replayByRow(event) {
+      return event.mutations.every(m => {
+        if (m.kind !== "update" && !(m.kind === "create" && m.row.birth === "keyed")) return false;
+        switch (m.row.table) {
+          case "walk_daily_decks":
+          case "walk_visits":
+            return true;
+          case "plugin_kv":
+            return (
+              m.kind === "update" &&
+              Object.keys(m.fields).every(name => name === "update_time" || name === "value")
+            );
+          case "contents":
+          case "cards":
+          case "content_ai_meta":
+            return (
+              m.kind === "update" && Object.keys(m.fields).every(name => name === "update_time")
+            );
+          case "content_document_states":
+            return m.kind === "update" && Object.keys(m.fields).every(name => name === "state");
+          case "content_history_versions":
+          case "content_history_resources":
+            return m.kind === "create";
+          default:
+            return false;
+        }
+      });
+    },
     lateEventPolicy(event) {
       const mutations = event.mutations;
       if (mutations.every(m => m.row.table === "knowledge_ai_insights")) return "independent";
