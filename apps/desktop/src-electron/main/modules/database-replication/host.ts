@@ -108,6 +108,7 @@ import {
   desktopBackgroundPlan,
   desktopBackgroundVerification,
   desktopReconcileScheduler,
+  desktopImageCheckpoints,
 } from "./background-plan";
 import { reserveDesktopRollup } from "./rollup-process";
 import { desktopRollupPageKey, desktopRollupProofs } from "./registration-storage";
@@ -144,6 +145,7 @@ export interface DesktopReplicaRegistration {
   readonly rejoin?: (store: ReplicaStore, check: () => void) => Promise<void>;
 }
 interface Session {
+  checkpoints?: ReturnType<typeof desktopImageCheckpoints>;
   readonly drainPlanner?: () => Promise<void>;
   readonly planning: AbortController;
   store: ReplicaStore;
@@ -1141,6 +1143,16 @@ export class DesktopReplicaHost {
           reset: true,
           origin: "remote",
         });
+      if (incrementalPlanner) {
+        session.checkpoints = desktopImageCheckpoints(store, opening.planning.signal, () =>
+          Boolean(
+            session.activationError ||
+            session.recovering ||
+            session.sync.status.phase === "syncing" ||
+            this.optimizing.has(key(name))
+          )
+        );
+      }
       this.bindRecovery(name, session);
       if (opening.paused) throw new DOMException("同步已暂停", "AbortError");
       if (session.activationError) {
@@ -1368,7 +1380,10 @@ export class DesktopReplicaHost {
 
   private bindRecovery(name: string, session: Session): void {
     session.stopStatus();
+    let syncing = false;
     session.stopStatus = session.sync.onStatus(status => {
+      if (syncing && status.phase !== "syncing") session.checkpoints?.schedule();
+      syncing = status.phase === "syncing";
       // 广播只含进度和时序，错误明细、历史与资源清单通过绑定连接的查询获取。
       const {
         phase,
@@ -1602,6 +1617,7 @@ export class DesktopReplicaHost {
         session.sync.stop(),
         session.provider.close(),
         session.drainPlanner?.(),
+        session.checkpoints?.drain(),
       ]);
       await session.lifecycle.catch(() => undefined);
       try {

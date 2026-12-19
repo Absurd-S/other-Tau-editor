@@ -404,6 +404,12 @@ export interface ReplicaStoreOptions {
   readonly incrementalPlanner?: ReplicaIncrementalPlanner;
   readonly backgroundVerification?: {
     check(): void;
+    rolledBack?(source: ReplicaStore, previous: string, stamp: string): void;
+    stageCommit?(
+      source: ReplicaStore,
+      previous: string,
+      context: string
+    ): { pages: number; confirm(stamp: string): void } | undefined;
     image(
       source: ReplicaStore,
       scope: string,
@@ -659,7 +665,7 @@ export class ReplicaStore {
   readonly #verificationScopeKind: ReplicaStoreOptions["verificationScopeKind"];
   readonly #openedScope: string | undefined;
   readonly #openedZone: number | undefined;
-  #restoredStamp: string | undefined;
+  #verifiedImage?: { stamp: string; context: string };
   #projectionScope: string | undefined;
   #verifiedFactsStamp: string | undefined;
   #factMirror: ReplicaDriver | undefined;
@@ -2394,7 +2400,11 @@ export class ReplicaStore {
     } catch (error) {
       if (!db.inTransaction && stamp && stamp === this.driver.stamp()) {
         this.#verifiedFactsStamp = stamp;
-        if (this.#reconciledStamp === before) this.#reconciledStamp = stamp;
+        if (this.#reconciledStamp === before) {
+          this.#reconciledStamp = stamp;
+          // 批量预演已经回滚，但 SQLite 的 total_changes 不回退。
+          if (error === rollback) this.#backgroundVerification?.rolledBack?.(this, before, stamp);
+        }
         if (this.#ledger?.stamp === before) this.#ledger.stamp = stamp;
         if (this.#peerHorizon?.stamp === before) this.#peerHorizon.stamp = stamp;
         this.#peers?.advanceFacts(before, stamp);
@@ -2515,6 +2525,7 @@ export class ReplicaStore {
     this.#captureReferences = undefined;
     let verifiedStamp: string | undefined;
     let writtenStamp: string | undefined;
+    let confirmImage: ((stamp: string) => void) | undefined;
     let committedChanges: Buffer | undefined;
     let nextHorizon: PeerHorizon | undefined;
     let candidates = this.#privateCandidates;
@@ -2759,8 +2770,10 @@ export class ReplicaStore {
           this.driver.db
             .prepare("UPDATE replica_state SET revision=? WHERE id='main'")
             .run(increment(state.revision));
-        writtenStamp = this.driver.stamp();
         committedChanges = take();
+        if (canSettle && this.#backgroundVerification?.stageCommit)
+          confirmImage = this.stageCommitImage(beforeWrite);
+        writtenStamp = this.driver.stamp();
         if (canSettle) verifiedStamp = writtenStamp;
         if (
           continuous &&
@@ -2850,6 +2863,7 @@ export class ReplicaStore {
         this.diagnostics.changed("plan", "stale", { role: this.#diagnosticRole }, error);
       }
     }
+    if (verifiedStamp) confirmImage?.(verifiedStamp);
     const mirrorMs = lap();
     const durationMs = last - started;
     if (event || installed || durationMs >= 16)
@@ -3579,7 +3593,24 @@ export class ReplicaStore {
   private metadataMutation<T>(body: () => T, kind?: "receipt"): T {
     if (this.#installing) throw new Error("REPLICA_PLAN_STALE: 收件正在安装，保留原输入重试");
     const before = this.driver.stamp();
-    const result = body();
+    const db = this.driver.db;
+    let confirmImage: ((stamp: string) => void) | undefined;
+    let result: T;
+    if (
+      kind === "receipt" &&
+      this.#backgroundVerification?.stageCommit &&
+      !db.inTransaction &&
+      before === this.#verifiedFactsStamp &&
+      before === this.#reconciledStamp
+    ) {
+      result = this.peerStore().commitReceipt(() => {
+        if (this.driver.stamp() !== before)
+          throw new Error("REPLICA_PLAN_STALE: 写入回执前资料库已变化，请重试");
+        const value = body();
+        confirmImage = this.stageCommitImage(before);
+        return value;
+      });
+    } else result = body();
     if (before === this.#verifiedFactsStamp) {
       this.#verifiedFactsStamp = this.driver.stamp();
       if (
@@ -3587,8 +3618,10 @@ export class ReplicaStore {
         (!this.driver.stampChange ||
           this.driver.stampChange(before, this.#verifiedFactsStamp) === "connection-changes")
       ) {
-        if (kind === "receipt" && this.driver.stampChange && before === this.#reconciledStamp)
+        if (kind === "receipt" && this.driver.stampChange && before === this.#reconciledStamp) {
           this.#reconciledStamp = this.#verifiedFactsStamp;
+          confirmImage?.(this.#verifiedFactsStamp);
+        }
         this.#peers?.advanceFacts(before, this.#verifiedFactsStamp);
         if (this.#peerHorizon?.stamp === before) this.#peerHorizon.stamp = this.#verifiedFactsStamp;
         if (this.#ledger?.stamp === before) this.#ledger.stamp = this.#verifiedFactsStamp;
@@ -3926,7 +3959,8 @@ export class ReplicaStore {
     return this.peerStore().known(hashes);
   }
   receivePeer(bytes: Uint8Array): "known" | "invalid" {
-    return this.metadataMutation(() => this.peerStore().receive(bytes));
+    // 设备声明只更新设备记录和计数器，回送水位不能撤销已完成的业务协调。
+    return this.receiptMutation(() => this.peerStore().receive(bytes));
   }
   confirmPeer(digest: string): void {
     this.receiptMutation(() => this.peerStore().confirm(digest));
@@ -6285,7 +6319,7 @@ export class ReplicaStore {
     const context = projectedDay ?? currentScope;
     const stamp = this.driver.stamp();
     if (operation === "save") {
-      if (stamp === this.#restoredStamp && context === this.#openedScope)
+      if (stamp === this.#verifiedImage?.stamp && context === this.#verifiedImage.context)
         return this.skipImage(operation, "receipt-unchanged");
       if (stamp !== this.#verifiedFactsStamp)
         return this.skipImage(
@@ -6348,6 +6382,34 @@ export class ReplicaStore {
       this.skipImage(operation, "receipt-error", error);
     }
   }
+  private stageCommitImage(previous: string) {
+    const started = performance.now();
+    if (
+      this.#publicationReplayRequired ||
+      this.#projections.pending ||
+      this.#verifiedFactsStamp !== previous ||
+      this.#reconciledStamp !== previous ||
+      this.driver.stamp() === previous ||
+      this.#temporaryFactShadows.get(...this.profile.tables.map(table => table.name))
+    )
+      return;
+    const day = this.#verificationScope?.();
+    const zone = new Date().getTimezoneOffset();
+    if (!day || this.#openedZone !== zone || this.projectionDay(zone) !== day) return;
+    const staged = this.#backgroundVerification?.stageCommit?.(this, previous, day);
+    if (!staged) return;
+    const durationMs = performance.now() - started;
+    return (stamp: string) => {
+      staged.confirm(stamp);
+      this.diagnostics.emit("plan", "summary", {
+        step: "receipt-save",
+        reason: "receipt-checkpoint",
+        role: "source",
+        count: staged.pages,
+        durationMs,
+      });
+    };
+  }
   async saveVerifiedImage() {
     if (!this.#backgroundVerification) return;
     try {
@@ -6407,15 +6469,21 @@ export class ReplicaStore {
       if (evidence.admissionReads) this.#admissions.restoreVerifiedImage(evidence.admissionReads);
       if (evidence.tail && this.#lateEventPolicy)
         this.#eventWindow?.tail.restoreReceipt(evidence.tail);
-      // 跨日即使没有写入，也要在正常关库时保存新的业务日期。
-      if (!refreshed) this.#restoredStamp = verified;
       this.#projectionScope = currentScope + ":" + zone;
       if (projected.length) this.notify("local", projected);
     }
+    // 跨日刷新即使没有写入，也要为新的业务日期重新签发。
+    if (!refreshed) this.#verifiedImage = { stamp: verified, context: request.context };
     this.diagnostics.emit("plan", "summary", {
       step: operation === "save" ? "receipt-save" : "receipt-read",
       role: this.#diagnosticRole,
-      reason: operation === "save" ? "receipt-saved" : "receipt-hit",
+      reason:
+        operation === "save"
+          ? "receipt-saved"
+          : evidence.resumedCommits
+            ? "receipt-resumed"
+            : "receipt-hit",
+      count: evidence.resumedCommits,
     });
     return verified;
   }

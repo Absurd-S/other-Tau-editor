@@ -89,6 +89,7 @@ export interface StreamedCapturedRow extends CapturedRow {
   };
 }
 export interface ReplicaImageEvidence {
+  resumedCommits?: number;
   skipReason?:
     | "receipt-miss"
     | "receipt-rejected"

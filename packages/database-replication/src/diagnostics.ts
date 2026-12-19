@@ -581,6 +581,7 @@ const reasons = new Set([
   "receipt-tail-missing",
   "receipt-tail-mismatch",
   "receipt-image-changed",
+  "receipt-checkpoint",
   "receipt-prefix",
   "receipt-resumed",
   "receipt-hit",

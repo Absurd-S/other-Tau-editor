@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { expect, it, vi } from "vitest";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { threadId } from "node:worker_threads";
 import { platform, arch, cpus } from "node:os";
@@ -651,6 +651,7 @@ it("关库与重开的页核验只在隔离线程执行，水位变化拒用旧�
   let day = "2026-12-16";
   const connect = async () => {
     const db = new Database(file);
+    db.pragma("journal_mode=WAL");
     const { policies } = auditMainReplicationCatalog(readReplicationCatalog(db));
     const activation = new AbortController();
     const { signal } = activation;
@@ -681,9 +682,9 @@ it("关库与重开的页核验只在隔离线程执行，水位变化拒用旧�
     return {
       activation,
       store,
-      async close() {
+      async close(save = true) {
         await planner.drain();
-        await store.saveVerifiedImage();
+        if (save) await store.saveVerifiedImage();
         store.close();
       },
     };
@@ -700,6 +701,8 @@ it("关库与重开的页核验只在隔离线程执行，水位变化拒用旧�
     await cold.store.preparePeerHorizon();
     const watermark = cold.store.preparePeerWatermark({ schemaRevision: 1, now: 1 });
     cold.store.confirmPeer(bytesHash(watermark));
+    // 真机补拉时，设备水位回送可能是退出前最后一笔元数据写入。
+    expect(cold.store.receivePeer(watermark)).toBe("known");
     cold.store.confirmTransfer({
       binding: bytesHash(watermark),
       cursor: "confirmed",
@@ -714,6 +717,11 @@ it("关库与重开的页核验只在隔离线程执行，水位变化拒用旧�
   const images = () => events.filter(event => event.step === "fact-receipt");
   expect(audits().length).toBeGreaterThan(0);
   expect(images().some(event => (event.count ?? 0) > 0)).toBe(true);
+  // 异常退出时主回执可能截断。实际映像未变才能从已保存的证明恢复，后面的并发写入仍须拒绝。
+  const receipts = join(directory, "replica-verification");
+  const primary = readdirSync(receipts).find(name => /^[a-f0-9]{64}$/.test(name));
+  if (!primary) throw new Error("首次核验没有产生回执");
+  writeFileSync(join(receipts, primary), "{");
   events.length = 0;
   const warm = await connect();
   try {
@@ -727,10 +735,50 @@ it("关库与重开的页核验只在隔离线程执行，水位变化拒用旧�
     expect(events.at(-1)).toMatchObject({ step: "receipt-save", reason: "receipt-saved" });
     await warm.store.warmIncrementalPlanner();
     warm.store.write(db => ProjectTable.recordOpen(db, 1, 2));
+    // 模拟证明落盘失败。重开必须仍能由上一笔已提交的证明恢复，不能留下这笔业务写入。
+    const offline = join(directory, "offline");
+    renameSync(receipts, offline);
+    try {
+      expect(() => warm.store.write(db => ProjectTable.recordOpen(db, 1, 3))).toThrow(/ENOENT/);
+    } finally {
+      renameSync(offline, receipts);
+    }
     expect(audits()).toEqual([]);
     expect(events.some(event => event.step === "replay" && event.mode === "full")).toBe(false);
   } finally {
-    await warm.close();
+    await warm.close(false);
+  }
+  // 连续保存后未执行关库签发，重开时只能在核对已提交的页差后复用旧证明。
+  const resumed = await connect();
+  try {
+    await resumed.store.prepareOpening(yieldTask);
+    expect(
+      resumed.store.driver.db
+        .prepare("SELECT last_open_item_id FROM project WHERE id=1")
+        .pluck()
+        .get()
+    ).toBe(2n);
+    expect(audits()).toEqual([]);
+    expect(events.some(event => event.reason === "receipt-resumed")).toBe(true);
+    await resumed.store.writeBatch(db =>
+      db.exec("UPDATE project_item SET update_time=123 WHERE id=2")
+    );
+  } finally {
+    await resumed.close(false);
+  }
+  const batch = await connect();
+  try {
+    await batch.store.prepareOpening(yieldTask);
+    expect(
+      batch.store.driver.db.prepare("SELECT update_time FROM project_item WHERE id=2").pluck().get()
+    ).toBe(123n);
+    expect(audits()).toEqual([]);
+    expect(events.some(event => event.step === "replay" && event.mode === "full")).toBe(false);
+    // 已保存的正文仍须经过原有的发布屏障，不能由恢复回执替它发出。
+    expect((await batch.store.flushPublicationsRemote()).pending).toBe(false);
+    await batch.store.reconcileRemote();
+  } finally {
+    await batch.close();
   }
   race = true;
   const changed = await connect();

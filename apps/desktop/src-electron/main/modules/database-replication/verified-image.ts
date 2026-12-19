@@ -1,14 +1,33 @@
 import type Database from "better-sqlite3";
 import type { ReplicaImageEvidence } from "@tau/database-replication/driver";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  type BigIntStats,
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  fsyncSync,
+  ftruncateSync,
+  openSync,
+  statSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import type { App } from "electron";
+import { CommitPages, indexPages, pageIndex, rewindPages } from "./commit-pages";
+
+import { nativeCommand } from "./native-connection";
 
 export type VerificationHost = Pick<App, "getPath">;
 
 // 核验语义或摘要格式与旧回执不兼容时递增。
-const VERIFICATION_VERSION = 3;
+const VERIFICATION_VERSION = 4;
+const PAGED_VERSION = 5;
 const chunkSize = 1024 * 1024;
 
 const eventSchemas = new WeakMap<Database.Database, { schema: string; sql: string }>();
@@ -42,6 +61,152 @@ export function replicaEventSchema(db: Database.Database) {
   return registered?.sql ?? "";
 }
 
+export interface ImageContinuation {
+  commits: CommitPages;
+  valid(): boolean;
+}
+
+interface ImageReceipt {
+  day: string;
+  digest: string;
+  tail?: string;
+  reads?: unknown[];
+  legacy?: boolean;
+  paged?: boolean;
+}
+
+const checkpoints = 3;
+function readReceipt(file: string): ImageReceipt | undefined {
+  try {
+    if (statSync(file).size > chunkSize) return;
+    const raw: unknown = JSON.parse(readFileSync(file, "utf8"));
+    if (!Array.isArray(raw)) return;
+    const paged = raw[0] === PAGED_VERSION;
+    const legacy = !paged && raw[0] !== VERIFICATION_VERSION;
+    const values = legacy ? raw : raw.slice(1);
+    const [day, digest, tail, reads] = values;
+    if (
+      values.length < 2 ||
+      values.length > 4 ||
+      typeof day !== "string" ||
+      !day ||
+      typeof digest !== "string" ||
+      !/^[a-f0-9]{64}$/.test(digest) ||
+      (tail != null && typeof tail !== "string") ||
+      (values.length === 4 &&
+        (!Array.isArray(reads) || Buffer.byteLength(JSON.stringify(reads)) > 256 * 1024))
+    )
+      return;
+    return { day, digest, tail: tail ?? undefined, reads, legacy, paged };
+  } catch {
+    return;
+  }
+}
+
+function replaceFile(folder: string, file: string, bytes: string) {
+  if (Buffer.byteLength(bytes) > chunkSize) throw new Error("REPLICA_RECEIPT_INVALID");
+  const temp = join(folder, randomUUID());
+  try {
+    writeFileSync(temp, bytes, { flag: "wx", mode: 0o600, flush: true });
+    renameSync(temp, file);
+  } finally {
+    rmSync(temp, { force: true });
+  }
+}
+
+// 已刷盘的备用槽可就地更新。仅复用本轮创建且仍由本文件独占的 inode。
+function commitWriter(folder: string, file: string) {
+  const slots = new Map<number, BigIntStats>();
+  return (slot: number, bytes: string) => {
+    const path = file + ".commits-" + slot;
+    const known = slots.get(slot);
+    if (known && existsSync(path)) {
+      const fd = openSync(path, constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const current = fstatSync(fd, { bigint: true });
+        if (
+          current.isFile() &&
+          current.nlink === 1n &&
+          current.dev === known.dev &&
+          current.ino === known.ino
+        ) {
+          writeFileSync(fd, bytes);
+          ftruncateSync(fd, Buffer.byteLength(bytes));
+          fsyncSync(fd);
+          return;
+        }
+      } finally {
+        closeSync(fd);
+      }
+    }
+    slots.delete(slot);
+    replaceFile(folder, path, bytes);
+    if (process.platform === "win32") return;
+    const fd = openSync(folder, "r");
+    try {
+      fsyncSync(fd);
+      slots.set(slot, statSync(path, { bigint: true }));
+    } finally {
+      closeSync(fd);
+    }
+  };
+}
+
+function replaceReceipt(folder: string, file: string, value: ImageReceipt) {
+  const parts: unknown[] = [value.day, value.digest];
+  if (!value.legacy) parts.unshift(value.paged ? PAGED_VERSION : VERIFICATION_VERSION);
+  if (value.tail !== undefined || value.reads) parts.push(value.tail ?? null);
+  if (value.reads) parts.push(value.reads);
+  replaceFile(folder, file, JSON.stringify(parts));
+}
+
+// 桌面端签发时已合并到完整映像。先保存可独立核对的提交证明，再替换日常读取的回执。
+function publishReceipt(folder: string, file: string, next: ImageReceipt) {
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const current = readReceipt(file);
+  if (current?.digest !== next.digest) {
+    if (current && !current.legacy) {
+      for (let index = checkpoints - 1; index > 0; index--) {
+        try {
+          renameSync(`${file}.checkpoint-${index - 1}`, `${file}.checkpoint-${index}`);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      }
+      replaceReceipt(folder, file + ".checkpoint-0", current);
+    }
+    replaceReceipt(folder, file + ".advance", next);
+    replaceReceipt(folder, file, next);
+  }
+}
+
+function seal(image: string, receipt: ImageReceipt) {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        receipt.paged ? PAGED_VERSION : VERIFICATION_VERSION,
+        image,
+        receipt.day,
+        receipt.tail,
+        receipt.reads,
+      ])
+    )
+    .digest("hex");
+}
+
+export function matchesImageFile(
+  db: Database.Database,
+  identity: { device: bigint; inode: bigint }
+) {
+  const info = statSync(db.name, { bigint: true, throwIfNoEntry: false });
+  return (
+    !!info &&
+    info.dev === identity.device &&
+    info.ino === identity.inode &&
+    nativeCommand(db, "sameFile") === true
+  );
+}
+
 // 摘要只留在本机应用目录，不能由外来的资料库自行提供核验依据。
 export function prepareReplicaImage(
   app: VerificationHost,
@@ -56,97 +221,150 @@ export function prepareReplicaImage(
     return undefined;
   };
   if (db.memory || !db.name) return skip("receipt-unavailable");
+  const info = statSync(db.name, { bigint: true, throwIfNoEntry: false });
+  if (!info?.isFile()) return skip("receipt-unavailable");
+  const identity = { device: info.dev, inode: info.ino };
+  if (!matchesImageFile(db, identity)) return skip("receipt-unavailable");
   const schema = temporarySchema(db);
   if (schema !== (eventSchemas.get(db)?.schema ?? "[]")) return skip("receipt-temporary-schema");
   const folder = join(app.getPath("userData"), "replica-verification");
   const file = join(folder, createHash("sha256").update(scope).digest("hex"));
-  let previous: unknown;
-  if (operation === "read") {
-    try {
-      previous = JSON.parse(readFileSync(file, "utf8"));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return skip("receipt-miss");
-      if (error instanceof SyntaxError) return skip("receipt-rejected");
-      throw error;
-    }
-  }
-  if (
-    operation === "read" &&
-    (!Array.isArray(previous) ||
-      ![2, 3, 4].includes(previous.length) ||
-      (previous.length > 2 && typeof previous[2] !== "string" && previous[2] !== null) ||
-      (previous.length === 4 && !Array.isArray(previous[3])) ||
-      typeof previous[0] !== "string" ||
-      !previous[0] ||
-      typeof previous[1] !== "string")
-  )
-    return skip("receipt-rejected");
-  // 用回执原日期核对摘要，日期本身损坏也不能跳过刷新。
-  const savedDay: string = Array.isArray(previous) ? previous[0] : context;
-  const tail: string | undefined = Array.isArray(previous)
-    ? (previous[2] ?? undefined)
-    : evidence?.tail;
-  const reads: unknown = Array.isArray(previous) ? previous[3] : evidence?.admissionReads;
-  const includeReads =
-    Array.isArray(reads) && Buffer.byteLength(JSON.stringify(reads)) <= 256 * 1024;
-  if (Array.isArray(previous) && previous.length === 4 && !includeReads)
-    return skip("receipt-rejected");
+  const previous = operation === "read" ? readReceipt(file) : undefined;
+  const backups = [
+    ".advance",
+    ...Array.from({ length: checkpoints }, (_, i) => ".checkpoint-" + i),
+  ];
+  if (operation === "read" && !previous && !backups.some(suffix => existsSync(file + suffix)))
+    return skip(existsSync(file) ? "receipt-rejected" : "receipt-miss");
   const pages = Number(db.pragma("main.page_count", { simple: true }));
   const pageSize = Number(db.pragma("main.page_size", { simple: true }));
   if (pages * pageSize < chunkSize) return skip("receipt-small-database");
-  let header = JSON.stringify([
-    VERIFICATION_VERSION,
-    scope,
-    savedDay,
-    new Date().getTimezoneOffset(),
-    schema,
-  ]);
-  if (tail !== undefined) header += JSON.stringify(["publication-tail", tail]);
-  if (includeReads) header += JSON.stringify(["admission-reads", reads]);
-
+  // 映像只读一遍。业务日期和各代的读取提示绑定在外层摘要，旧回执沿用原来的字节顺序。
+  const zone = new Date().getTimezoneOffset();
+  let header = JSON.stringify([VERIFICATION_VERSION, scope, zone, schema, pages, pageSize]);
+  const legacy = previous?.legacy && !existsSync(file + ".advance");
+  if (legacy) {
+    header = JSON.stringify([3, scope, previous.day, zone, schema]);
+    if (previous.tail !== undefined) header += JSON.stringify(["publication-tail", previous.tail]);
+    if (previous.reads) header += JSON.stringify(["admission-reads", previous.reads]);
+  }
+  const hashes = pageIndex(pages);
+  const root = (index: Uint8Array) =>
+    createHash("sha256")
+      .update(JSON.stringify([PAGED_VERSION, scope, zone, schema, pageSize]))
+      .update(index)
+      .digest("hex");
+  let anchor: string | undefined;
+  function save(value: ImageReceipt, digest: string) {
+    const next: ImageReceipt = { ...value, legacy: false, paged: !!hashes };
+    next.digest = seal(hashes ? root(hashes) : digest, next);
+    publishReceipt(folder, file, next);
+    anchor = next.digest;
+  }
   return {
+    identity,
     header,
     pages,
     pageSize,
+    hashes,
+    track(): ImageContinuation | undefined {
+      if (
+        !hashes ||
+        !anchor ||
+        !matchesImageFile(db, identity) ||
+        !db
+          .prepare("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='schema_meta'")
+          .get()
+      )
+        return;
+      const commits = new CommitPages(db, pageSize, hashes, anchor, commitWriter(folder, file));
+      return {
+        commits,
+        valid: () => temporarySchema(db) === schema && new Date().getTimezoneOffset() === zone,
+      };
+    },
     finish(digest: string): boolean | "day-changed" {
+      if (!matchesImageFile(db, identity)) {
+        skip("receipt-unavailable");
+        return false;
+      }
       if (temporarySchema(db) !== schema) {
         skip("receipt-temporary-schema");
         return false;
       }
-      if (Array.isArray(previous)) {
-        if (previous[1] !== digest) return false;
-        if (evidence) {
-          evidence.tail = tail;
-          evidence.previousDay = savedDay;
-          evidence.admissionReads = reads;
+      if (operation === "read") {
+        const current = hashes && root(hashes);
+        const matches = (candidate: ImageReceipt) => {
+          if (candidate.legacy) return legacy && candidate.digest === digest;
+          const image = candidate.paged ? current : digest;
+          return !!image && candidate.digest === seal(image, candidate);
+        };
+        let accepted = previous && matches(previous) ? previous : undefined;
+        if (!accepted && !legacy) {
+          const candidates = previous ? [previous] : [];
+          for (const suffix of backups) {
+            const candidate = readReceipt(file + suffix);
+            if (!candidate || candidate.legacy) continue;
+            if (matches(candidate)) {
+              accepted = candidate;
+              break;
+            }
+            candidates.push(candidate);
+          }
+          if (!accepted && hashes) {
+            const restored = rewindPages(db, file, hashes);
+            if (restored) {
+              const base = candidates.find(
+                c =>
+                  c.paged &&
+                  c.digest === restored.base &&
+                  c.digest === seal(root(restored.previous), c)
+              );
+              if (base) {
+                // 上一代的引用索引和迟到事件提示可能已失效，只接续核验结果与派生日期。
+                accepted = { day: base.day, digest: "" };
+                if (evidence) evidence.resumedCommits = restored.commits;
+              }
+            }
+          }
         }
-        return savedDay === context ? true : "day-changed";
+        if (!accepted) return false;
+        if (evidence) {
+          evidence.tail = accepted.tail;
+          evidence.previousDay = accepted.day;
+          evidence.admissionReads = accepted.reads;
+        }
+        try {
+          if (hashes && !accepted.paged) save(accepted, digest);
+          else {
+            if (accepted !== previous) replaceReceipt(folder, file, accepted);
+            anchor = accepted.digest;
+          }
+        } catch {
+          // 回执只用于加速，不能改变已核实的开库结果。
+        }
+        return accepted.day === context ? true : "day-changed";
       }
-      mkdirSync(folder, { recursive: true, mode: 0o700 });
-      const temp = join(folder, randomUUID());
-      try {
-        writeFileSync(
-          temp,
-          JSON.stringify(
-            includeReads
-              ? [context, digest, tail ?? null, reads]
-              : tail === undefined
-                ? [context, digest]
-                : [context, digest, tail]
-          ),
-          { flag: "wx", mode: 0o600 }
-        );
-        renameSync(temp, file);
-      } finally {
-        rmSync(temp, { force: true });
-      }
+      const reads = evidence?.admissionReads;
+      save(
+        {
+          day: context,
+          digest: "",
+          tail: evidence?.tail,
+          reads:
+            Array.isArray(reads) && Buffer.byteLength(JSON.stringify(reads)) <= 256 * 1024
+              ? reads
+              : undefined,
+        },
+        digest
+      );
       return true;
     },
   };
 }
 
 export function replicaImageDigest(
-  input: { header: string; pages: number; pageSize: number },
+  input: { header: string; pages: number; pageSize: number; hashes?: Uint8Array },
   readPages: (buffer: Buffer, firstPage: number) => void
 ) {
   const { header, pages, pageSize } = input;
@@ -157,6 +375,7 @@ export function replicaImageDigest(
     const chunk = buffer.subarray(0, Math.min(batch, pages - first + 1) * pageSize);
     readPages(chunk, first);
     hash.update(chunk);
+    if (input.hashes) indexPages(input.hashes, chunk, first, pageSize);
   }
   return hash.digest("hex");
 }

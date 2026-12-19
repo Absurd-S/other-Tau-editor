@@ -29,6 +29,7 @@ import {
 import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
 import { throttleReplicaProgress } from "@tau/database-replication/progress";
 import { desktopReplicaCodecs } from "../modules/database-replication/codecs";
+import { matchesImageFile } from "../modules/database-replication/verified-image";
 import { readReplicaImageDigest, ReplicaDriver } from "../modules/database-replication/driver";
 import { desktopMainReplicaStoreOptions } from "../modules/database-replication/main-storage";
 import type {
@@ -103,9 +104,11 @@ async function run() {
       return;
     }
     if (job.kind === "image") {
+      if (!matchesImageFile(db, job)) throw new Error("REPLICA_PLAN_STALE");
       const digest = readReplicaImageDigest(db, job.image, check);
       if (job.read && db.prepare("PRAGMA foreign_key_check").get())
         throw new Error("冷开复制快照未通过外键核验");
+      if (!matchesImageFile(db, job)) throw new Error("REPLICA_PLAN_STALE");
       send({ digest });
       return;
     }

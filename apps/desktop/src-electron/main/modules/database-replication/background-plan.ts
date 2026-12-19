@@ -6,8 +6,13 @@ import type {
 import type { TablePolicy } from "@tau/db-schema/replication";
 import Database from "better-sqlite3";
 import { rm, stat } from "node:fs/promises";
-import { prepareReplicaImage, replicaEventSchema, type VerificationHost } from "./verified-image";
-import { ReplicaDriver, appendReplicaEvents } from "./driver";
+import {
+  prepareReplicaImage,
+  replicaEventSchema,
+  type ImageContinuation,
+  type VerificationHost,
+} from "./verified-image";
+import { ReplicaDriver, appendReplicaEvents, pendingReplicaPages } from "./driver";
 import { backupDesktopRollup } from "./rollup-snapshot";
 import { runActivationWorker } from "./activation-worker";
 
@@ -26,6 +31,59 @@ export class PlanningMirror extends ReplicaDriver {
       void this.release().catch(() => undefined);
     }
   }
+}
+
+const renewImage = new WeakMap<ReplicaStore, () => void>();
+
+// 合并连续写入。传输和空间维护期间不启动读库，关库先等已开始的核验结束。
+export function desktopImageCheckpoints(
+  store: ReplicaStore,
+  signal: AbortSignal,
+  busy: () => boolean
+) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let saving: Promise<void> | undefined;
+  let urgent = false;
+  function schedule() {
+    if (signal.aborted || (urgent && timer)) return;
+    clearTimeout(timer);
+    timer = setTimeout(
+      () => {
+        timer = undefined;
+        if (signal.aborted) return;
+        if (busy() || saving) {
+          urgent = false;
+          return schedule();
+        }
+        urgent = false;
+        saving = store.saveVerifiedImage().finally(() => {
+          saving = undefined;
+        });
+      },
+      urgent ? 0 : 2500
+    );
+    timer.unref?.();
+  }
+  const release = store.onCommitted(schedule);
+  // 纯元数据提交不广播业务变化，也要在页差预算耗尽前唤醒一次签发。
+  renewImage.set(store, () => {
+    if (urgent) return;
+    clearTimeout(timer);
+    timer = undefined;
+    urgent = true;
+    schedule();
+  });
+  signal.addEventListener(
+    "abort",
+    () => {
+      clearTimeout(timer);
+      renewImage.delete(store);
+      release();
+    },
+    { once: true }
+  );
+  schedule();
+  return { schedule, drain: () => saving };
 }
 
 /** 离线或暂停时合并本机唤醒，规划碰撞后即使没有新写入也能重试。 */
@@ -191,21 +249,57 @@ export function desktopBackgroundVerification(
   signal: AbortSignal,
   check = () => signal.throwIfAborted()
 ): NonNullable<ReplicaStoreOptions["backgroundVerification"]> {
+  let tracking:
+    | {
+        source: ReplicaStore;
+        stamp: string;
+        context: string;
+        chain: ImageContinuation;
+      }
+    | undefined;
   return {
     check,
+    rolledBack(source, previous, stamp) {
+      if (tracking?.source === source && tracking.stamp === previous) tracking.stamp = stamp;
+    },
+    stageCommit(source, previous, context) {
+      const prior = tracking;
+      if (
+        !prior ||
+        prior.source !== source ||
+        prior.stamp !== previous ||
+        context !== prior.context ||
+        !prior.chain.valid() ||
+        signal.aborted
+      )
+        return;
+      const staged = prior.chain.commits.stage((target, size) =>
+        pendingReplicaPages(source.driver.db, target, size)
+      );
+      if (!staged) return;
+      return {
+        pages: staged.pages,
+        confirm(stamp) {
+          staged.confirm();
+          if (staged.renew) renewImage.get(source)?.();
+          tracking = { ...prior, stamp };
+        },
+      };
+    },
     async image(source, scope, context, operation, evidence) {
       const db = source.driver.db;
       const plan = prepareReplicaImage(host, db, scope, context, operation, evidence);
       if (!plan) return;
-      const { header, pages, pageSize } = plan;
+      const { header, pages, pageSize, hashes } = plan;
       let result: string | undefined;
       // 关库会先取消规划。签发只在原连接仍有效、原水位未变时进行。
       const active = operation === "read" ? signal : undefined;
       await runActivationWorker(
         {
           kind: "image",
+          ...plan.identity,
           file: db.name,
-          image: { header, pages, pageSize },
+          image: { header, pages, pageSize, hashes },
           read: operation === "read",
         },
         active,
@@ -228,7 +322,19 @@ export function desktopBackgroundVerification(
       active?.throwIfAborted();
       const digest = result;
       if (!digest) throw new Error("REPLICA_PLAN_INVALID: 缺少映像摘要");
-      return () => plan.finish(digest);
+      return () => {
+        const accepted = plan.finish(digest);
+        tracking = undefined;
+        if (accepted === true && !signal.aborted) {
+          try {
+            const chain = plan.track();
+            if (chain) tracking = { source, stamp: source.driver.stamp(), context, chain };
+          } catch {
+            // 主库已通过核对，无法继续记录时沿用空闲签发。
+          }
+        }
+        return accepted;
+      };
     },
     async references(source, targetIndex, beforeInstall) {
       const file = source.driver.db.name;

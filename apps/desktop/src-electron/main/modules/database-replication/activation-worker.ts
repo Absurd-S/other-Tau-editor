@@ -69,6 +69,8 @@ export type ActivationJob =
   | { kind: "diagnostics"; file: string }
   | {
       kind: "image";
+      device: bigint;
+      inode: bigint;
       read: boolean;
       file: string;
       image: Parameters<typeof import("./verified-image").replicaImageDigest>[0];

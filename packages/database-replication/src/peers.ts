@@ -92,6 +92,7 @@ export class ReplicaPeers {
   }
   #page?: { stamp: string; rows: PeerRow[]; invalid: boolean; forks: Set<string> };
   #selection?: PeerSelection;
+  #receipt?: { selection?: PeerSelection };
 
   readSelection() {
     const keys = this.db
@@ -120,8 +121,21 @@ export class ReplicaPeers {
     return this.#selection?.stamp === stamp ? this.#selection : undefined;
   }
 
+  // 水位写入与恢复标记共用外层事务，选择集也只能在这次提交成功后交付。
+  commitReceipt<T>(body: () => T): T {
+    return this.write(selection => {
+      this.#receipt = { selection };
+      try {
+        return body();
+      } finally {
+        this.#receipt = undefined;
+      }
+    });
+  }
+
   // 只缓存摘要键。原件与发布确认仍取自当前连接，嵌套事务不能提前交付可复用结果。
   private write<T>(body: (selection?: PeerSelection) => T): T {
+    if (this.#receipt) return body(this.#receipt.selection);
     const nested = this.db.inTransaction;
     let selection: PeerSelection | undefined;
     const result = this.db
