@@ -466,6 +466,23 @@ export class PlannedReplicaEndpoint {
               bytes: delta,
               sequences,
             });
+          let receipt: ReturnType<ReplicaStore["prepareCommitReceipt"]>;
+          if (verification && length <= 512 * 1024) {
+            try {
+              receipt = store.prepareCommitReceipt(token);
+            } catch (error) {
+              this.#trace.emit(
+                "plan",
+                "summary",
+                { step: "fact-receipt", reason: "receipt-error" },
+                error
+              );
+            }
+          }
+          let deferred = false;
+          let saved:
+            | { context: string; bytes?: number; fullScanBytes?: number; durationMs?: number }
+            | undefined;
           const commitAt = Date.now();
           const submit = async (expected: string) => {
             try {
@@ -482,6 +499,7 @@ export class PlannedReplicaEndpoint {
                 expected,
                 bytes: staged.bytes!.toString("base64"),
                 sequences,
+                ...(receipt && { receipt }),
                 crashBeforeCommit,
               });
               if (!reply || typeof reply !== "object") throw new Error("手机提交回执无效");
@@ -489,6 +507,17 @@ export class PlannedReplicaEndpoint {
               if (Reflect.get(reply, "applied") !== true) throw new Error("手机提交回执无效");
               const installed = Reflect.get(reply, "token");
               if (typeof installed !== "string") throw new Error("手机提交缺少事务内核验水位");
+              const stats = Reflect.get(reply, "receipt");
+              deferred = stats?.status === "deferred";
+              if (receipt && stats?.status === "saved") {
+                const bytes = typeof stats.bytes === "number" ? stats.bytes : undefined;
+                saved = {
+                  context: receipt.context,
+                  bytes,
+                  fullScanBytes: stats.fullScan === true ? bytes : undefined,
+                  durationMs: typeof stats.durationMs === "number" ? stats.durationMs : undefined,
+                };
+              }
               return installed;
             } catch (error) {
               if (preserveInput && String(error).includes("REPLICA_CAPTURE_PENDING:")) return null;
@@ -553,7 +582,15 @@ export class PlannedReplicaEndpoint {
             durationMs: Date.now() - started,
           });
           this.#cache.token = committedToken;
-          store.confirmPageFacts(committedToken, "receive");
+          if (receipt)
+            this.#trace.emit("plan", "summary", {
+              step: "fact-receipt",
+              reason: saved ? "receipt-saved" : deferred ? "receipt-skipped" : "receipt-error",
+              role: "source",
+              bytes: saved?.bytes,
+              durationMs: saved?.durationMs,
+            });
+          store.confirmPageFacts(committedToken, "receive", saved);
           this.#deltaBytes += length;
           if (delta)
             await this.access.committed?.({

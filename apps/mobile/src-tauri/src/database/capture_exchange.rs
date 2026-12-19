@@ -176,7 +176,7 @@ pub(crate) fn commit(
     bytes: &[u8],
     receipts: &[CaptureReceipt],
 ) -> Result<Option<String>, String> {
-    commit_with_witness(db, scope, expected, bytes, receipts, None)
+    commit_with_witness(db, scope, expected, bytes, receipts, None, None)
 }
 pub(crate) fn commit_with_witness(
     db: &Connection,
@@ -185,6 +185,7 @@ pub(crate) fn commit_with_witness(
     bytes: &[u8],
     receipts: &[CaptureReceipt],
     witness: Option<&str>,
+    install: Option<&super::replica_snapshot::receipt::Install<'_>>,
 ) -> Result<Option<String>, String> {
     if bytes.len() > MAX_BYTES || receipts.is_empty() || receipts.len() > 256 {
         return Err("REPLICA_CAPTURE_CAPACITY: 转换提交超过预算".into());
@@ -193,19 +194,15 @@ pub(crate) fn commit_with_witness(
     let mut prepared =
         replica_commit::Changes::Flat(bytes).prepare(|row| capture_row(row, &mut fields))?;
     let proof = fields.preflight(db, &mut prepared)?;
-    prepared.commit(
-        db,
-        expected,
-        &BTreeMap::new(),
-        &[],
-        || fields.prepare(db, &scope.configuration),
-        || {
-            proof.verify(db)?;
-            let originals =
-                super::replica_field_capture::verify(db, scope, receipts, &fields, witness)?;
-            confirm(db, scope, receipts, originals)
-        },
-    )
+    replica_commit::commit_transaction(db, expected, install, || {
+        fields.prepare(db, &scope.configuration)?;
+        let timing = prepared.apply_in_transaction(db, &BTreeMap::new(), &[])?;
+        proof.verify(db)?;
+        let originals =
+            super::replica_field_capture::verify(db, scope, receipts, &fields, witness)?;
+        confirm(db, scope, receipts, originals)?;
+        Ok(timing)
+    })
 }
 
 fn capture_row(
@@ -304,6 +301,7 @@ pub struct InverseRequest {
 }
 #[derive(Deserialize)]
 pub struct CommitRequest {
+    pub receipt: Option<super::replica_snapshot::receipt::CommitReceipt>,
     pub witness: Option<String>,
     pub scope: CaptureScope,
     pub expected: String,
@@ -551,14 +549,51 @@ pub async fn replica_capture_commit(
             return Err("DATABASE_REPLACED: 捕获资料库已切换".into());
         }
         let bytes = STANDARD.decode(payload.bytes).map_err(|e| e.to_string())?;
-        commit_with_witness(
+        let install = payload.receipt.as_ref().and_then(|proof| {
+            let directory = super::replica_snapshot::receipt::directory(&app).ok()?;
+            super::replica_snapshot::receipt::Install::new(
+                proof,
+                &payload.scope,
+                window.label(),
+                &directory,
+                true,
+            )
+        });
+        let result = commit_with_witness(
             &db,
             &payload.scope,
             &payload.expected,
             &bytes,
             &payload.receipts,
             payload.witness.as_deref(),
-        )
+            install.as_ref(),
+        )?;
+        let saved = install
+            .zip(result.as_deref())
+            .and_then(|(proof, token)| proof.finish(&db, token));
+        drop(db);
+        if saved.is_some() {
+            return Ok(result);
+        }
+        if let (Some(receipt), Some(token)) = (payload.receipt, result.as_deref()) {
+            // 提交成功后回执只能作为加速依据。并发写入使它过期时仍返回实际提交水位。
+            let _ = super::replica_snapshot::receipt::directory(&app).and_then(|directory| {
+                receipt.persist_capture(
+                    payload.scope.clone(),
+                    token,
+                    window.label(),
+                    &directory,
+                    || {
+                        let db = super::schema::open_active_replica_database(&app)?;
+                        if db.database_name() != payload.scope.database {
+                            return Err("REPLICA_PAGES_STALE".into());
+                        }
+                        Ok(db)
+                    },
+                )
+            });
+        }
+        Ok(result)
     })
     .await
     .map_err(|_| "REPLICA_CAPTURE_FAILED: 捕获提交任务中断，原批次保留".to_string())?

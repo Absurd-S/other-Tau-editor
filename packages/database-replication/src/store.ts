@@ -299,7 +299,12 @@ interface PageSession {
       context: string,
       prefix?: string
     ): Promise<string | undefined>;
-    accepted(token: string, settled: boolean, context: string): void;
+    atCommit?(
+      driver: ReplicaDriver,
+      context: string,
+      encode: () => string | undefined
+    ): { id: string; context: string; material: string } | undefined;
+    accepted(token: string, settled: boolean, context: string, fullScanBytes?: number): void;
     schedule(
       driver: ReplicaDriver,
       token: string,
@@ -658,6 +663,7 @@ export class ReplicaStore {
   #captureAudit?: Promise<void>;
   #admissionAudit?: Promise<void>;
   #capturedRetained = false;
+  #checkedProjection?: string;
   #captureProjection?: { origin: PageVerification; projection: PageProjection; batches: number };
   #historyFailure?: { stamp: string; error: Error };
   #failedReplay?: { stamp: string; error: ReplicaApplyError };
@@ -4139,6 +4145,10 @@ export class ReplicaStore {
     ]);
   }
   private restorePageProjection(projection: PageProjection | undefined) {
+    // 捕获分支不安装投影，保留上一次零变更的环境供独立分叉复核。
+    if (!this.projectionTables.length)
+      this.#checkedProjection =
+        projection && !projection.changes.length ? projection.context : undefined;
     if (!projection || projection.context !== this.pageProjectionContext()) return;
     this.#projections.complete();
     if (projection.changes.length)
@@ -4241,6 +4251,14 @@ export class ReplicaStore {
       } else {
         this.#projectionScope = undefined;
         this.#eventWindow?.clear();
+        if (
+          !settled &&
+          data.replayRequired === false &&
+          typeof data.checkedProjection === "string"
+        ) {
+          this.restorePageProjection({ context: data.checkedProjection, changes: [], bytes: 0 });
+          this.#cleanMetadataStamp = undefined;
+        }
       }
       if (data.admissions) this.#admissions.restoreVerifiedImage(data.admissionReads);
       if (typeof data.tail === "string" && this.#lateEventPolicy)
@@ -4318,6 +4336,46 @@ export class ReplicaStore {
     if (proof.index.current) this.#admissions.restore(proof.index.current);
     else if (proof.admissions) this.#admissions.restoreVerifiedImage();
   }
+  // 捕获只安装元数据。隔离验证本批影响的派生行，只有零写入才能将投影证明跨进程接续。
+  checkCaptureProjection(
+    projector: ReplicaProjectorFactory | undefined,
+    batches: readonly Uint8Array[]
+  ) {
+    const context = this.#checkedProjection;
+    this.#checkedProjection = undefined;
+    if (
+      !context ||
+      !projector ||
+      !this.driver.pages ||
+      this.#capturedRetained ||
+      this.#publicationReplayRequired ||
+      this.#verifiedFactsStamp !== this.driver.stamp() ||
+      !batches.length ||
+      batches.length > 64 ||
+      batches.reduce((total, batch) => total + batch.length, 0) > 256 * 1024
+    )
+      return;
+    const fork = this.driver.pages.fork();
+    try {
+      const projections = new ReplicaProjections(
+        fork,
+        this.profile,
+        this.#rootPolicies,
+        projector,
+        this.codecs,
+        this.#localScope,
+        true
+      );
+      if (context !== this.pageProjectionContext(undefined, projections)) return;
+      projections.complete();
+      for (const batch of batches) projections.queueCaptured(fork.inspect(batch), batch.length);
+      if (projections.fullRefreshPending) return;
+      if (fork.db.transaction(() => projections.apply([]).length === 0)())
+        this.#checkedProjection = context;
+    } finally {
+      fork.close();
+    }
+  }
   // 追加写入可能使原生队列分批确认。只在同一隔离观察内累积投影范围，不延用前一批的安装凭据。
   stageCaptureProjection(expected: string | undefined, batches: readonly Uint8Array[]): void {
     const prior = this.#captureProjection;
@@ -4347,10 +4405,37 @@ export class ReplicaStore {
       },
     };
   }
+  // 只生成待核对的材料。原生安装成功前不能发布内存证明或确认收到输入。
+  prepareCommitReceipt(token: string, purpose: "capture" | "receive" = "receive") {
+    const receipts = this.#pageSession?.receipts;
+    if (!receipts?.atCommit) return;
+    const candidate = this.pageFacts(token, purpose);
+    if (!candidate) return;
+    return receipts.atCommit(this.driver, this.receiptContext(), candidate.encode);
+  }
+
   /** 只记录未修改的来源或已获原生成功回执的完整水位，绝不为部分捕获签发证明。 */
-  confirmPageFacts(token: string, purpose: "capture" | "receive"): void {
-    const staged = this.#captureProjection;
+  confirmPageFacts(
+    token: string,
+    purpose: "capture" | "receive",
+    saved?: { context: string; fullScanBytes?: number }
+  ): void {
+    const candidate = this.pageFacts(token, purpose);
     this.#captureProjection = undefined;
+    if (!candidate) return;
+    const { session, proof, settled, encode } = candidate;
+    pageVerifications.set(session, proof);
+    if (settled) session.onSettled?.(token);
+    if (session.receipts) {
+      const context = this.receiptContext();
+      if (context === saved?.context)
+        session.receipts.accepted(token, settled, context, saved.fullScanBytes);
+      else session.receipts.schedule(this.driver, token, context, encode, settled);
+    }
+  }
+
+  private pageFacts(token: string, purpose: "capture" | "receive") {
+    const staged = this.#captureProjection;
     const session = this.#pageSession;
     if (
       !session ||
@@ -4422,45 +4507,42 @@ export class ReplicaStore {
       admissions: !!this.#admissions.snapshot(),
       index: this.#admissions.share(),
     };
-    pageVerifications.set(session, proof);
-    if (settled) session.onSettled?.(token);
-    if (session.receipts) {
-      session.receipts.schedule(
-        this.driver,
-        token,
-        this.receiptContext(),
-        () => {
-          const excluded: string[] = [];
-          let length = 0;
-          for (const id of proof.excluded.keys()) {
-            length += id.length + 3;
-            if (length > 512 * 1024) return;
-            excluded.push(id);
-          }
-          // 仅完成事实核验时省略 revision，使旧读取方也不会把它当成已协调的水位。
-          const body = {
-            ...(settled
-              ? { revision: String(proof.revision), projection: context }
-              : { factRevision: String(proof.revision), replayRequired: proof.replayRequired }),
-            admissions: proof.admissions,
-            excluded,
-          };
-          const tail = settled ? proof.window?.tail.receipt() : undefined;
-          const admissionReads = this.#admissions.coverage(proof.index.current);
-          if (admissionReads) {
-            const withReads = JSON.stringify({ ...body, tail, admissionReads });
-            if (encodeUtf8(withReads).length <= 512 * 1024) return withReads;
-          }
-          if (tail) {
-            const extended = JSON.stringify({ ...body, tail });
-            if (encodeUtf8(extended).length <= 512 * 1024) return extended;
-          }
-          const material = JSON.stringify(body);
-          return encodeUtf8(material).length <= 512 * 1024 ? material : undefined;
-        },
-        settled
-      );
-    }
+    const checkedProjection =
+      purpose === "capture" && !proof.replayRequired ? this.#checkedProjection : undefined;
+    const encode = () => {
+      const excluded: string[] = [];
+      let length = 0;
+      for (const id of proof.excluded.keys()) {
+        length += id.length + 3;
+        if (length > 512 * 1024) return;
+        excluded.push(id);
+      }
+      // 仅完成事实核验时省略 revision，使旧读取方也不会把它当成已协调的水位。
+      const body = {
+        ...(settled
+          ? { revision: String(proof.revision), projection: context }
+          : {
+              factRevision: String(proof.revision),
+              replayRequired: proof.replayRequired,
+              checkedProjection,
+            }),
+        admissions: proof.admissions,
+        excluded,
+      };
+      const tail = settled ? proof.window?.tail.receipt() : undefined;
+      const admissionReads = this.#admissions.coverage(proof.index.current);
+      if (admissionReads) {
+        const withReads = JSON.stringify({ ...body, tail, admissionReads });
+        if (encodeUtf8(withReads).length <= 512 * 1024) return withReads;
+      }
+      if (tail) {
+        const extended = JSON.stringify({ ...body, tail });
+        if (encodeUtf8(extended).length <= 512 * 1024) return extended;
+      }
+      const material = JSON.stringify(body);
+      return encodeUtf8(material).length <= 512 * 1024 ? material : undefined;
+    };
+    return { session, proof, settled, encode };
   }
   async preparePageFacts(progress?: ReplicaStoreOptions["onBootstrapProgress"]): Promise<void> {
     const session = this.#pageSession;

@@ -68,6 +68,7 @@ export interface CapturedSourceAccess {
   commit(input: {
     expected: string;
     bytes: Uint8Array;
+    receipt?: ReturnType<ReplicaStore["prepareCommitReceipt"]>;
     receipts: readonly CapturedSourceReceipt[];
     witness?: string;
   }): Promise<string | null>;
@@ -825,11 +826,26 @@ export class CapturedSourcePlanner {
         bytes && !observed.nextPage && receipts.length === batches.length && proof
           ? { expected: proof.expected, bytes, batches: raw, sequences: proof.sequences }
           : undefined;
-      if (!prepared && driver.pages)
+      // 绑定本轮已核验的队首，未转换尾段仍由原生保留，不能带着旧候选跨轮签发。
+      let receipt: ReturnType<ReplicaStore["prepareCommitReceipt"]>;
+      if (!prepared && driver.pages) {
         store.stageCaptureProjection(
           observed.continuation?.expected,
           bytes && !observed.nextPage && observed.sequences ? raw : []
         );
+        const eligible = bytes && !observed.nextPage && observed.verifiedInverse;
+        try {
+          store.checkCaptureProjection(this.options.storeOptions?.projector, eligible ? raw : []);
+          if (eligible) receipt = store.prepareCommitReceipt(observed.stamp, "capture");
+        } catch (error) {
+          this.#trace.changed(
+            "capture",
+            "unconfirmed",
+            { step: "fact-receipt", reason: "receipt-error" },
+            error
+          );
+        }
+      }
       const verification = continuationMaterial && store.verifyCommitMaterial(continuationMaterial);
       const commitAt = Date.now();
       const commit = () =>
@@ -843,6 +859,7 @@ export class CapturedSourcePlanner {
           : this.access.commit({
               expected: observed.stamp,
               bytes: delta.bytes,
+              ...(receipt && { receipt }),
               receipts,
               witness: observed.witness,
             });

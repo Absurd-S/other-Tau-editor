@@ -219,6 +219,10 @@ fn drafts_corruption_scope_and_old_replica_logs_never_confirm_unproven_history()
 
 #[test]
 fn native_pages_follow_durable_history_gaps_without_webview_and_leave_idle_reads_unchanged() {
+    // 与页租约测试共享进程级读取注册表，其他用例的活跃读者会让本轮误判为需要让行。
+    let _registry = crate::database::replica_snapshot::SNAPSHOT_TEST_LOCK
+        .lock()
+        .unwrap();
     let mut f = Fixture::new();
     f.append("first", b"first delta");
     f.receipt();

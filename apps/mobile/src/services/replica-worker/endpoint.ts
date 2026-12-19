@@ -505,6 +505,17 @@ async function createWorkerClient(
         const incoming = data.args.payload;
         if (!incoming || typeof incoming !== "object")
           throw new Error("REPLICA_REQUEST_INVALID: 原生请求无效");
+        if (data.command === "replica_endpoint") {
+          const request = Reflect.get(incoming, "request");
+          const receipt = request && typeof request === "object" && Reflect.get(request, "receipt");
+          if (
+            receipt &&
+            (mode !== "open" ||
+              typeof receipt !== "object" ||
+              !snapshotScopes.has(Reflect.get(receipt, "id")))
+          )
+            throw new Error("REPLICA_REQUEST_INVALID: 提交回执不属于当前线程");
+        }
         if (
           (data.command === "replica_bootstrap_observe" ||
             data.command === "replica_bootstrap_commit") &&

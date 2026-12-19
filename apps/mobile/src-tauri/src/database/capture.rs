@@ -573,7 +573,7 @@ impl CapturedTransaction<'_> {
             }
             Ok(confirmation)
         })();
-        let confirmation = match prepared {
+        let mut confirmation = match prepared {
             Ok(confirmation) => confirmation,
             Err(error) => {
                 let failed = Err(error);
@@ -592,7 +592,11 @@ impl CapturedTransaction<'_> {
         if let Some(diagnostic) = diagnostic.as_mut() {
             diagnostic.start_commit();
         }
+        let guard = confirmation
+            .as_mut()
+            .and_then(|value| value.prepare_commit(&transaction));
         let committed = transaction.commit();
+        drop(guard);
         if let Some(diagnostic) = diagnostic.as_mut() {
             diagnostic.finish(&committed);
         }

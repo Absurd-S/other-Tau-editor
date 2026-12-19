@@ -1,5 +1,5 @@
 //! Native snapshot/CAS boundary. Planning runs outside the writer transaction.
-use super::replica_native;
+use super::{replica_native, replica_snapshot::receipt::Install};
 use rusqlite::{ffi, params, session::Session, Connection};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -351,9 +351,10 @@ pub(crate) fn allocator_counters(
     Ok(counters)
 }
 
-fn commit_transaction(
+pub(crate) fn commit_transaction(
     connection: &Connection,
     expected: &str,
+    receipt: Option<&Install<'_>>,
     apply: impl FnOnce() -> Result<(Duration, Duration), String>,
 ) -> Result<Option<String>, String> {
     let started = Instant::now();
@@ -366,16 +367,30 @@ fn commit_transaction(
             return Ok(None);
         }
         let prior = super::replica_snapshot::receipt::FirstCommit::pin(connection, expected);
+        let spills = receipt.and_then(|_| super::replica_snapshot::receipt::wal::begin(connection));
         let timings = apply()?;
-        Ok(Some((token(connection)?, timings, prior)))
+        let evidence = match receipt {
+            Some(install)
+                if spills.is_some()
+                    && spills == super::replica_snapshot::receipt::wal::spills(connection) =>
+            {
+                install
+                    .stage(connection, expected)?
+                    .filter(|_| spills == super::replica_snapshot::receipt::wal::spills(connection))
+            }
+            _ => None,
+        };
+        Ok(Some((token(connection)?, timings, prior, evidence)))
     })();
     match result {
-        Ok(Some((committed_token, (apply, verify), prior))) => {
+        Ok(Some((committed_token, (apply, verify), prior, evidence))) => {
+            let guard = evidence.and_then(|value| value.install(connection));
             let committing = Instant::now();
             if let Err(error) = connection.execute_batch("COMMIT") {
                 let _ = connection.execute_batch("ROLLBACK");
                 return Err(error.to_string());
             }
+            drop(guard);
             if let Some(prior) = prior {
                 let _ = prior.committed(connection, &committed_token);
             }
@@ -512,7 +527,7 @@ impl PreparedChanges<'_, '_> {
         before_apply: impl FnOnce() -> Result<(), String>,
         before_commit: impl FnOnce() -> Result<(), String>,
     ) -> Result<Option<String>, String> {
-        commit_transaction(connection, expected, || {
+        commit_transaction(connection, expected, None, || {
             before_apply()?;
             let timing = self.apply_in_transaction(connection, sequences, observed_tables)?;
             before_commit()?;

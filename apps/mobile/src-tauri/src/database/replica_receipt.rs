@@ -11,10 +11,17 @@ use std::{
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
 
+#[path = "replica_receipt_install.rs"]
+mod install;
+pub(crate) use install::Install;
+#[path = "replica_receipt_history.rs"]
+mod history;
 #[path = "replica_receipt_tail.rs"]
 pub(crate) mod tail;
 #[path = "replica_receipt_pages.rs"]
 mod verified;
+#[path = "replica_commit_wal.rs"]
+pub(crate) mod wal;
 pub(crate) use verified::FirstCommit;
 
 const INVALID: &str = "REPLICA_RECEIPT_INVALID";
@@ -24,6 +31,107 @@ const LIMIT: usize = 512 * 1024;
 const VERIFICATION_VERSION: u32 = 3;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommitReceipt {
+    id: String,
+    context: String,
+    material: String,
+}
+
+impl CommitReceipt {
+    fn revision(&self, capture_commit: bool) -> Result<String, String> {
+        if self.material.len() > LIMIT {
+            return Err(INVALID.into());
+        }
+        let proof: Value = serde_json::from_str(&self.material).map_err(|_| INVALID)?;
+        let revision = match (&proof["revision"], &proof["factRevision"]) {
+            (Value::String(revision), Value::Null) if proof.get("replayRequired").is_none() => {
+                revision
+            }
+            (Value::Null, Value::String(revision)) if proof["replayRequired"].is_boolean() => {
+                revision
+            }
+            _ => return Err(INVALID.into()),
+        };
+        if !proof["admissions"].is_boolean() || !proof["excluded"].is_array() {
+            return Err(INVALID.into());
+        }
+        if capture_commit && !proof["factRevision"].is_string() {
+            return Err(INVALID.into());
+        }
+        Ok(revision.clone())
+    }
+
+    // 提交已成功。回执损坏、并发写入或磁盘故障只能使缓存失效，不能反转提交结果。
+    pub(crate) fn persist<D: Deref<Target = MainConnection>>(
+        self,
+        scope: CaptureScope,
+        expected: &str,
+        owner: &str,
+        directory: &Path,
+        acquire: impl Fn() -> Result<D, String>,
+    ) -> Result<Value, String> {
+        self.persist_verified(scope, expected, owner, directory, acquire, false)
+    }
+
+    pub(crate) fn persist_capture<D: Deref<Target = MainConnection>>(
+        self,
+        scope: CaptureScope,
+        expected: &str,
+        owner: &str,
+        directory: &Path,
+        acquire: impl Fn() -> Result<D, String>,
+    ) -> Result<Value, String> {
+        self.persist_verified(scope, expected, owner, directory, acquire, true)
+    }
+
+    fn persist_verified<D: Deref<Target = MainConnection>>(
+        self,
+        scope: CaptureScope,
+        expected: &str,
+        owner: &str,
+        directory: &Path,
+        acquire: impl Fn() -> Result<D, String>,
+        capture_commit: bool,
+    ) -> Result<Value, String> {
+        let revision = self.revision(capture_commit)?;
+        run_once(
+            Request {
+                scope,
+                id: self.id,
+                expected: expected.into(),
+                context: self.context,
+                save: Some(self.material),
+                partial: false,
+                blocked: false,
+            },
+            owner,
+            directory,
+            || {
+                let db = acquire()?;
+                let current: i64 = db
+                    .query_row(
+                        "SELECT revision FROM replica_state WHERE id='main'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| STALE)?;
+                if current.to_string() != revision {
+                    return Err(STALE.into());
+                }
+                Ok(db)
+            },
+            if capture_commit {
+                ReceiptMode::CaptureCommit
+            } else {
+                ReceiptMode::ReceiveCommit
+            },
+            None,
+        )
+    }
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub(super) scope: CaptureScope,
@@ -37,12 +145,19 @@ pub struct Request {
     pub(super) blocked: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt {
     context: String,
     digest: String,
     material: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapturePrefix {
+    capture_through: i64,
+    proof: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -172,6 +287,15 @@ fn save(path: &Path, receipt: &Receipt) -> Result<(), String> {
     result
 }
 
+fn prepare_file(path: &Path, receipt: &Receipt) -> Result<(), String> {
+    save(path, receipt)?;
+    #[cfg(unix)]
+    fs::File::open(path.parent().ok_or(INVALID)?)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| INVALID)?;
+    Ok(())
+}
+
 // 路径相同不能证明两个连接仍然指向同一文件。
 fn verify_file(db: &rusqlite::Connection) -> Result<(), String> {
     use rusqlite::ffi;
@@ -196,6 +320,98 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
     directory: &Path,
     acquire: impl Fn() -> Result<D, String>,
 ) -> Result<Value, String> {
+    if request.save.is_some() || request.partial || request.blocked {
+        return run_once(
+            request,
+            owner,
+            directory,
+            acquire,
+            ReceiptMode::Background,
+            None,
+        );
+    }
+    let anchor = directory.join(receipt_key(&request.scope)?);
+    let pending = install::candidate(&**acquire()?, &anchor);
+    if let Some(pending) = pending {
+        let restored = run_once(
+            request.clone(),
+            owner,
+            directory,
+            &acquire,
+            ReceiptMode::Background,
+            Some(pending),
+        )?;
+        if restored["status"] == "hit" {
+            return Ok(restored);
+        }
+    }
+    let original = run_once(
+        request.clone(),
+        owner,
+        directory,
+        &acquire,
+        ReceiptMode::Background,
+        None,
+    )?;
+    if original["status"] != "miss" {
+        return Ok(original);
+    }
+    let key = receipt_key(&request.scope)?;
+    let context = receipt_context("tau-page-receipt", &key, &request.context)?;
+    for (receipt, steps) in history::candidates(&directory.join(&key), &context) {
+        let mut result = run_once(
+            request.clone(),
+            owner,
+            directory,
+            &acquire,
+            ReceiptMode::Background,
+            Some(receipt),
+        )?;
+        if result["status"] == "hit" {
+            result["checkpointSteps"] = json!(steps);
+            return Ok(result);
+        }
+    }
+    Ok(original)
+}
+
+fn root(receipt: &Receipt, size: usize, count: u32) -> digest::Context {
+    let mut hash = digest::Context::new(&SHA256);
+    hash.update(receipt.context.as_bytes());
+    hash.update(&(receipt.material.len() as u64).to_le_bytes());
+    hash.update(receipt.material.as_bytes());
+    hash.update(&(size as u32).to_le_bytes());
+    hash.update(&count.to_le_bytes());
+    hash
+}
+
+fn receipt_context(domain: &str, key: &str, context: &str) -> Result<String, String> {
+    Ok(hex(digest::digest(
+        &SHA256,
+        &serde_json::to_vec(&(domain, VERIFICATION_VERSION, key, context)).map_err(|_| INVALID)?,
+    )))
+}
+
+enum ReceiptMode {
+    Background,
+    ReceiveCommit,
+    CaptureCommit,
+}
+
+// 小提交只同步完成有界的取证。缺少大库页索引时由宿主合并到已有的空闲补签队列。
+fn inline_scan_allowed(size: usize, count: u32) -> bool {
+    size.saturating_mul(count as usize) <= 4 * 1024 * 1024
+}
+
+fn run_once<D: Deref<Target = MainConnection>>(
+    request: Request,
+    owner: &str,
+    directory: &Path,
+    acquire: impl Fn() -> Result<D, String>,
+    mode: ReceiptMode,
+    recovered: Option<Receipt>,
+) -> Result<Value, String> {
+    let capture_commit = matches!(mode, ReceiptMode::CaptureCommit);
     let saving = request.save.is_some();
     let check = || {
         pages::check_receipt(
@@ -203,9 +419,10 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
             &request.scope,
             &request.id,
             ((!saving && !request.blocked) || request.partial).then_some(request.expected.as_str()),
+            capture_commit,
         )
     };
-    let capture = check()?;
+    let capture = check()? || capture_commit;
     clean_interrupted_writes(directory);
     if request.context.is_empty() || request.context.len() > 4096 {
         return Err(INVALID.into());
@@ -241,11 +458,8 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
     } else {
         "tau-page-receipt"
     };
-    let context = hex(digest::digest(
-        &SHA256,
-        &serde_json::to_vec(&(domain, VERIFICATION_VERSION, key, &request.context))
-            .map_err(|_| INVALID)?,
-    ));
+    let context = receipt_context(domain, &key, &request.context)?;
+    let displaced = recovered.as_ref().map(|_| load(path));
     let mut receipt = match request.save {
         Some(material) if material.len() <= LIMIT => Receipt {
             context,
@@ -253,7 +467,7 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
             material,
         },
         Some(_) => return Err(INVALID.into()),
-        None => match load(path) {
+        None => match recovered.or_else(|| load(path)) {
             Some(receipt) if receipt.context == context => receipt,
             Some(_) => {
                 return Ok(json!({"status":"miss","bytes":0,"reason":"receipt-context-changed"}))
@@ -323,6 +537,36 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
     let mut prefix = None;
     let mut through = 0;
     let mut rewind_queue = capture;
+    if capture_commit || (capture && !request.partial && !saving) {
+        let last: i64 = tx
+            .query_row(
+                "SELECT coalesce(max(id),0) FROM replica_capture_batches",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|_| INVALID)?;
+        if capture_commit {
+            // 只确认已经转换的队首。剩余原件随当前映像核验，重开后仍须逐笔校验和逆放。
+            if last > 0 {
+                receipt.material = serde_json::to_string(&CapturePrefix {
+                    capture_through: last,
+                    proof: receipt.material,
+                })
+                .map_err(|_| INVALID)?;
+                if receipt.material.len() > LIMIT {
+                    return Err(INVALID.into());
+                }
+            }
+            rewind_queue = false;
+        } else if let Ok(saved) = serde_json::from_str::<CapturePrefix>(&receipt.material) {
+            if saved.capture_through <= 0 || saved.capture_through > last {
+                return Ok(json!({"status":"miss","bytes":0,"reason":"receipt-tail-missing"}));
+            }
+            through = saved.capture_through;
+            prefix = Some(saved.proof);
+            rewind_queue = last > through;
+        }
+    }
     if request.partial {
         let last: i64 = tx
             .query_row(
@@ -379,18 +623,19 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
     } else {
         None
     };
+    if !matches!(mode, ReceiptMode::Background)
+        && extended.is_none()
+        && !inline_scan_allowed(size, count)
+    {
+        return Ok(json!({"status":"deferred","bytes":0}));
+    }
     if let Some(current) = &mut cache {
         if extended.is_none() {
             std::sync::Arc::make_mut(&mut current.hashes).reserve_exact(count as usize);
         }
     }
     drop(tx);
-    let mut hash = digest::Context::new(&SHA256);
-    hash.update(receipt.context.as_bytes());
-    hash.update(&(receipt.material.len() as u64).to_le_bytes());
-    hash.update(receipt.material.as_bytes());
-    hash.update(&(size as u32).to_le_bytes());
-    hash.update(&rewind.as_ref().map_or(count, |r| r.count).to_le_bytes());
+    let mut hash = root(&receipt, size, rewind.as_ref().map_or(count, |r| r.count));
     let mut first = 1;
     if extended.is_some() {
         let current = cache.as_ref().ok_or(INVALID)?;
@@ -445,18 +690,19 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
     }
     let digest = hex(hash.finish());
     check()?;
-    let current = {
-        let db = acquire()?;
-        verify_file(&reader)?;
-        verify_file(&db)?;
-        replica_commit::token(&db)?
-    };
-    if current != stamp {
+    // 旧的异步签发不能在新提交签发之后再覆盖同一个回执。
+    let active = acquire()?;
+    verify_file(&reader)?;
+    verify_file(&active)?;
+    if replica_commit::token(&active)? != stamp {
         return Err(STALE.into());
     }
     let bytes = extended.unwrap_or(u64::from(count) * size as u64);
     if saving {
         receipt.digest = digest;
+        if !request.partial && !request.blocked {
+            let _ = history::advance(path, &receipt);
+        }
         save(path, &receipt)?;
         if let Some(current) = cache {
             current.publish(Some((&request.id, &stamp)));
@@ -469,6 +715,12 @@ pub(crate) fn run<D: Deref<Target = MainConnection>>(
         }
         Ok(json!({"status":"saved","bytes":bytes,"fullScan":extended.is_none(),"rootPages":count}))
     } else if receipt.digest == digest {
+        // 恢复后继续从同一水位签发，不能覆盖并发写入的更完整回执。
+        if displaced.is_some_and(|old| old == load(path))
+            && !install::promote(&active, path, &receipt)
+        {
+            let _ = save(path, &receipt);
+        }
         if let Some(current) = cache {
             current.publish((!capture).then_some((&request.id, &stamp)));
         }

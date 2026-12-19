@@ -28,8 +28,13 @@ type ReceiptPort = (
   bytes?: number;
   fullScan?: boolean;
   rootPages?: number;
+  checkpointSteps?: number;
 }>;
 const receiptPorts = new WeakMap<object, ReceiptPort>();
+const commitReceipts = new WeakMap<
+  object,
+  (material: string) => { id: string; material: string }
+>();
 export async function mobileHistoryFailure(
   driver: ReplicaDriver,
   token: string,
@@ -174,7 +179,7 @@ function pageReadAhead(
   };
 }
 
-// 同一会话只保留最新的已确认提交，摘要工作不占用规划队列。
+// 同一会话只保留最新的已确认提交，大库无法续算时限制自动签发频率。
 export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
   const report = (reason: string, started: number, reply?: Awaited<ReturnType<ReceiptPort>>) =>
     diagnostics?.emit("plan", "summary", {
@@ -182,7 +187,7 @@ export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
       role: "source",
       reason,
       bytes: reply?.bytes,
-      count: reply?.rootPages,
+      count: reply?.checkpointSteps ?? reply?.rootPages,
       durationMs: Date.now() - started,
     });
   let queuedAt: number | undefined;
@@ -197,6 +202,9 @@ export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
   let writing: Promise<void> | undefined;
   let lastStarted: number | undefined;
   let automaticAfter = 0;
+  const limitFullScans = (bytes = 0) => {
+    if (bytes >= 64 * 1024 * 1024) automaticAfter = Date.now() + 60000;
+  };
   let requested: "idle" | "suspend" | undefined;
   const arm = () => {
     clearTimeout(timer);
@@ -292,10 +300,19 @@ export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
       });
       if (reply?.status === "miss" && reply.reason) report(reply.reason, started, reply);
       if (reply?.status === "hit" && typeof reply.material === "string") {
+        if (reply.checkpointSteps !== undefined) report("receipt-checkpoint", started, reply);
         return reply.material;
       }
     },
-    accepted(token: string, settled: boolean, context: string) {
+    atCommit(driver: ReplicaDriver, context: string, encode: () => string | undefined) {
+      // 大库扫描的退避只约束空闲补签，不能让下一笔提交失去恢复材料。
+      const prepare = commitReceipts.get(driver.pages?.lease ?? driver);
+      if (!prepare) return;
+      const material = encode();
+      if (material) return { context, ...prepare(material) };
+    },
+    accepted(token: string, settled: boolean, context: string, fullScanBytes?: number) {
+      limitFullScans(fullScanBytes);
       saved = { token, settled, context };
     },
     schedule(
@@ -321,8 +338,7 @@ export function createPageReceipts(diagnostics?: ReplicaDiagnostics) {
           if (!material) return report("receipt-skipped", started);
           const reply = await port(token, context, material);
           // 无法续算且实际扫描过大库时降低自动频率，挂起仍可立即签发最后一个水位。
-          if (reply.fullScan && (reply.bytes ?? 0) >= 64 * 1024 * 1024)
-            automaticAfter = Date.now() + 60000;
+          if (reply.fullScan) limitFullScans(reply.bytes);
           if (reply.status === "saved") {
             saved = next;
             report("receipt-saved", started, reply);
@@ -515,6 +531,11 @@ export async function openMobileReplicaFileSnapshot(
       };
       receiptPorts.set(driver, port);
       if (driver.pages?.lease) receiptPorts.set(driver.pages.lease, port);
+      if (purpose === "receive" || purpose === "capture")
+        commitReceipts.set(driver.pages?.lease ?? driver, material => ({
+          id,
+          material: hints?.include(material) ?? material,
+        }));
     }
     return { stamp, driver };
   } catch (error) {

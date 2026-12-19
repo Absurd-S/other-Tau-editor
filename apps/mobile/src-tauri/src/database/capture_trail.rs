@@ -1,4 +1,7 @@
-use super::super::{replica_commit, replica_snapshot::receipt::tail};
+use super::super::{
+    replica_commit,
+    replica_snapshot::receipt::{tail, wal},
+};
 use rusqlite::{functions::FunctionFlags, Connection};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -16,11 +19,14 @@ struct Link {
 }
 #[derive(Clone)]
 pub(super) struct Observation {
+    spills: Option<i32>,
     before: String,
     links: Arc<Links>,
 }
 pub(super) struct Confirmation {
     evidence: Option<tail::Pending>,
+    update: tail::Update,
+    first_write: Option<String>,
     link: Link,
     links: Arc<Links>,
 }
@@ -69,12 +75,21 @@ pub(super) fn observe(db: &Connection) -> Result<Observation, String> {
         registry.push_back((key.to_owned(), Arc::downgrade(&links)));
         links
     };
-    Ok(Observation { before, links })
+    Ok(Observation {
+        before,
+        links,
+        spills: wal::begin(db),
+    })
 }
 impl Observation {
     pub(super) fn prepare(&self, db: &Connection, batch: i64) -> Result<Confirmation, String> {
         Ok(Confirmation {
-            evidence: tail::pin(db, &self.before),
+            evidence: self
+                .spills
+                .filter(|n| wal::spills(db) == Some(*n))
+                .and_then(|_| tail::pin(db, &self.before)),
+            update: Default::default(),
+            first_write: None,
             link: Link {
                 batch: Some(batch),
                 before: self.before.clone(),
@@ -98,6 +113,8 @@ impl Observation {
         }
         Confirmation {
             evidence: None,
+            update: Default::default(),
+            first_write: None,
             link: Link {
                 batch: None,
                 before: self.before,
@@ -109,12 +126,20 @@ impl Observation {
     }
 }
 impl Confirmation {
+    pub(super) fn prepare_commit(&mut self, db: &Connection) -> Option<impl Drop> {
+        let evidence = self.evidence.take()?;
+        self.first_write = evidence.first_write.clone();
+        evidence
+            .stage(db, self.link.batch?, self.update.clone())?
+            .install(db)
+    }
     pub(super) fn committed(self, db: &Connection) {
         if replica_commit::token(db).ok().as_deref() != Some(self.link.after.as_str()) {
             return;
         }
-        if let (Some(evidence), Some(batch)) = (self.evidence, self.link.batch) {
-            let _ = evidence.committed(db, batch, &self.link.after);
+        self.update.confirm(&self.link.before, &self.link.after);
+        if let Some(stamp) = self.first_write {
+            tail::after_commit(db, &stamp);
         }
         if let Ok(mut links) = self.links.lock() {
             if links.len() == MAX_LINKS {

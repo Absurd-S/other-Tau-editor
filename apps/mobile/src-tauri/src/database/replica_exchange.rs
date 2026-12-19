@@ -133,6 +133,7 @@ pub enum ReplicaCommand {
         expected: String,
         bytes: String,
         sequences: BTreeMap<String, String>,
+        receipt: Option<super::replica_snapshot::receipt::CommitReceipt>,
     },
 }
 #[derive(Deserialize)]
@@ -263,11 +264,21 @@ fn query(db: &Connection, sql: &str) -> Result<Value, String> {
     Ok(json!({"rows":result}))
 }
 
+#[cfg(test)]
 pub(crate) fn execute(db: &Connection, input: &ReplicaRequest) -> Result<ReplicaReply, String> {
+    execute_with_receipt(db, input, None)
+}
+
+pub(crate) fn execute_with_receipt(
+    db: &Connection,
+    input: &ReplicaRequest,
+    install: Option<&super::replica_snapshot::receipt::Install<'_>>,
+) -> Result<ReplicaReply, String> {
     if let ReplicaCommand::Commit {
         expected,
         bytes,
         sequences,
+        ..
     } = &input.request
     {
         if bytes.len() > MAX_BYTES.div_ceil(3) * 4 || sequences.len() > 256 {
@@ -297,20 +308,14 @@ pub(crate) fn execute(db: &Connection, input: &ReplicaRequest) -> Result<Replica
         validate_state(db, &input.scope)?;
         let mut observed = allowed.clone();
         observed.extend(METADATA.iter().map(|name| name.to_string()));
-        let committed = prepared.commit(
-            db,
-            expected,
-            &counters,
-            &observed,
-            || {
-                validate_state(db, &input.scope)?;
-                fields.prepare(db, &input.scope.configuration)
-            },
-            || {
-                proof.verify(db)?;
-                validate_state(db, &input.scope)
-            },
-        )?;
+        let committed = replica_commit::commit_transaction(db, expected, install, || {
+            validate_state(db, &input.scope)?;
+            fields.prepare(db, &input.scope.configuration)?;
+            let timing = prepared.apply_in_transaction(db, &counters, &observed)?;
+            proof.verify(db)?;
+            validate_state(db, &input.scope)?;
+            Ok(timing)
+        })?;
         if committed.is_none() {
             tables.clear();
         }
@@ -377,8 +382,41 @@ pub async fn replica_endpoint(
         if db.database_name() != payload.scope.database {
             return Err("DATABASE_REPLACED: 接收资料库已切换".into());
         }
-        let reply = execute(&db, &payload)?;
+        let install = match &payload.request {
+            ReplicaCommand::Commit { receipt: Some(proof), .. } => {
+                super::replica_snapshot::receipt::directory(&app).ok().and_then(|directory| {
+                    super::replica_snapshot::receipt::Install::new(
+                        proof, &payload.scope, window.label(), &directory, false,
+                    )
+                })
+            }
+            _ => None,
+        };
+        let mut reply = execute_with_receipt(&db, &payload, install.as_ref())?;
+        let staged = install
+            .zip(reply.value["token"].as_str())
+            .and_then(|(proof, token)| proof.finish(&db, token));
         drop(db);
+        if let Some(saved) = staged {
+            reply.value["receipt"] = saved;
+        } else if let ReplicaCommand::Commit { receipt: Some(receipt), .. } = payload.request {
+            if let Some(token) = reply.value["token"].as_str() {
+                let started = std::time::Instant::now();
+                let saved = super::replica_snapshot::receipt::directory(&app).and_then(|directory| {
+                    receipt.persist(payload.scope.clone(), token, window.label(), &directory, || {
+                        let current = super::schema::open_active_replica_database(&app)?;
+                        if current.database_name() != payload.scope.database {
+                            return Err("REPLICA_PAGES_STALE".into());
+                        }
+                        Ok(current)
+                    })
+                });
+                if let Ok(mut stats) = saved {
+                    stats["durationMs"] = json!(started.elapsed().as_millis());
+                    reply.value["receipt"] = stats;
+                }
+            }
+        }
         if !reply.tables.is_empty() {
             if app.emit(
                 "database:replica-committed",

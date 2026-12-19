@@ -625,7 +625,6 @@ async function runBenchmark(factMiB?: number) {
             UPDATE chat_session SET message_count=message_count+1 WHERE id='bench';
           `,
           });
-        await port.request({ action: "snapshotEvidenceFlushed" });
         await measure("startup-writes", open);
         await measure("startup-reconcile", reconcile);
         await restart();
@@ -663,7 +662,6 @@ async function runBenchmark(factMiB?: number) {
         await restart();
         if (backgroundLimit) {
           await write();
-          await port.request({ action: "snapshotEvidenceFlushed" });
         }
         await measure("interrupted", open);
         await measure("resume", reconcile);
@@ -756,7 +754,6 @@ async function runBenchmark(factMiB?: number) {
           await page.evaluate(() => window.pageProbe.mobile.flushPageReceipt("suspend"));
           await restart();
           await write();
-          await port.request({ action: "snapshotEvidenceFlushed" });
           await open();
           // 排空成功后网络未启动，直接强杀，重开仍须恢复事实并完成协调。
           await restart();
@@ -792,8 +789,6 @@ async function runBenchmark(factMiB?: number) {
         }
         await write();
         if (receiptTest) {
-          // 只在页差证据已持久化后要求命中。提交和写证据之间崩溃时必须退回全验。
-          await port.request({ action: "snapshotEvidenceFlushed" });
           await restart();
           await measure("reopen-pending", open);
           await measure("pending-reconcile", reconcile);

@@ -1025,10 +1025,6 @@ fn native_capture_ports() {
                     Ok(&db)
                 })
             }
-            "snapshotEvidenceFlushed" => {
-                super::super::replica_snapshot::receipt::tail::flush();
-                Ok(serde_json::Value::Null)
-            }
             "snapshotInventory" => Ok(json!(super::super::replica_snapshot::active_count()?)),
             "snapshotOpen" => {
                 if input["payload"]["scope"]["database"] != "library" {

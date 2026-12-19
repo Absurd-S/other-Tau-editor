@@ -10,7 +10,7 @@ use std::{
 };
 
 type Hash = [u8; 32];
-const MAX_PAGES: u32 = 327680; // 每个映像最多保留 10 MiB 的 SHA-256。
+pub(super) const MAX_PAGES: u32 = 327680; // 每个映像最多保留 10 MiB 的 SHA-256。
 const MAX_WAL: u64 = 16 * 1024 * 1024;
 static PREVIOUS: Mutex<Option<VerifiedPages>> = Mutex::new(None);
 
@@ -58,8 +58,6 @@ impl VerifiedPages {
     pub fn publish(self, verified: Option<(&str, &str)>) {
         if let Some((id, stamp)) = verified {
             pages::bind_verified_base(id, stamp, self.hashes.clone());
-        } else if self.position.is_none() {
-            return;
         }
         if let Ok(mut prior) = PREVIOUS.lock() {
             *prior = Some(self);
@@ -112,6 +110,117 @@ impl VerifiedPages {
         self.hashes = previous.hashes;
         Some(wal_bytes + changed.len() as u64 * self.size as u64)
     }
+}
+
+// 仅用来生成持久候选。下次复用仍由独立读者逐页核实，不能据此向页租约提供原始页面。
+struct CommitIndex {
+    stamp: String,
+    context: String,
+    size: usize,
+    hashes: Vec<Hash>,
+}
+static INSTALL: Mutex<Option<CommitIndex>> = Mutex::new(None);
+pub(super) fn remember_install(stamp: &str, context: &str, size: usize, hashes: Vec<Hash>) {
+    if let Ok(mut slot) = INSTALL.lock() {
+        *slot = Some(CommitIndex {
+            stamp: stamp.into(),
+            context: context.into(),
+            size,
+            hashes,
+        });
+    }
+}
+
+// 只接续这条连接真实提交的批次，不把事务内收集的候选摘要当作已核验的读取凭据。
+pub(super) fn advance_capture(before: &str, after: &str, pages: super::wal::Pages, count: u32) {
+    if count > MAX_PAGES {
+        return;
+    }
+    let Ok(mut slot) = INSTALL.lock() else { return };
+    let mut current = match slot.take().filter(|p| p.stamp == before) {
+        Some(current) => current,
+        None => {
+            let Ok(previous) = PREVIOUS.lock() else {
+                return;
+            };
+            let Some(prior) = previous.as_ref().filter(|p| p.stamp == before) else {
+                return;
+            };
+            CommitIndex {
+                stamp: before.into(),
+                context: prior.context.clone(),
+                size: prior.size,
+                hashes: prior.hashes.as_ref().clone(),
+            }
+        }
+    };
+    let old = current.hashes.len() as u32;
+    if old > count
+        || count - old > super::wal::MAX_FRAMES as u32
+        || (old + 1..=count).any(|page| !pages.contains_key(&page))
+    {
+        return;
+    }
+    current.hashes.resize(count as usize, [0; 32]);
+    for (page, hash) in pages {
+        current.hashes[page as usize - 1] = hash;
+    }
+    current.stamp = after.into();
+    *slot = Some(current);
+}
+
+pub(super) fn before_install(
+    db: &Connection,
+    expected: &str,
+    context: &str,
+) -> Option<(usize, Vec<Hash>, bool)> {
+    if let Some(prior) = INSTALL
+        .lock()
+        .ok()?
+        .as_ref()
+        .filter(|p| p.stamp == expected && p.context == context)
+    {
+        return Some((prior.size, prior.hashes.clone(), false));
+    }
+    if let Some(prior) = PREVIOUS
+        .lock()
+        .ok()?
+        .as_ref()
+        .filter(|p| p.stamp == expected && p.context == context)
+    {
+        return Some((prior.size, prior.hashes.as_ref().clone(), false));
+    }
+    let reader = pages::open_reader(db).ok()?;
+    let frames = frame_count(&reader);
+    let tx = reader.unchecked_transaction().ok()?;
+    let count: u32 = tx
+        .pragma_query_value(None, "page_count", |r| r.get(0))
+        .ok()?;
+    if count == 0 || count > MAX_PAGES {
+        return None;
+    }
+    let size = tx
+        .pragma_query_value(None, "page_size", |r| r.get(0))
+        .ok()?;
+    let mut cache = VerifiedPages::new(&tx, expected, context, size, count)?;
+    if frames
+        .and_then(|frames| cache.extend(&tx, count, frames))
+        .is_some()
+    {
+        return Some((size, cache.hashes.as_ref().clone(), false));
+    }
+    if !super::inline_scan_allowed(size, count) {
+        return None;
+    }
+    let mut hashes = Vec::with_capacity(count as usize);
+    pages::visit_pages(&tx, size, 1, count, |_, page| {
+        let mut hash = [0; 32];
+        hash.copy_from_slice(digest::digest(&SHA256, page).as_ref());
+        hashes.push(hash);
+    })
+    .ok()?;
+    verify_file(&tx).ok()?;
+    Some((size, hashes, true))
 }
 
 // 首笔受管写入前旧读者仍在原版本，提交后旧事务仍固定着 WAL，才能接续空日志的冷开映像。

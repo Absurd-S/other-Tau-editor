@@ -52,6 +52,7 @@ fn install(db: &Connection, scope: &CaptureScope, stamp: &str) -> Result<Replica
                 expected: stamp.into(),
                 bytes: STANDARD.encode(delta()),
                 sequences: BTreeMap::new(),
+                receipt: None,
             },
         },
     )
@@ -175,7 +176,8 @@ fn receive_rejects_unplanned_configured_effects_and_never_admits_capture_or_fore
             request: ReplicaCommand::Commit {
                 expected: replica_commit::token(&db).unwrap(),
                 bytes: STANDARD.encode(bytes),
-                sequences: BTreeMap::new()
+                sequences: BTreeMap::new(),
+                receipt: None,
             }
         }
     )
@@ -199,7 +201,8 @@ fn receive_rejects_unplanned_configured_effects_and_never_admits_capture_or_fore
             request: ReplicaCommand::Commit {
                 expected: replica_commit::token(&db).unwrap(),
                 bytes: STANDARD.encode(bytes),
-                sequences: BTreeMap::new()
+                sequences: BTreeMap::new(),
+                receipt: None,
             }
         }
     )
@@ -233,7 +236,8 @@ fn receive_rejects_unplanned_configured_effects_and_never_admits_capture_or_fore
             request: ReplicaCommand::Commit {
                 expected: replica_commit::token(&db).unwrap(),
                 bytes: STANDARD.encode(bytes),
-                sequences: BTreeMap::new()
+                sequences: BTreeMap::new(),
+                receipt: None,
             }
         }
     )

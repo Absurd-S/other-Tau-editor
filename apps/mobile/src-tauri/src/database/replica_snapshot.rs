@@ -921,6 +921,77 @@ mod tests {
         (db, scope)
     }
     #[test]
+    fn commit_with_no_page_index_defers_large_scan_until_idle() {
+        let _registry = SNAPSHOT_TEST_LOCK.lock().unwrap();
+        crate::init_sqlite_extensions();
+        let root = std::env::temp_dir().join(format!("tau-deferred-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("db");
+        let folder = root.join("receipt");
+        let (source, scope) = scope_fixture();
+        source
+            .execute("INSERT INTO facts VALUES(2,zeroblob(5242880))", [])
+            .unwrap();
+        source
+            .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        let db =
+            crate::database::main_connection::MainConnection::new(Connection::open(&path).unwrap());
+        db.execute_batch("PRAGMA journal_mode=WAL;UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version)").unwrap();
+        let lease = pages::open(
+            &db,
+            &OpenRequest {
+                scope: scope.clone(),
+                purpose: SnapshotPurpose::Receive,
+            },
+            "main",
+        )
+        .unwrap();
+        let material =
+            json!({"factRevision":"0","replayRequired":false,"admissions":false,"excluded":[]})
+                .to_string();
+        let token = lease["stamp"].as_str().unwrap();
+        let make = || {
+            serde_json::from_value::<receipt::CommitReceipt>(json!({
+                "id":lease["id"],"context":"today","material":material
+            }))
+            .unwrap()
+        };
+        let proof = make();
+        let install = receipt::Install::new(&proof, &scope, "main", &folder, false).unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        assert!(install.stage(&tx, token).unwrap().is_none());
+        tx.rollback().unwrap();
+        let result = make()
+            .persist(scope.clone(), token, "main", &folder, || Ok(&db))
+            .unwrap();
+        assert_eq!(result["status"], "deferred");
+        let invoke = |save| {
+            receipt::run(
+                receipt::Request {
+                    scope: scope.clone(),
+                    id: lease["id"].as_str().unwrap().into(),
+                    expected: token.into(),
+                    context: "today".into(),
+                    partial: false,
+                    blocked: false,
+                    save,
+                },
+                "main",
+                &folder,
+                || Ok(&db),
+            )
+            .unwrap()
+        };
+        assert_eq!(invoke(None)["status"], "miss");
+        assert_eq!(invoke(Some(material.clone()))["status"], "saved");
+        assert_eq!(invoke(None)["material"], material);
+        release(&ReleaseRequest { scope, id: None }).unwrap();
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn receipt_binds_wal_scope_and_rejects_concurrent_and_untracked_changes() {
         let _registry = SNAPSHOT_TEST_LOCK.lock().unwrap();
         crate::init_sqlite_extensions();
@@ -964,6 +1035,22 @@ mod tests {
             .is_err()
         );
         assert_eq!(run(request(&opened, "today", true))["status"], "saved");
+        let file = fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_none())
+            .unwrap();
+        fs::remove_file(&file).unwrap();
+        let initial = run(request(&opened, "today", false));
+        assert_eq!(initial["material"], "[]");
+        assert_eq!(initial["checkpointSteps"], 0);
+        // 时区偏移变化后的第一份回执也必须有自己的独立检查点。
+        assert_eq!(run(request(&opened, "new-zone", true))["status"], "saved");
+        fs::remove_file(&file).unwrap();
+        let new_zone = run(request(&opened, "new-zone", false));
+        assert_eq!(new_zone["status"], "hit");
+        assert_eq!(new_zone["checkpointSteps"], 0);
+        assert_eq!(run(request(&opened, "today", true))["status"], "saved");
         let blocked = |lease: &Value, save: bool| receipt::Request {
             blocked: true,
             save: save.then(|| "REPLICA_CONTENT_HISTORY_HASH_MISMATCH".to_owned()),
@@ -996,6 +1083,11 @@ mod tests {
         db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
         assert_eq!(run(request(&opened, "today", false))["status"], "hit");
         assert_eq!(run(request(&opened, "tomorrow", false))["status"], "miss");
+        release(&ReleaseRequest {
+            scope: scope.clone(),
+            id: None,
+        })
+        .unwrap();
         // 首笔是接收安装时没有业务捕获尾段，提交后的摘要必须与重新读取整库相同。
         let receive = open();
         assert_eq!(run(request(&receive, "today", false))["status"], "hit");
@@ -1009,18 +1101,47 @@ mod tests {
         )
         .unwrap()
         .1;
-        let installed = replica_commit::commit(
-            &db,
-            receive["stamp"].as_str().unwrap(),
-            &delta,
-            &Default::default(),
-            || {},
-        )
-        .unwrap()
+        let make_receipt = |revision: &str| -> receipt::CommitReceipt {
+            serde_json::from_value(json!({
+                "id": receive["id"], "context": "today",
+                "material": json!({"factRevision":revision,"replayRequired":false,
+                    "admissions":false,"excluded":[]}).to_string()
+            }))
+            .unwrap()
+        };
+        let candidate = make_receipt("0");
+        let install = receipt::Install::new(&candidate, &scope, "main", &folder, false).unwrap();
+        let command = serde_json::from_value(json!({
+            "scope": scope,
+            "request": {"command": "commit", "expected": receive["stamp"],
+                "bytes": STANDARD.encode(&delta), "sequences": {}}
+        }))
         .unwrap();
-        let mut updated = request(&receive, "today", true);
-        updated.expected = installed;
-        let sealed = run(updated);
+        let reply =
+            super::super::replica_exchange::execute_with_receipt(&db, &command, Some(&install))
+                .unwrap();
+        let installed = reply.value["token"].as_str().unwrap().to_owned();
+        // 模拟提交后、主回执发布前退出。只有重新核对实际映像，才能接纳本笔证明。
+        drop(install);
+        let reopened = open();
+        let interrupted = run(request(&reopened, "today", false));
+        release(&ReleaseRequest {
+            scope: scope.clone(),
+            id: Some(reopened["id"].as_str().unwrap().into()),
+        })
+        .unwrap();
+        assert_eq!(interrupted["status"], "hit");
+        assert_eq!(
+            serde_json::from_str::<Value>(interrupted["material"].as_str().unwrap()).unwrap()
+                ["factRevision"],
+            "0"
+        );
+        let seal = |token: &str, revision: &str| {
+            make_receipt(revision).persist(scope.clone(), token, "main", &folder, || Ok(&db))
+        };
+        assert!(seal(receive["stamp"].as_str().unwrap(), "0").is_err());
+        assert!(seal(&installed, "1").is_err());
+        let sealed = seal(&installed, "0").unwrap();
         assert_eq!(sealed["status"], "saved");
         assert!(sealed["bytes"].as_u64().unwrap() < checked["bytes"].as_u64().unwrap());
         release(&ReleaseRequest {
@@ -1031,7 +1152,11 @@ mod tests {
         db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
         let cold = open();
         let cold_id = cold["id"].as_str().unwrap();
-        assert_eq!(run(request(&cold, "today", false))["status"], "hit");
+        let restored = run(request(&cold, "today", false));
+        assert_eq!(restored["status"], "hit");
+        let material: Value = serde_json::from_str(restored["material"].as_str().unwrap()).unwrap();
+        assert_eq!(material["factRevision"], "0");
+        assert!(material.get("revision").is_none());
         let root_page: u32 = db
             .query_row(
                 "SELECT rootpage FROM sqlite_schema WHERE name='facts'",
@@ -1064,16 +1189,23 @@ mod tests {
         clear.save = Some(String::new());
         assert_eq!(run(clear)["status"], "saved");
         assert_eq!(run(blocked(&next, false))["status"], "miss");
-        let file = fs::read_dir(&folder)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| path.extension().is_none())
-            .unwrap();
         let mut invalid: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         invalid["material"] = json!("[1]");
         fs::write(&file, invalid.to_string()).unwrap();
-        assert_eq!(run(request(&next, "today", false))["status"], "miss");
-        fs::write(file, b"{").unwrap();
+        let recovered = run(request(&next, "today", false));
+        assert_eq!(recovered["status"], "hit");
+        assert_eq!(recovered["material"], "[]");
+        assert_eq!(recovered["checkpointSteps"], 1);
+        fs::write(&file, b"{").unwrap();
+        // 丢失最新检查点后仍须接续到当前映像，不能直接套用上一版的事实水位。
+        fs::remove_file(file.with_extension("checkpoint-2")).unwrap();
+        let earlier = run(request(&next, "today", false));
+        assert_eq!(earlier["material"], "[]");
+        assert_eq!(earlier["checkpointSteps"], 2);
+        assert_eq!(run(request(&next, "tomorrow", false))["status"], "miss");
+        fs::write(file.with_extension("advance-2"), b"{").unwrap();
+        assert_eq!(run(request(&next, "today", false))["material"], "[]");
+        fs::remove_file(&file).unwrap();
         assert_eq!(run(request(&next, "today", false))["status"], "miss");
         #[cfg(unix)]
         {
@@ -1162,6 +1294,27 @@ mod tests {
         let path = reopened;
         let db = MainConnection::new(Connection::open(&path).unwrap());
         receipt::tail::observe_open(&db, &scope.database, || Some(folder.clone()));
+        // 证明目录不可写时，正文和捕获批次都必须停留在上一笔。
+        let blocked = root.join("blocked");
+        fs::rename(&folder, &blocked).unwrap();
+        fs::write(&folder, []).unwrap();
+        let original = || {
+            db.query_row(
+                "SELECT value,(SELECT count(*) FROM replica_capture_batches) FROM facts WHERE id=1",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+        };
+        let previous = original();
+        let write = capture::transaction(&db).unwrap();
+        write
+            .execute("UPDATE facts SET value='rollback' WHERE id=1", [])
+            .unwrap();
+        assert!(write.commit().is_err());
+        assert_eq!(original(), previous);
+        fs::remove_file(&folder).unwrap();
+        fs::rename(blocked, &folder).unwrap();
         for value in ["gg", "", "final"] {
             let write = capture::transaction(&db).unwrap();
             write
@@ -1169,7 +1322,6 @@ mod tests {
                 .unwrap();
             write.commit().unwrap();
         }
-        receipt::tail::flush();
         db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
         drop(db);
         let db = MainConnection::new(Connection::open(&path).unwrap());
@@ -1229,7 +1381,6 @@ mod tests {
             .execute_batch("UPDATE facts SET value='final' WHERE id=1")
             .unwrap();
         write.commit().unwrap();
-        receipt::tail::flush();
         assert_eq!(read()["status"], "miss");
         assert_eq!(
             db.query_row("SELECT count(*) FROM replica_capture_batches", [], |r| r

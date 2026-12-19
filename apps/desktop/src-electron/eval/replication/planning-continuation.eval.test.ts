@@ -92,6 +92,60 @@ it("批量收件丢确认后按原件恢复，合并遇到并发本机修改仍�
   await f.replay();
 });
 
+it("收件和合并分别丢失原生确认时，重开沿用已落库的证明且只应用一次", async () => {
+  const runtime = await WasmReplicaRuntime.create();
+  owned.push(() => runtime.closePlanningFiles());
+  let saved: { token: string; context: string; material: string } | undefined;
+  const f = await fixture(64, undefined, {
+    createDriver: image => pageCandidate(runtime, image),
+    saveAtCommit(token, receipt) {
+      saved = { token, ...receipt };
+    },
+  });
+  const peer = await f.peer("remote");
+  peer.write(db => db.exec("INSERT INTO facts VALUES(1,'received',1)"));
+  const open = () => {
+    let restored = false;
+    const pageSession: NonNullable<ReplicaStoreOptions["pageSession"]> = {
+      scope: () => "recovery",
+      check() {
+        if (!f.native.db.open) throw new Error("native closed");
+      },
+      yieldToHost: () => Promise.resolve(),
+      receipts: {
+        atCommit(_driver, context, encode) {
+          const material = encode();
+          if (material) return { id: "receive", context, material };
+        },
+        async read(_driver, token, context) {
+          return saved?.token === token && saved.context === context ? saved.material : undefined;
+        },
+        accepted() {
+          restored = true;
+        },
+        // 真机在原生提交后被终止，异步保存永远没有执行机会。
+        schedule: () => undefined,
+      },
+    };
+    return { endpoint: f.openEndpoint({ pageSession }), restored: () => restored };
+  };
+  const first = await open().endpoint;
+  await first.reconcile();
+  f.loseAcknowledgement();
+  await expect(first.receiveBatch(peer.frames(), 1)).rejects.toThrow("lost native acknowledgement");
+  expect(f.native.db.prepare("SELECT title FROM facts").all()).toEqual([]);
+  const pending = open();
+  const second = await pending.endpoint;
+  f.loseAcknowledgement();
+  await expect(second.reconcile()).rejects.toThrow("lost native acknowledgement");
+  expect(pending.restored()).toBe(true);
+  const merged = open();
+  await (await merged.endpoint).reconcile();
+  expect(merged.restored()).toBe(true);
+  expect(f.native.db.prepare("SELECT title FROM facts").pluck().all()).toEqual(["received"]);
+  await f.replay();
+});
+
 it("连续本机提交使收件安装耗尽重试时保留原包，写入静默后只安装一次", async () => {
   const runtime = await WasmReplicaRuntime.create();
   owned.push(() => runtime.closePlanningFiles());
@@ -304,6 +358,8 @@ async function fixture(
     yieldToHost?: () => Promise<void>;
     captureProgress?: ReplicaStoreOptions["onBootstrapProgress"];
     receipts?: NonNullable<ReplicaStoreOptions["pageSession"]>["receipts"];
+    saveAtCommit?: (token: string, receipt: { context: string; material: string }) => void;
+    captureOptions?: Pick<ReplicaStoreOptions, "verificationScope" | "projector">;
     checksPendingOnRead?: boolean;
     openSnapshot?: PlannedReplicaAccess["createDriver"];
     policies?: Record<string, TablePolicy>;
@@ -463,6 +519,7 @@ async function fixture(
             .prepare("DELETE FROM replica_capture_batches WHERE id=?")
             .run(BigInt(receipt.id));
       })();
+      if (input.receipt) rules.saveAtCommit?.(native.stamp(), input.receipt);
       return native.stamp();
     },
   };
@@ -476,6 +533,7 @@ async function fixture(
     : undefined;
   const planner = new CapturedSourcePlanner(access, {
     storeOptions: {
+      ...rules.captureOptions,
       pageSession,
       publicationPolicy: rules.publicationPolicy,
       captureGroupEnds: rules.captureGroupEnds,
@@ -564,6 +622,11 @@ async function fixture(
                 .run(BigInt(sequence), table);
             }
           })();
+          if (input.receipt && rules.saveAtCommit)
+            rules.saveAtCommit(
+              native.stamp(),
+              input.receipt as { context: string; material: string }
+            );
           if (lostAcknowledgement) {
             lostAcknowledgement = false;
             throw new Error("lost native acknowledgement");
@@ -954,6 +1017,19 @@ it("冷捕获只补投影时不核验旧事实，同笔混有业务修改仍核�
   });
 });
 
+const chatPolicies = {
+  chat_session: {
+    identity: "natural",
+    columnScopes: { session_file: "projection", message_count: "projection" },
+    columnDefaults: { session_file: sqlValue("") },
+  },
+} satisfies Record<string, TablePolicy>;
+
+const initializeChat = (driver: ReplicaDriver) =>
+  driver.db.exec(
+    "CREATE TABLE chat_session(id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL, session_file TEXT NOT NULL DEFAULT '', message_count INTEGER NOT NULL DEFAULT 0);INSERT INTO chat_session VALUES('test','old','test.jsonl',0)"
+  );
+
 async function chatProjectionFixture(persistent: boolean) {
   const runtime = await WasmReplicaRuntime.create();
   owned.push(() => runtime.closePlanningFiles());
@@ -970,31 +1046,90 @@ async function chatProjectionFixture(persistent: boolean) {
       if (material) saved = { token, context, material };
     },
   };
-  const policies = {
-    chat_session: {
-      identity: "natural",
-      columnScopes: { session_file: "projection", message_count: "projection" },
-      columnDefaults: { session_file: sqlValue("") },
-    },
-  } satisfies Record<string, TablePolicy>;
-  const f = await fixture(
-    64,
-    driver =>
-      driver.db.exec(
-        "CREATE TABLE chat_session(id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL, session_file TEXT NOT NULL DEFAULT '', message_count INTEGER NOT NULL DEFAULT 0);INSERT INTO chat_session VALUES('test','old','test.jsonl',0)"
-      ),
-    {
-      createDriver: image => pageCandidate(runtime, image),
-      policies,
-      checksPendingOnRead: true,
-      receipts: persistent ? receipts : undefined,
-    }
-  );
+  const f = await fixture(64, initializeChat, {
+    createDriver: image => pageCandidate(runtime, image),
+    policies: chatPolicies,
+    checksPendingOnRead: true,
+    receipts: persistent ? receipts : undefined,
+  });
   const session = f.pageSession;
-  const { projector } = mainReplicaStoreOptions(policies, {});
+  const { projector } = mainReplicaStoreOptions(chatPolicies, {});
   if (!session || !projector) throw new Error("缺少分页会话或会话投影");
   return { f, session, projector };
 }
+
+// 原生队首已确认但进程尚未收到结果。派生列需要修复时不能将事实证明冒充为已完成投影。
+it.each([false, true])(
+  "捕获提交后丢失确认，重开保留编辑并按需修复文件名（缺失 %s）",
+  async missing => {
+    const runtime = await WasmReplicaRuntime.create();
+    owned.push(() => runtime.closePlanningFiles());
+    const { projector } = mainReplicaStoreOptions(chatPolicies, {});
+    if (!projector) throw new Error("缺少会话投影");
+    const options = { projector, verificationScope: () => "today" };
+    let initial: string | undefined;
+    let installed: { token: string; context: string; material: string } | undefined;
+    let recoveredAsSettled: boolean | undefined;
+    const receipts: NonNullable<ReplicaStoreOptions["pageSession"]>["receipts"] = {
+      async read(_driver, token, context) {
+        if (installed)
+          return installed.token === token && installed.context === context
+            ? installed.material
+            : undefined;
+        // 这里模拟原生页差已核对的写前映像。
+        return initial;
+      },
+      accepted(token, settled) {
+        if (installed?.token === token) recoveredAsSettled ??= settled;
+      },
+      atCommit(_driver, context, encode) {
+        const material = encode();
+        if (material) return { id: "snapshot", context, material };
+      },
+      schedule(_driver, _token, _context, encode) {
+        if (!installed) initial = encode();
+      },
+    };
+    const f = await fixture(1, initializeChat, {
+      createDriver: image => pageCandidate(runtime, image),
+      policies: chatPolicies,
+      receipts,
+      captureOptions: options,
+      saveAtCommit(token, receipt) {
+        installed = { token, ...receipt };
+      },
+    });
+    if (!f.pageSession) throw new Error("缺少分页会话");
+    const prior = await f.openEndpoint({ ...options, pageSession: { ...f.pageSession } });
+    await prior.reconcile();
+    await prior.close();
+    installed = undefined;
+    f.write("UPDATE chat_session SET title='updated'" + (missing ? ",session_file=''" : ""));
+    await f.planner.convert();
+    if (!installed) throw new Error("捕获提交前未交接已核验的事实");
+    const next = await f.openEndpoint({
+      ...options,
+      pageSession: { ...f.pageSession },
+      projector(db, profile, scope) {
+        const projection = projector(db, profile, scope);
+        return {
+          ...projection,
+          apply(changes, source, tables) {
+            if (!missing && !changes) throw new Error("没有待修复列却重算了全部投影");
+            return projection.apply(changes, source, tables);
+          },
+        };
+      },
+    });
+    await next.reconcile();
+    expect(recoveredAsSettled).toBe(false);
+    expect(f.native.db.prepare("SELECT title,session_file FROM chat_session").get()).toEqual({
+      title: "updated",
+      session_file: "test.jsonl",
+    });
+    expect(await next.frames()).toHaveLength(1);
+  }
+);
 
 function chatTransport() {
   const objects = new Map<string, Uint8Array>();

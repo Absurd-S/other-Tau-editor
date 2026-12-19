@@ -1,18 +1,20 @@
 //! 捕获事务的页差证据。WAL 只提供候选页号，任何漏页都会使原映像摘要不匹配。
-use super::{hex, load, pages, replica_commit, save, verify_file, Receipt};
+use super::{
+    hex, load, pages, prepare_file, verify_file,
+    wal::{Evidence, MAX_FRAMES},
+    Receipt, INVALID,
+};
 use ring::digest::{self, SHA256};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs::File,
-    io::{Read, Seek, SeekFrom},
+    collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{mpsc, Mutex, OnceLock},
+    sync::Mutex,
 };
 
 const SLOTS: usize = 256;
-const MAX_FRAMES: usize = 256;
+
 type Hash = [u8; 32];
 type Changes = BTreeMap<u32, (Option<Hash>, Hash)>;
 static ANCHORS: Mutex<BTreeMap<PathBuf, (PathBuf, i64)>> = Mutex::new(BTreeMap::new());
@@ -70,14 +72,14 @@ pub(crate) fn observe_open(
         return;
     };
     let path = directory.join(key);
-    if path.is_file() || path.with_extension("audit").is_file() {
+    if path.is_file() || path.with_extension("audit").is_file() || super::history::exists(&path) {
         activate(db, &path, revision);
     }
 }
 
 pub(crate) struct Pending {
     anchor: PathBuf,
-    first_write: Option<String>,
+    pub(crate) first_write: Option<String>,
     old: Connection,
     size: usize,
     before: u32,
@@ -88,7 +90,7 @@ fn page_count(db: &Connection) -> Option<u32> {
         .ok()
 }
 
-// 只读事务固定写前版本。仅有界核验阶段可持有读者，文件写队列不持有 WAL。
+// 只读事务固定写前版本。提交帧写出前只读取本笔变动页的前值。
 pub(crate) fn pin(db: &Connection, stamp: &str) -> Option<Pending> {
     let (anchor, revision) = ANCHORS.lock().ok()?.get(Path::new(db.path()?))?.clone();
     // 安装或队列转换已推进物化修订时，继续给旧锚点记页差没有收益。
@@ -129,47 +131,6 @@ pub(crate) fn pin(db: &Connection, stamp: &str) -> Option<Pending> {
     })
 }
 
-fn committed_frames(db: &Connection) -> Option<u32> {
-    // NOOP 只取当前有效帧数，不执行检查点，也不替换 SQLite 的自动检查点回调。
-    let (busy, frames): (i32, u32) = db
-        .query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .ok()?;
-    if busy != 0 || frames == 0 {
-        return None;
-    }
-    Some(frames)
-}
-
-fn changed_pages(db: &Connection, size: usize, after: u32, frames: u32) -> Option<BTreeSet<u32>> {
-    let mut wal = File::open(format!("{}-wal", db.path()?)).ok()?;
-    let mut numbers = BTreeSet::new();
-    for i in (0..frames).rev().take(MAX_FRAMES + 1) {
-        let mut header = [0; 8];
-        wal.seek(SeekFrom::Start(32 + u64::from(i) * (size as u64 + 24)))
-            .ok()?;
-        wal.read_exact(&mut header).ok()?;
-        let count = u32::from_be_bytes(header[4..].try_into().ok()?);
-        if i == frames - 1 {
-            if count != after {
-                return None;
-            }
-        } else if count != 0 {
-            return Some(numbers);
-        }
-        let page = u32::from_be_bytes(header[..4].try_into().ok()?);
-        if page == 0 || page > after {
-            return None;
-        }
-        numbers.insert(page);
-        if i == 0 {
-            return Some(numbers);
-        }
-    }
-    None
-}
-
 fn checksum(anchor: &Path, material: &str) -> Option<String> {
     let mut hash = digest::Context::new(&SHA256);
     hash.update(anchor.file_name()?.to_str()?.as_bytes());
@@ -177,139 +138,85 @@ fn checksum(anchor: &Path, material: &str) -> Option<String> {
     Some(hex(hash.finish()))
 }
 
-// 提交成功后异步写可丢弃的摘要。崩溃、满队列、乱序覆盖或缓存被清理都只造成未命中。
-type Write = Box<dyn FnOnce() + Send>;
-#[cfg(test)]
-pub(crate) fn flush() {
-    for queue in [reader(), writer()] {
-        let (send, receive) = mpsc::channel();
-        queue
-            .unwrap()
-            .send(Box::new(move || send.send(()).unwrap()))
-            .unwrap();
-        receive.recv().unwrap();
-    }
-}
-
-fn queue(name: &str, capacity: usize) -> Option<mpsc::SyncSender<Write>> {
-    let (sender, receiver) = mpsc::sync_channel::<Write>(capacity);
-    std::thread::Builder::new()
-        .name(name.into())
-        .spawn(move || {
-            for run in receiver {
-                run();
-            }
-        })
-        .ok()?;
-    Some(sender)
-}
-
-fn reader() -> Option<&'static mpsc::SyncSender<Write>> {
-    static READER: OnceLock<Option<mpsc::SyncSender<Write>>> = OnceLock::new();
-    READER
-        .get_or_init(|| queue("replica-evidence-reader", 2))
-        .as_ref()
-}
-fn writer() -> Option<&'static mpsc::SyncSender<Write>> {
-    static WRITER: OnceLock<Option<mpsc::SyncSender<Write>>> = OnceLock::new();
-    WRITER
-        .get_or_init(|| queue("replica-page-evidence", 16))
-        .as_ref()
-}
 impl Pending {
-    pub(crate) fn committed(self, db: &Connection, batch: i64, expected: &str) -> Option<()> {
-        let current = pages::open_reader(db).ok()?;
-        current
-            .execute_batch("PRAGMA busy_timeout=0;BEGIN;SELECT 1 FROM sqlite_schema LIMIT 1")
-            .ok()?;
-        let after = page_count(&current)?;
+    pub(crate) fn stage(self, db: &Connection, batch: i64, update: Update) -> Option<Evidence> {
+        let (transaction,payload,oldest):(String,String,i64)=db.query_row(
+            "SELECT transaction_id,payload_hash,(SELECT min(id) FROM replica_capture_batches) FROM replica_capture_batches WHERE id=?",
+            [batch],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+        ).ok()?;
+        // 未转换的批次仍持有自己的槽位。回滚不能破坏上一次已提交的证明。
+        if batch.checked_sub(oldest)? >= SLOTS as i64 {
+            return None;
+        }
+        let after = page_count(db)?;
         if after < self.before || after - self.before > MAX_FRAMES as u32 {
             return None;
         }
-        let frames = committed_frames(db)?;
-        verify_file(&self.old).ok()?;
-        verify_file(&current).ok()?;
         verify_file(db).ok()?;
-        if replica_commit::token(db).ok()? != expected {
-            return None;
-        }
-        if let Some(stamp) = &self.first_write {
-            super::verified::after_first_write(&current, stamp);
-        }
-        // 先固定首尾读版本及提交边界。后续写入可以追加帧，不能改变本次取证的末帧。
-        reader()?
-            .try_send(Box::new(move || {
-                let _ = self.collect(current, batch, after, frames);
-            }))
-            .ok()
-    }
-
-    fn collect(self, current: Connection, batch: i64, after: u32, frames: u32) -> Option<()> {
-        let changed = changed_pages(&current, self.size, after, frames)?;
-        if changed.len() * self.size > 1024 * 1024 {
-            return None;
-        }
-        let (transaction, payload) = current
-            .query_row(
-                "SELECT transaction_id,payload_hash FROM replica_capture_batches WHERE id=?",
-                [batch],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .ok()?;
-        // 前后页只保留摘要，写文件前必须释放两个快照。
-        let mut changes = Changes::new();
-        pages::visit_numbers(
-            &current,
-            self.size,
-            changed.iter().copied(),
-            |number, bytes| {
-                let mut hash = [0; 32];
-                hash.copy_from_slice(digest::digest(&SHA256, bytes).as_ref());
-                changes.insert(number, (None, hash));
-            },
-        )
-        .ok()?;
-        pages::visit_numbers(
-            &self.old,
-            self.size,
-            changed.into_iter().take_while(|n| *n <= self.before),
-            |number, bytes| {
-                let mut hash = [0; 32];
-                hash.copy_from_slice(digest::digest(&SHA256, bytes).as_ref());
-                if let Some(change) = changes.get_mut(&number) {
-                    change.0 = Some(hash);
-                }
-            },
-        )
-        .ok()?;
-        verify_file(&self.old).ok()?;
-        verify_file(&current).ok()?;
-        drop(current);
-        drop(self.old);
-        writer()?
-            .try_send(Box::new(move || {
-                let Ok(material) = serde_json::to_string(&Delta {
-                    batch,
-                    transaction,
-                    payload,
-                    before: self.before,
-                    after,
-                    changes,
-                }) else {
-                    return;
-                };
-                let Some(digest) = checksum(&self.anchor, &material) else {
-                    return;
-                };
-                let path = slot(&self.anchor, batch);
-                let receipt = Receipt {
+        Some(Evidence::new(self.size, move |pages, count| {
+            if count != after || (self.before + 1..=after).any(|n| !pages.contains_key(&n)) {
+                return Ok(());
+            }
+            let mut changes: Changes = pages
+                .iter()
+                .map(|(&page, &hash)| (page, (None, hash)))
+                .collect();
+            pages::visit_numbers(
+                &self.old,
+                self.size,
+                pages.keys().copied().take_while(|n| *n <= self.before),
+                |number, bytes| {
+                    let mut hash = [0; 32];
+                    hash.copy_from_slice(digest::digest(&SHA256, bytes).as_ref());
+                    if let Some(change) = changes.get_mut(&number) {
+                        change.0 = Some(hash);
+                    }
+                },
+            )?;
+            verify_file(&self.old)?;
+            let material = serde_json::to_string(&Delta {
+                batch,
+                transaction,
+                payload,
+                before: self.before,
+                after,
+                changes,
+            })
+            .map_err(|_| INVALID)?;
+            let digest = checksum(&self.anchor, &material).ok_or(INVALID)?;
+            prepare_file(
+                &slot(&self.anchor, batch),
+                &Receipt {
                     context: "capture-v1".into(),
                     material,
                     digest,
-                };
-                let _ = save(&path, &receipt);
-            }))
-            .ok()
+                },
+            )?;
+            *update.0.borrow_mut() = Some((pages, count));
+            Ok(())
+        }))
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Update(std::rc::Rc<std::cell::RefCell<Option<(super::wal::Pages, u32)>>>);
+impl Update {
+    pub(crate) fn confirm(self, before: &str, after: &str) {
+        if let Some((pages, count)) = self.0.take() {
+            super::verified::advance_capture(before, after, pages, count);
+        }
+    }
+}
+
+pub(crate) fn after_commit(db: &Connection, stamp: &str) {
+    if let Ok(reader) = pages::open_reader(db) {
+        if reader
+            .execute_batch("BEGIN;SELECT 1 FROM sqlite_schema LIMIT 1")
+            .is_ok()
+            && verify_file(&reader).is_ok()
+        {
+            super::verified::after_first_write(&reader, stamp);
+        }
     }
 }
 

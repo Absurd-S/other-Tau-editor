@@ -316,9 +316,10 @@ pub(super) fn check_receipt(
     scope: &CaptureScope,
     id: &str,
     initial: Option<&str>,
+    capture_commit: bool,
 ) -> Result<bool, String> {
     let lease = lookup(id)?.ok_or(STALE)?;
-    if initial.is_none() && !lease.receive {
+    if initial.is_none() && !lease.receive && !capture_commit {
         return Err(INVALID.into());
     }
     if lease.owner != owner
