@@ -308,13 +308,17 @@ it("iOS 快切时只接受本次收尾到期通知，未确认编辑由下一次
   const listeners = new Map<string, Channel<unknown>>();
   const drains: { owner: string; drain: string }[] = [];
   let completed: unknown;
+  const outcomes = new Map<string, unknown>();
   mockIPC((command, args) => {
     if (args && "handler" in args && args.handler instanceof Channel)
       listeners.set(String(args.event), args.handler);
     if (command.endsWith("|configure") && args && "drain" in args && typeof args.drain === "string")
       drains.push({ owner: String(args.owner), drain: args.drain });
     if (command.endsWith("|claim")) return Date.now() + 25_000;
-    if (command.endsWith("|finish") && args && "outcome" in args) completed = args.outcome;
+    if (command.endsWith("|finish") && args && "outcome" in args) {
+      outcomes.set(String(args.id), args.outcome);
+      completed = args.outcome;
+    }
   });
   const remote = new Map<string, Uint8Array>();
   let waiting = false;
@@ -414,6 +418,8 @@ it("iOS 快切时只接受本次收尾到期通知，未确认编辑由下一次
     expect(uploaded()).toBe(false);
     needsPreparation = true;
     listeners.get("run")?.onmessage({ owner: previous.owner, id: "refresh", upload: false });
+    listeners.get("run")?.onmessage({ owner: previous.owner, id: "overlap", upload: true });
+    await vi.waitFor(() => expect(outcomes.get("overlap")).toBe("busy"));
     await vi.waitFor(() => expect(completed).toBe("done"));
     expect(uploaded()).toBe(true);
     expect(prepared && [...remote.keys()].some(name => name.endsWith(prepared))).toBe(true);

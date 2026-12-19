@@ -92,7 +92,13 @@ export function bindMobileReplicaWork(host: MobileReplicaHost) {
     configure();
   };
   const run = async (event: Wake) => {
-    if (closed || frozen || event.owner !== owner || active) return;
+    if (closed || frozen || event.owner !== owner || active?.id === event.id) return;
+    if (active) {
+      // 上轮原生任务已撤销时，前端仍可能在排空旧请求。新任务必须明确交还系统。
+      const deadline = await invoke<number>(`plugin:${plugin}|claim`, { id: event.id });
+      if (deadline > 0) await invoke(`plugin:${plugin}|finish`, { id: event.id, outcome: "busy" });
+      return;
+    }
     const controller = new AbortController();
     active = { id: event.id, controller };
     let outcome: ReplicaWorkOutcome = "stale";

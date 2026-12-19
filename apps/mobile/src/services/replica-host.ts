@@ -976,14 +976,22 @@ export class MobileReplicaHost {
     // 系统检查可能早于实时收尾结束。共用串行收发和原截止时间，避免重开资料库。
     const drain = this.background;
     if (drain && !drain.system && this.canPrepareInBackground && this.session) {
-      const current = () =>
-        available() && this.background === drain && Date.now() < Math.min(until, drain.until);
+      const deadline = Math.min(until, drain.until);
+      const current = () => available() && this.background === drain && Date.now() < deadline;
+      const interrupted = (): ReplicaWorkOutcome =>
+        upload &&
+        available() &&
+        Date.now() >= deadline &&
+        (!this.background || this.background === drain) &&
+        this.systemUploadPending
+          ? "retry"
+          : "stale";
       try {
         const done = await this.session.sync.runBackgroundCheck();
-        if (!current()) return "stale";
+        if (!current()) return interrupted();
         return done && !this.systemUploadPending ? "done" : "retry";
       } catch (error) {
-        if (!current()) return "stale";
+        if (!current()) return interrupted();
         this.diagnostics.changed("lifecycle", "resume", {}, error);
         return "retry";
       }

@@ -40,7 +40,8 @@ class ReplicaWorkPlugin(private val activity: Activity) : Plugin(activity), Defa
   private var stopped = false
   private var owner: String? = null
   private var pending = false
-  private var period: String? = null
+  internal var period: String? = null
+    private set
   private var active: ReplicaRequest? = null
   private var runtime = WeakReference<WebView>(null)
   private var servicePeriod: String? = null
@@ -146,11 +147,12 @@ class ReplicaWorkPlugin(private val activity: Activity) : Plugin(activity), Defa
     runtime.get()?.onResume()
   }
 
-  internal fun endService(tag: String) {
+  internal fun endService(tag: String, expired: Boolean = false) {
     if (servicePeriod != tag) return
     servicePeriod = null
     val request = active
-    if (request != null) stop(request)
+    // 首次补传可能只剩几十秒。只给同一后台时段仍有待办的上传保留系统重试。
+    if (request != null) stop(request, expired && owns(tag) && pending && request.upload)
     else if (stopped) runtime.get()?.onPause()
   }
 
@@ -174,10 +176,10 @@ class ReplicaWorkPlugin(private val activity: Activity) : Plugin(activity), Defa
     trigger("run", JSObject().put("owner", key).put("id", request.id).put("upload", request.upload))
   }
 
-  internal fun stop(request: ReplicaRequest) {
+  internal fun stop(request: ReplicaRequest, retry: Boolean = false) {
     if (active !== request) return
     releaseWork()
-    request.complete("stopped")
+    request.complete(if (retry) "retry" else "stopped")
     trigger("cancel", JSObject().put("id", request.id))
   }
 

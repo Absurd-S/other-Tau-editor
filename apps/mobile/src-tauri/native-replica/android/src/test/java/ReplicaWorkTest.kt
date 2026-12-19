@@ -104,6 +104,12 @@ class ReplicaWorkTest {
       // 首次检查前收到电脑推送，收发状态翻转不能给同一时段再排一轮。
       configure("first", true)
       assertEquals(previous, scheduled())
+      val firstPeriod = requireNotNull(plugin.period)
+      plugin.startServicePeriod(firstPeriod)
+      val draining = ReplicaRequest(firstPeriod, true) { _, _, _ -> }
+      plugin.begin(draining)
+      plugin.endService(firstPeriod, expired = true)
+      assertEquals("retry", draining.await())
       configure("next", true)
       val next = scheduled()
       assertTrue(next.isNotEmpty())
@@ -116,7 +122,12 @@ class ReplicaWorkTest {
       activity.pause().stop()
       shadowOf(Looper.getMainLooper()).idle()
       assertTrue(scheduled().isNotEmpty())
+      val lastPeriod = requireNotNull(plugin.period)
+      plugin.startServicePeriod(lastPeriod)
+      val cancelled = ReplicaRequest(lastPeriod, true) { _, _, _ -> }
+      plugin.begin(cancelled)
       configure("next", false)
+      assertEquals("stopped", cancelled.await())
       assertTrue(scheduled().isEmpty())
     } finally {
       activity.destroy()

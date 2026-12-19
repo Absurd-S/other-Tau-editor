@@ -72,7 +72,7 @@ class ReplicaSyncService : Service() {
       }
       activePeriod = period
       ReplicaWorkPlugin.current.get()?.startServicePeriod(period)
-      main.postDelayed({ stopSelf(startId) }, MAX_MS)
+      main.postDelayed({ expire(startId) }, MAX_MS)
     } catch (error: RuntimeException) {
       Log.w(TAG, "sync notification unavailable: ${error.javaClass.simpleName}")
       stopSelf(startId)
@@ -81,7 +81,13 @@ class ReplicaSyncService : Service() {
   }
 
   override fun onTimeout(startId: Int, fgsType: Int) {
-    stopSelf(startId)
+    expire(startId)
+  }
+
+  private fun expire(startId: Int) {
+    if (stopSelfResult(startId)) {
+      activePeriod?.let { ReplicaWorkPlugin.current.get()?.endService(it, expired = true) }
+    }
   }
 
   override fun onDestroy() {
