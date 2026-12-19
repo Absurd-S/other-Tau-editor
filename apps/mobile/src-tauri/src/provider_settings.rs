@@ -7,6 +7,8 @@ fn section(target: &str) -> Result<&'static str, String> {
         "sync" => Ok("sync"),
         "upload" => Ok("imageBed"),
         "asr" => Ok("speechInput"),
+        "video" => Ok("onlineVideo"),
+        "audio" => Ok("onlineAudio"),
         _ => Err("存储领域无效".into()),
     }
 }
@@ -40,6 +42,29 @@ pub(crate) fn check_database(setting: &Value, database: &str) -> Result<(), Stri
 pub(crate) fn default_speech_input() -> Value {
     json!({"active":"native","language":"zh-CN","plugin":{"id":"","configurations":{}}})
 }
+fn save_media_config(
+    setting: &mut Value,
+    section: &str,
+    id: &str,
+    config: Value,
+) -> Result<(), String> {
+    if setting[section].is_null() {
+        setting[section] = json!({})
+    }
+    if !setting[section].is_object() {
+        return Err("插件配置存储损坏".into());
+    }
+    let configs = &mut setting[section]["configurations"];
+    if configs.is_null() {
+        *configs = json!({})
+    }
+    if !configs.is_object() {
+        return Err("插件配置存储损坏".into());
+    }
+    configs[id] = config;
+    Ok(())
+}
+
 #[tauri::command]
 pub fn plugin_provider_save(
     app: AppHandle,
@@ -63,6 +88,10 @@ pub fn plugin_provider_save(
     }
     crate::setting::mutate_setting_value(&app, |setting| {
         check_database(setting, &database)?;
+        if target == "video" || target == "audio" {
+            save_media_config(setting, section, &plugin_id, config)?;
+            return Ok(crate::ai_settings::public_setting(setting));
+        }
         if target == "asr" && !setting["speechInput"].is_object() {
             setting["speechInput"] = default_speech_input();
         }
@@ -89,6 +118,9 @@ pub fn plugin_provider_select(
     let section = section(&target)?;
     crate::setting::mutate_setting_value(&app, |setting| {
         check_database(setting, &database)?;
+        if target == "video" || target == "audio" {
+            return Err("该领域无需切换单一默认服务".into());
+        }
         if target == "asr" && !setting["speechInput"].is_object() {
             setting["speechInput"] = default_speech_input();
         }
@@ -121,6 +153,8 @@ pub(crate) fn preserve_managed_fields(next: &mut Value, current: &Value) {
         "llmProviders",
         "llmUsageSettings",
         "mcpServers",
+        "onlineVideo",
+        "onlineAudio",
     ] {
         if let Some(value) = current.get(field) {
             next[field] = value.clone();
@@ -215,6 +249,29 @@ pub(crate) fn heal(setting: &mut Value, healed: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn media_config_survives_stale_general_writes_and_keeps_domains_separate() {
+        let mut current = json!({});
+        let mut stale = json!({});
+        for (domain, value) in [("audio", 1), ("video", 2)] {
+            save_media_config(
+                &mut current,
+                section(domain).unwrap(),
+                "example",
+                json!({"quality":value}),
+            )
+            .unwrap();
+        }
+        preserve_managed_fields(&mut stale, &current);
+        assert_eq!(
+            stale["onlineAudio"]["configurations"]["example"]["quality"],
+            1
+        );
+        assert_eq!(
+            stale["onlineVideo"]["configurations"]["example"]["quality"],
+            2
+        );
+    }
     #[test]
     fn stale_general_settings_cannot_overwrite_provider_settings() {
         let current = json!({ "database": { "active": "B.db", "databases": [{ "name": "B.db", "version": 7 }] },

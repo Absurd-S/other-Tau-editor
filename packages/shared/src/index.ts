@@ -17,6 +17,7 @@ export {
   type AudioPlayerFooterContext,
 } from "./components/MediaPlayer/AudioPlayer";
 export { formatTime } from "./components/MediaPlayer/formatTime";
+export { isHlsSource, useHlsSource } from "./components/MediaPlayer/useHlsSource";
 export { default as Waveform } from "./components/MediaPlayer/Waveform";
 export { default as ProgressBar } from "./components/MediaPlayer/ProgressBar";
 export { default as CustomCheckbox } from "./components/CustomCheckbox";

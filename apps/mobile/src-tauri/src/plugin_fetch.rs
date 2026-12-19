@@ -157,7 +157,7 @@ pub struct FetchResponse {
 fn open(request: FetchRequest) -> Result<Arc<Transfer>, String> {
     open_with_timeout(request, Duration::from_secs(120))
 }
-fn client(redirect: &str) -> Result<&'static reqwest::Client, String> {
+pub(crate) fn client(redirect: &str) -> Result<&'static reqwest::Client, String> {
     static FOLLOW: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     static NO_REDIRECT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     let follow = !matches!(redirect, "error" | "manual");
@@ -179,7 +179,7 @@ fn client(redirect: &str) -> Result<&'static reqwest::Client, String> {
         .map_err(Clone::clone)
 }
 // 只返回固定类别，底层错误链可能含有请求地址。
-fn network_failure(error: reqwest::Error) -> &'static str {
+pub(crate) fn network_failure(error: reqwest::Error) -> &'static str {
     use std::error::Error;
     if error.is_timeout() {
         return "FETCH_TIMEOUT:插件网络请求超时";

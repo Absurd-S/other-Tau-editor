@@ -5,6 +5,10 @@ import {
   mobileWhiteboardExtension,
   mobileDatabaseExtension,
 } from "./passiveExtensions";
+import {
+  mobileVideoScreenshotExtension,
+  mobileVideoTimestampExtension,
+} from "../../mediaNotes/editor/videoRefExtensions";
 
 /** content 正文在 mobile 上要覆盖的业务元素（清单见 @tau/shared 的 CONTENT_ELEMENT_TYPES） */
 export const mobileCardPreviewExtensions: EditorExtension[] = [
@@ -12,4 +16,6 @@ export const mobileCardPreviewExtensions: EditorExtension[] = [
   mobileFileAttachmentExtension,
   mobileWhiteboardExtension,
   mobileDatabaseExtension,
+  mobileVideoTimestampExtension,
+  mobileVideoScreenshotExtension,
 ];

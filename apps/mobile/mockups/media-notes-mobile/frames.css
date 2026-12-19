@@ -1,0 +1,580 @@
+/* 设备框架、导航壳层（手机 Dock / 平板左导航条 AppRail）与浮层体系
+ * 断点对齐 apps/mobile/src/router/windowClass.ts：
+ *   compact (< 600px)   -> 375×812 手机帧
+ *   medium  (600–839px) -> 820×1180 iPad 竖屏帧（按 --scale-medium 缩放）
+ *   wide    (>= 840px)  -> 1180×820 iPad 横屏帧（按 --scale-wide 缩放）
+ */
+:root {
+  --scale-phone: 0.94;
+  --scale-medium: 0.68;
+  --scale-wide: 0.86;
+  --rail-w: 80px;
+  --wide-list-w: 344px;
+  --nav-head-h: 54px;
+}
+
+@media (max-width: 1120px) {
+  :root {
+    --scale-wide: 0.72;
+  }
+}
+
+.frames-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 28px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.device-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.device-cap {
+  font-size: 12.5px;
+  color: var(--tau-ink-2);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.device-cap .tag-no {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+}
+
+/* ── 物理设备外壳与缩放容器 ── */
+.dev-box {
+  position: relative;
+  flex: none;
+}
+
+.dev-box.phone {
+  width: calc(375px * var(--scale-phone));
+  height: calc(812px * var(--scale-phone));
+}
+
+.dev-box.tablet-port {
+  width: calc(820px * var(--scale-medium));
+  height: calc(1180px * var(--scale-medium));
+}
+
+.dev-box.tablet-land {
+  width: calc(1180px * var(--scale-wide));
+  height: calc(820px * var(--scale-wide));
+}
+
+.device {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: top left;
+  background: var(--tau-bg-page);
+  color: var(--tau-ink-1);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  box-shadow:
+    0 0 0 11px #2a2621,
+    0 0 0 12px #3c3630,
+    0 32px 68px -22px rgba(45, 34, 20, 0.42);
+}
+
+.device.phone {
+  width: 375px;
+  height: 812px;
+  border-radius: 44px;
+  transform: scale(var(--scale-phone));
+}
+
+.device.tablet-port {
+  width: 820px;
+  height: 1180px;
+  border-radius: 28px;
+  transform: scale(var(--scale-medium));
+}
+
+.device.tablet-land {
+  width: 1180px;
+  height: 820px;
+  border-radius: 28px;
+  transform: scale(var(--scale-wide));
+}
+
+/* 状态栏 */
+.sys-status {
+  height: 44px;
+  flex: none;
+  padding: 12px 26px 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--tau-ink-1);
+  position: relative;
+  z-index: 20;
+}
+
+.device.tablet-port .sys-status,
+.device.tablet-land .sys-status {
+  height: 30px;
+  padding: 4px 24px 0;
+  font-size: 12px;
+}
+
+.sys-notch {
+  position: absolute;
+  left: 50%;
+  top: 10px;
+  transform: translateX(-50%);
+  width: 108px;
+  height: 26px;
+  border-radius: 16px;
+  background: #1b1815;
+}
+
+.sys-icons {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.home-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 7px;
+  transform: translateX(-50%);
+  width: 134px;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--tau-ink-1);
+  opacity: 0.72;
+  z-index: 50;
+  pointer-events: none;
+}
+
+.device.tablet-port .home-bar,
+.device.tablet-land .home-bar {
+  width: 240px;
+}
+
+/* ── 应用主工作区 ── */
+.app-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  position: relative;
+  overflow: hidden;
+}
+
+/* 平板工作区留出右/下平面间距，与 tablet-mobile 一致 */
+.device.tablet-port .app-body,
+.device.tablet-land .app-body {
+  padding: 6px 14px 18px 0;
+}
+
+/* ── 平板左侧常驻导航条 AppRail（对齐 apps/mobile/src/components/AppRail.tsx） ── */
+.app-rail {
+  width: var(--rail-w);
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 2px 0 4px;
+  gap: 6px;
+  color: var(--tau-ink-3);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.rail-new {
+  width: 48px;
+  height: 48px;
+  border-radius: 16px;
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+  display: grid;
+  place-items: center;
+  box-shadow: var(--tau-shadow-lift);
+  margin-bottom: 8px;
+  transition: background 0.14s ease;
+}
+
+.rail-new:hover {
+  background: var(--tau-accent-hover);
+}
+
+.rail-item {
+  width: 64px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 0;
+  color: var(--tau-ink-2);
+  transition: color 0.14s ease;
+}
+
+.rail-item .rail-pill {
+  width: 52px;
+  height: 30px;
+  border-radius: 15px;
+  display: grid;
+  place-items: center;
+  transition: background 0.14s ease;
+}
+
+.rail-item:hover .rail-pill {
+  background: var(--tau-bg-hover);
+}
+
+.rail-item.on {
+  color: var(--tau-accent-text);
+}
+
+.rail-item.on .rail-pill {
+  background: var(--tau-accent-soft);
+}
+
+.rail-div {
+  width: 28px;
+  height: 1px;
+  background: var(--tau-line-1);
+  margin: 4px 0;
+}
+
+.rail-sp {
+  flex: 1;
+}
+
+/* ── 手机底部 Dock（仅在「我的」入口页展示，二级页自动隐藏） ── */
+.app-dock {
+  flex: none;
+  background: var(--tau-bg-surface);
+  padding: 8px 12px 22px;
+  display: flex;
+  align-items: center;
+  justify-content: space-around;
+  position: relative;
+  z-index: 25;
+}
+
+.dock-tab {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--tau-ink-3);
+}
+
+.dock-tab.on {
+  color: var(--tau-accent-text);
+}
+
+.dock-mid {
+  width: 48px;
+  height: 44px;
+  border-radius: 15px;
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+  display: grid;
+  place-items: center;
+  box-shadow: var(--tau-shadow-lift);
+  margin: 0 4px;
+}
+
+/* ── 页面壳与纸平面 ── */
+.shell-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  position: relative;
+}
+
+.shell-main.col {
+  flex-direction: column;
+}
+
+.shell-main.split {
+  flex-direction: row;
+  gap: 12px;
+}
+
+.paper-plane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  background: var(--tau-bg-surface);
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  overflow: hidden;
+}
+
+.device.tablet-port .paper-plane,
+.device.tablet-land .paper-plane {
+  border-radius: var(--radius-card);
+  box-shadow: var(--tau-shadow-card);
+}
+
+.device.phone .paper-plane {
+  border-radius: 22px 22px 0 0;
+  box-shadow: var(--tau-shadow-card);
+}
+
+/* 宽档主从左栏（落在页面底上，不做多余边框盒子） */
+.wide-list-col {
+  width: var(--wide-list-w);
+  flex: none;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 0 4px;
+}
+
+/* ── 顶栏（手机/平板统一 54px） ── */
+.page-nav {
+  height: var(--nav-head-h);
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px;
+}
+
+.page-nav.in-paper {
+  padding: 0 14px;
+  border-bottom: 1px solid var(--tau-line-2);
+}
+
+.page-nav-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 19px;
+  font-weight: 800;
+  letter-spacing: -0.2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+}
+
+.page-nav-title.sub {
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.page-nav-count {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--tau-ink-3);
+}
+
+.icon-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  color: var(--tau-ink-2);
+  flex: none;
+  transition:
+    background 0.14s ease,
+    color 0.14s ease;
+}
+
+.icon-btn:hover {
+  background: var(--tau-bg-hover);
+  color: var(--tau-ink-1);
+}
+
+.icon-btn:active {
+  background: var(--tau-bg-press);
+}
+
+.icon-btn.accent {
+  background: var(--tau-accent);
+  color: var(--tau-ink-inverse);
+}
+
+.icon-btn.accent:hover {
+  background: var(--tau-accent-hover);
+}
+
+.icon-btn.soft {
+  background: var(--tau-accent-soft);
+  color: var(--tau-accent-text);
+}
+
+.text-btn {
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 10px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--tau-accent-text);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.text-btn:hover {
+  background: var(--tau-accent-soft);
+}
+
+/* ── 浮层系统（手机底部 SnapSheet / 平板居中卡 500px / 右侧面板 360px） ── */
+.overlay-root {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  pointer-events: none;
+}
+
+.overlay-root.open {
+  pointer-events: auto;
+}
+
+.overlay-scrim {
+  position: absolute;
+  inset: 0;
+  background: var(--tau-overlay);
+  opacity: 0;
+  transition: opacity 0.18s ease;
+}
+
+.overlay-root.open .overlay-scrim {
+  opacity: 1;
+}
+
+/* 手机 BottomSheet */
+.sheet-panel {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  max-height: 84%;
+  background: var(--tau-bg-surface);
+  border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
+  box-shadow: var(--tau-shadow-float);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding-bottom: 22px;
+}
+
+.sheet-handle {
+  width: 38px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--tau-line-1);
+  margin: 10px auto 6px;
+  flex: none;
+}
+
+/* 平板居中卡片 Dialog */
+.device.tablet-port .sheet-panel.mode-center,
+.device.tablet-land .sheet-panel.mode-center {
+  left: 50%;
+  right: auto;
+  top: 50%;
+  bottom: auto;
+  width: 500px;
+  max-height: 80%;
+  transform: translate(-50%, -50%);
+  border-radius: 24px;
+  padding-bottom: 12px;
+}
+
+/* 平板右侧抽屉（信息 / 标签 / 关联项目） */
+.device.tablet-port .sheet-panel.mode-right,
+.device.tablet-land .sheet-panel.mode-right {
+  left: auto;
+  top: 42px;
+  right: 16px;
+  bottom: 20px;
+  width: 360px;
+  max-height: none;
+  border-radius: 22px;
+  padding-bottom: 12px;
+}
+
+.device.tablet-port .sheet-panel .sheet-handle,
+.device.tablet-land .sheet-panel .sheet-handle {
+  display: none;
+}
+
+.sheet-head {
+  padding: 12px 18px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-bottom: 1px solid var(--tau-line-2);
+  flex: none;
+}
+
+.sheet-head h3 {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--tau-ink-1);
+}
+
+.sheet-body {
+  padding: 14px 18px 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* Toast（纸底深字或深底反白，支持撤回按钮） */
+.toast-slot {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 26px;
+  z-index: 48;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.toast-bar {
+  pointer-events: auto;
+  max-width: 360px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: var(--tau-ink-1);
+  color: var(--tau-ink-inverse);
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: var(--tau-shadow-float);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.toast-undo {
+  color: var(--tau-accent);
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.12);
+}

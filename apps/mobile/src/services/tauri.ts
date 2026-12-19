@@ -668,7 +668,7 @@ export async function prepareContentMetadataProperties(
   return { taskGroup: { ...binding, reference, ...(!reference ? { unresolved: true } : {}) } };
 }
 
-async function prepareCreatedContent(
+export async function prepareCreatedContent(
   content: readonly unknown[],
   contracts?: ContentContractDictionary,
   writeContext?: ContentWriteContext,
@@ -1769,7 +1769,7 @@ export function pomodoroSummaryByTarget(target: PomodoroBindTarget) {
 /** provider 为空时检查当前同步服务；传入服务 id 只探测该服务，不改动当前选择 */
 export function savePluginProviderConfig(
   database: string,
-  target: "sync" | "upload" | "asr",
+  target: "sync" | "upload" | "asr" | "video" | "audio",
   pluginId: string,
   config: import("@tau/plugins").JsonValue
 ) {
@@ -1977,7 +1977,7 @@ export function resourceSyncInspectFile(fileName: string) {
 }
 
 // Android 保留字符串 IPC，每次只编码当前块，文件大小不受 IPC 消息大小约束。
-export async function uploadResource(params: {
+type UploadInput = {
   fileName: string;
   mimeType: string;
   content: Blob;
@@ -1985,12 +1985,27 @@ export async function uploadResource(params: {
   signal?: AbortSignal;
   transferId?: string;
   collaboration?: CollaborationResourceContext;
-}) {
+};
+
+export function uploadResource(params: UploadInput) {
+  return transferResource(params);
+}
+
+export function importMediaOriginal(content: File, context: ContentWriteContext) {
+  return transferResource(
+    { fileName: content.name, mimeType: content.type, content, database: context.database },
+    context
+  );
+}
+
+async function transferResource(params: UploadInput, original?: ContentWriteContext) {
+  if (original) assertContentWriteContext(original);
   params.signal?.throwIfAborted();
   const id = await trackedInvoke<string>("resource_upload_begin", {
     fileName: params.fileName,
     mimeType: params.mimeType,
     database: params.database,
+    originalGeneration: original?.generation,
     ...(params.collaboration ? { collaboration: params.collaboration } : {}),
   });
   try {
@@ -2013,6 +2028,10 @@ export async function uploadResource(params: {
       transferId: params.transferId,
     });
     params.signal?.throwIfAborted();
+    if (original) {
+      assertContentWriteContext(original);
+      if (!url.startsWith("tau-resource:")) throw new Error("RESOURCE_INVALID");
+    }
     return url;
   } finally {
     await trackedInvoke("resource_upload_cancel", { id }).catch(() => undefined);

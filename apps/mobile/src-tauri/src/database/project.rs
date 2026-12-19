@@ -1546,6 +1546,116 @@ pub fn project_item_delete(app: AppHandle, payload: ProjectIdPayload) -> Result<
     Ok(deleted)
 }
 
+// 一次读取目录，批量删除嵌套挂载时沿扁平化后的边重建父引用。
+pub(super) fn remove_media_mounts(
+    tx: &Connection,
+    refs: &[super::media_notes::MediaNoteRef],
+    now: i64,
+) -> Result<(), String> {
+    use std::collections::{BTreeSet, HashMap, HashSet};
+    let targets: HashSet<_> = refs
+        .iter()
+        .map(|r| (r.kind.project_item_type(), r.id))
+        .collect();
+    let mut removed = HashMap::new();
+    let mut nodes = HashMap::new();
+    let mut projects = BTreeSet::new();
+    let mut stmt=tx.prepare("SELECT id,children,parents,projects,project_item_type,ref_type,ref_id,content_id FROM project_item").map_err(|e|e.to_string())?;
+    let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let id: i64 = row.get(0).map_err(|e| e.to_string())?;
+        let children = parse_id_array(row.get(1).map_err(|e| e.to_string())?);
+        let parents = parse_id_array(row.get(2).map_err(|e| e.to_string())?);
+        let target = row.get::<_, Option<i64>>(6).map_err(|e| e.to_string())?;
+        if target.is_some_and(|value| {
+            [4, 5].iter().any(|&col| {
+                row.get::<_, String>(col)
+                    .is_ok_and(|kind| targets.contains(&(kind.as_str(), value)))
+            })
+        }) {
+            removed.insert(id, row.get::<_, Option<i64>>(7).map_err(|e| e.to_string())?);
+            projects.extend(parse_id_array(row.get(3).map_err(|e| e.to_string())?));
+        }
+        nodes.insert(id, (children, parents));
+    }
+    if removed.is_empty() {
+        return Ok(());
+    }
+    let promote = |ids: &[i64]| {
+        let mut pending = ids.iter().copied().rev().collect::<Vec<_>>();
+        let mut seen = HashSet::new();
+        let mut result = Vec::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some((children, _)) = nodes.get(&id) {
+                if removed.contains_key(&id) {
+                    pending.extend(children.iter().rev().copied())
+                } else {
+                    result.push(id)
+                }
+            }
+        }
+        result
+    };
+    let mut roots = tx
+        .prepare("SELECT id,children FROM project")
+        .map_err(|e| e.to_string())?;
+    for root in roots
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, parse_id_array(r.get(1)?))))
+        .map_err(|e| e.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())?
+    {
+        let (project, children) = root;
+        if children.iter().any(|id| removed.contains_key(id)) {
+            set_children_at(tx, project, 0, &promote(&children), now)?;
+            projects.insert(project);
+        }
+    }
+    let mut new_parents: HashMap<i64, BTreeSet<i64>> = HashMap::new();
+    for (&id, (children, _)) in &nodes {
+        if removed.contains_key(&id) || !children.iter().any(|child| removed.contains_key(child)) {
+            continue;
+        }
+        let next = promote(children);
+        set_children_at(tx, 0, id, &next, now)?;
+        for child in next {
+            new_parents.entry(child).or_default().insert(id);
+        }
+    }
+    for (id, (_, mut parents)) in nodes {
+        if removed.contains_key(&id) {
+            continue;
+        }
+        let old = parents.clone();
+        parents.retain(|p| !removed.contains_key(p));
+        for parent in new_parents.remove(&id).unwrap_or_default() {
+            if !parents.contains(&parent) {
+                parents.push(parent)
+            }
+        }
+        if parents != old {
+            tx.execute(
+                "UPDATE project_item SET parents=?1,update_time=MAX(update_time+1,?2) WHERE id=?3",
+                params![serialize_id_array(&parents), now, id],
+            )
+            .map_err(|e| e.to_string())?;
+            write_operation(tx, "project-item", "update", id, now)?;
+        }
+    }
+    for (id, body) in removed {
+        tx.execute("DELETE FROM project_item WHERE id=?1", [id])
+            .map_err(|e| e.to_string())?;
+        if let Some(body) = body {
+            release_content_reference(tx, body)?;
+        }
+        write_operation(tx, "project-item", "delete", id, now)?;
+    }
+    touch_projects(tx, &projects)
+}
+
 fn children_at(tx: &Connection, project_id: i64, parent_id: i64) -> Result<Vec<i64>, String> {
     let project = query_project_by_id(tx, project_id)?
         .ok_or_else(|| "PROJECT_NOT_FOUND: project does not exist".to_string())?;

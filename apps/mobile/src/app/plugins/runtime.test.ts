@@ -344,3 +344,67 @@ it("跨端包的业务权限只从验证过的 manifest 注入", async () => {
     await runtime.dispose();
   }
 });
+
+it("媒体提供方停用后不交付迟到的播放信息并注销两类设置", async () => {
+  vi.stubGlobal("crypto", webcrypto);
+  const runtime = new MobilePluginRuntime(
+    environment("android"),
+    createMemoryStorage(),
+    "A.db",
+    { push: vi.fn() },
+    appVersion
+  );
+  let resolve!: () => void;
+  const ready = new Promise<void>(done => {
+    resolve = done;
+  });
+  const id = "fixture.media";
+  runtime.host.registerTrusted(
+    definePlugin({
+      id,
+      name: "Media",
+      version: "1.0.0",
+      create: () => ({
+        activate(context) {
+          context.video.register({
+            id,
+            name: "Media",
+            picker: () => null,
+            create: () => ({
+              cacheKey: () => "item",
+              async getPlayback() {
+                await ready;
+                return { kind: "file", stream: { url: "https://example.org/movie.mp4" } };
+              },
+            }),
+          });
+          context.audio.register({
+            id,
+            name: "Media",
+            picker: () => null,
+            create: () => ({
+              async getPlayback() {
+                return { url: "https://example.org/a.mp3" };
+              },
+            }),
+          });
+          for (const target of ["video", "audio"] as const)
+            context.settings.register({ id: target, target, title: target, component: () => null });
+        },
+      }),
+    })
+  );
+  try {
+    await runtime.host.enable(id);
+    for (const target of ["video", "audio"] as const)
+      expect(runtime.settings.get(id + ":" + target)?.definition.target).toBe(target);
+    const pending = runtime.video.getPlayback(id, { episode: 1 });
+    await runtime.host.disable(id);
+    resolve();
+    await expect(pending).rejects.toThrow();
+    expect(runtime.settings.has(id + ":audio") || runtime.settings.has(id + ":video")).toBe(false);
+  } finally {
+    resolve();
+    await runtime.dispose();
+  }
+});

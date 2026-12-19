@@ -44,6 +44,7 @@ async function recordingScope(document: string) {
 export type RecordingTargetInfo = {
   document: string;
   afterText?: string;
+  mediaNote?: boolean;
 };
 
 export type RecordingEvent =
@@ -76,7 +77,12 @@ export async function startRecording(
     onEvent: channel,
     scope,
   });
-  assertContentWriteContext(context);
+  try {
+    assertContentWriteContext(context);
+  } catch (error) {
+    await cancelRecording(result.id);
+    throw error;
+  }
   return result;
 }
 

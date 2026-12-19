@@ -37,6 +37,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
+ "shiguredo_mp4",
  "sqlite-vec",
  "swift-rs",
  "symphonia",
@@ -4353,6 +4354,12 @@ dependencies = [
  "cpufeatures 0.2.17",
  "digest",
 ]
+
+[[package]]
+name = "shiguredo_mp4"
+version = "2026.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82e773aead88d11a806c8b78dbc2577afb3a20fcc80108aafb3724f6dbb9fbe0"
 
 [[package]]
 name = "shlex"

@@ -747,6 +747,8 @@ function SettingsTab({
       <section aria-label={active.definition.title} className="min-w-0">
         {active.definition.target === "tts" ||
         active.definition.target === "asr" ||
+        active.definition.target === "video" ||
+        active.definition.target === "audio" ||
         active.definition.target === "images" ? (
           <div className="setting-group p-4">
             <MobileProviderSettings key={id} entry={active} />

@@ -1,0 +1,379 @@
+import { webcrypto } from "node:crypto";
+import { transferableAbortController } from "node:util";
+import { definePlugin } from "@tau/plugins";
+import { createMemoryStorage } from "@tau/plugins/host";
+import { createPluginEnvironmentStore } from "@tau/plugins/environment-host";
+import { MobilePluginRuntime } from "../../app/plugins/runtime";
+import { MobilePluginsContext } from "../../app/plugins/context";
+import { version as appVersion } from "../../../package.json";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, it, expect, vi } from "vitest";
+import { setActiveDatabase, replaceLocalLibrary } from "../../services/database-runtime";
+import {
+  getMediaNoteDetail,
+  openMediaStream,
+  type PlaybackStream,
+} from "../../services/mediaNotes";
+import { MediaNoteDetailPage } from "./MediaNoteDetailPage";
+
+const ipc = vi.hoisted(() =>
+  vi.fn<(cmd: string, args?: Record<string, unknown>) => Promise<unknown>>()
+);
+vi.mock("@tauri-apps/api/core", async importOriginal => ({
+  ...(await importOriginal<typeof import("@tauri-apps/api/core")>()),
+  invoke: ipc,
+}));
+vi.mock("./components/MediaNoteEditor", () => ({ MediaNoteEditor: () => null }));
+vi.mock("./components/MediaMetaSheet", () => ({
+  MediaMetaSheet: () => null,
+  MediaDetailMetaPill: () => null,
+}));
+vi.mock("../../components/MobileConfirmDialog", () => ({ default: () => null }));
+
+type RefreshEvent = { payload: { sessionId: string; requestId: string } };
+const events = vi.hoisted(() => new Set<(event: RefreshEvent) => void>());
+vi.mock("@tauri-apps/api/event", async importOriginal => ({
+  ...(await importOriginal<typeof import("@tauri-apps/api/event")>()),
+  listen: async (name: string, fn: (event: RefreshEvent) => void) => {
+    if (name === "media_stream_refresh_requested") events.add(fn);
+    return () => events.delete(fn);
+  },
+}));
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  setActiveDatabase("");
+  ipc.mockReset();
+});
+
+it("空闲挂载和详情刷新不写进度，暂停只提交实际播放的位置", async () => {
+  setActiveDatabase("library");
+  vi.useFakeTimers();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const writes: unknown[] = [];
+  const reads: unknown[] = [];
+  ipc.mockImplementation(async (cmd, args) => {
+    if (cmd === "database_generation") return "generation";
+    if (cmd === "media_note_get") {
+      reads.push(JSON.parse(JSON.stringify(args?.context)));
+      return {
+        revision: { sourceHash: "x" },
+        entry: {
+          id: 1,
+          kind: "audio",
+          key: "audio:1",
+          createTime: 1,
+          title: "episode",
+          sourceKind: "remote",
+          sourcePath: "https://example.org/a.mp3",
+          lastPositionMs: 0,
+          durationMs: 60000,
+          tags: [],
+        },
+        noteItems: [{ id: 2, contentId: 3 }],
+      };
+    }
+    if (cmd === "prepare_content_entity_reference")
+      return { sourceId: "library", kind: "audio-note", entityId: "episode" };
+    if (cmd === "media_note_record_progress") {
+      writes.push(args?.payload);
+      return { watchStatus: "watching", lastPositionMs: 12345, autoCompleted: false };
+    }
+  });
+  try {
+    await act(async () =>
+      root.render(
+        <QueryClientProvider client={client}>
+          <MediaNoteDetailPage kind="audio" id={1} onBack={() => {}} onOpenProject={() => {}} />
+        </QueryClientProvider>
+      )
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(container.querySelector("audio")).not.toBeNull();
+    await act(async () => {
+      await client.invalidateQueries();
+    });
+    expect(reads[0]).toEqual({ database: "library", generation: "generation" });
+    expect(writes).toEqual([]);
+    const player = container.querySelector("audio")!;
+    Object.defineProperty(player, "paused", { value: false });
+    player.currentTime = 12.345;
+    await act(async () => {
+      player.dispatchEvent(new Event("timeupdate"));
+      player.dispatchEvent(new Event("pause"));
+    });
+  } finally {
+    await act(async () => root.unmount());
+    client.clear();
+    vi.useRealTimers();
+  }
+  expect(writes).toEqual([expect.objectContaining({ positionMs: 12345, autoComplete: true })]);
+});
+
+it("切库等待在途 IPC 并拒绝原库的迟到详情", async () => {
+  setActiveDatabase("old");
+  let resolve!: () => void;
+  const ready = new Promise<void>(done => {
+    resolve = done;
+  });
+  let started!: () => void;
+  const entered = new Promise<void>(done => {
+    started = done;
+  });
+  ipc.mockImplementation(async cmd => {
+    if (cmd === "database_generation") return "generation";
+    started();
+    await ready;
+    return {};
+  });
+  const reading = getMediaNoteDetail({ kind: "video", id: 1 });
+  await entered;
+  let replaced = false;
+  const replacement = replaceLocalLibrary("old", async () => {
+    replaced = true;
+    setActiveDatabase("new");
+  });
+  expect(replaced).toBe(false);
+  const stale = expect(reading).rejects.toThrow("DATABASE_REPLACED");
+  resolve();
+  await Promise.all([stale, replacement]);
+  expect(replaced).toBe(true);
+});
+
+it.each([
+  ["video", "hls", true],
+  ["video", "stream", true],
+  ["audio", "stream", true],
+  ["video", "hls", false],
+] as const)(
+  "%s 的 %s 按鉴权要求使用代理并响应续签与前台恢复 (代理=%s)",
+  async (kind, mode, protectedStream) => {
+    const controller = transferableAbortController();
+    vi.stubGlobal("AbortController", controller.constructor);
+    vi.stubGlobal("AbortSignal", controller.signal.constructor);
+    vi.stubGlobal("crypto", webcrypto);
+    vi.useFakeTimers();
+    setActiveDatabase("library");
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const runtime = new MobilePluginRuntime(
+      createPluginEnvironmentStore({
+        platform: "ios",
+        input: { coarsePointer: true, finePointer: false },
+      }),
+      createMemoryStorage(),
+      "library",
+      { push: vi.fn() },
+      appVersion
+    );
+    const id = "fixture.stream";
+    const suffix = mode === "hls" ? "master.m3u8" : "media";
+    const upstream = "https://example.org/" + suffix;
+    let revision = 0;
+    const url = () => upstream + "?v=" + ++revision;
+    runtime.host.registerTrusted(
+      definePlugin({
+        id,
+        name: "Stream",
+        version: "1.0.0",
+        create: () => ({
+          activate(context) {
+            context.video.register({
+              id,
+              name: "Video",
+              picker: () => null,
+              create: () => ({
+                cacheKey: () => "video",
+                async getPlayback() {
+                  const stream = {
+                    url: url(),
+                    headers: protectedStream ? { Referer: "https://example.org/" } : undefined,
+                  };
+                  return mode === "hls"
+                    ? { kind: "hls", stream }
+                    : { kind: "stream", stream, expiresAt: 123456789 };
+                },
+              }),
+            });
+            context.audio.register({
+              id,
+              name: "Audio",
+              picker: () => null,
+              create: () => ({
+                async getPlayback() {
+                  return { url: url(), mimeType: "audio/mpeg", expiresAt: 123456789 };
+                },
+              }),
+            });
+          },
+        }),
+      })
+    );
+    const closed: string[] = [];
+    const replies: unknown[] = [];
+    const opened: unknown[] = [];
+    const proxy = (sessionId: string) =>
+      "http://127.0.0.1:3000/video-stream/" + sessionId + "/" + suffix;
+    ipc.mockImplementation(async (cmd, args) => {
+      switch (cmd) {
+        case "database_generation":
+          return "generation";
+        case "media_note_get":
+          return {
+            revision: { sourceHash: "original" },
+            entry: {
+              kind,
+              key: kind + ":1",
+              id: 1,
+              title: "media",
+              sourceKind: "plugin",
+              sourcePath: "",
+              lastPositionMs: 0,
+              durationMs: 60000,
+              tags: [],
+            },
+            metaInfo: { type: id, episode: "item" },
+            noteItems: [{ id: 1, contentId: 5 }],
+          };
+        case "prepare_content_entity_reference":
+          return { sourceId: "library", kind: kind + "-note", entityId: "media" };
+        case "media_stream_open": {
+          opened.push(args?.payload);
+          const sessionId = "s" + opened.length;
+          return { sessionId, mode, url: proxy(sessionId) };
+        }
+        case "media_stream_health":
+          return false;
+        case "media_stream_close":
+          closed.push(String(args?.sessionId));
+          break;
+        case "media_stream_resolve_refresh":
+          replies.push(args?.payload);
+          break;
+        case "media_cache_prepare":
+          throw new Error("unexpected download");
+      }
+    });
+    try {
+      await runtime.host.enable(id);
+      await act(async () =>
+        root.render(
+          <MobilePluginsContext.Provider value={runtime}>
+            <QueryClientProvider client={client}>
+              <MediaNoteDetailPage kind={kind} id={1} onBack={() => {}} onOpenProject={() => {}} />
+            </QueryClientProvider>
+          </MobilePluginsContext.Provider>
+        )
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const player = container.querySelector<HTMLMediaElement>(kind)!;
+      if (!protectedStream) {
+        expect(player.src).toBe(upstream + "?v=1");
+        expect(opened).toEqual([]);
+        expect(events.size).toBe(0);
+        return;
+      }
+      expect(player.src).toBe(proxy("s1"));
+      expect(opened[0]).toMatchObject({
+        kind: mode,
+        url: upstream + "?v=1",
+        refreshable: true,
+        ...(kind === "audio"
+          ? { expiresAt: 123456789 }
+          : { headers: { Referer: "https://example.org/" } }),
+      });
+      await act(async () => {
+        for (const deliver of events) deliver({ payload: { sessionId: "s1", requestId: "r" } });
+      });
+      expect(replies).toEqual([
+        expect.objectContaining({
+          sessionId: "s1",
+          requestId: "r",
+          ok: true,
+          url: upstream + "?v=2",
+        }),
+      ]);
+      await act(async () => {
+        player.dispatchEvent(new Event("loadedmetadata"));
+        player.currentTime = 18.25;
+        window.dispatchEvent(new Event("pagehide"));
+        window.dispatchEvent(new Event("pageshow"));
+      });
+      expect(closed).toEqual(["s1"]);
+      const resumed = container.querySelector<HTMLMediaElement>(kind)!;
+      expect(resumed.src).toBe(proxy("s2"));
+      await act(async () => resumed.dispatchEvent(new Event("loadedmetadata")));
+      expect(resumed.currentTime).toBe(18.25);
+    } finally {
+      await act(async () => root.unmount());
+      client.clear();
+      await runtime.dispose();
+    }
+    expect(closed).toEqual(["s1", "s2"]);
+    expect(events.size).toBe(0);
+  }
+);
+
+it("并行会话共用监听，取消时立即拒绝续签且迟到结果不覆盖其他会话", async () => {
+  setActiveDatabase("library");
+  const context = { database: "library", generation: "generation", version: 0 };
+  const original: PlaybackStream = { kind: "stream", url: "https://example.org/original" };
+  const first = new AbortController(),
+    second = new AbortController();
+  let resolve!: (value: PlaybackStream) => void;
+  const pending = new Promise<PlaybackStream>(done => {
+    resolve = done;
+  });
+  const replies: unknown[] = [];
+  let counter = 0;
+  ipc.mockImplementation(async (cmd, args) => {
+    if (cmd === "media_stream_open")
+      return {
+        sessionId: String(++counter),
+        mode: "stream",
+        url: "http://127.0.0.1:4000/video-stream/" + counter + "/media",
+      };
+    if (cmd === "media_stream_resolve_refresh") replies.push(args?.payload);
+  });
+  try {
+    const [a, b] = await Promise.all([
+      openMediaStream(original, context, first.signal, () => pending),
+      openMediaStream(original, context, second.signal, async () => ({
+        ...original,
+        url: "https://example.org/second",
+      })),
+    ]);
+    expect(events.size).toBe(1);
+    for (const deliver of events)
+      deliver({ payload: { sessionId: a.sessionId, requestId: "first" } });
+    first.abort();
+    expect(replies).toEqual([{ sessionId: a.sessionId, requestId: "first", ok: false }]);
+    resolve({ ...original, url: "https://example.org/late" });
+    for (const deliver of events)
+      deliver({ payload: { sessionId: b.sessionId, requestId: "second" } });
+    await pending;
+    expect(replies).toEqual([
+      { sessionId: a.sessionId, requestId: "first", ok: false },
+      expect.objectContaining({
+        sessionId: b.sessionId,
+        requestId: "second",
+        ok: true,
+        url: "https://example.org/second",
+      }),
+    ]);
+  } finally {
+    first.abort();
+    second.abort();
+  }
+  expect(events.size).toBe(0);
+});

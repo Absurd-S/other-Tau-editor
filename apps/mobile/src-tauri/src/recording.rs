@@ -29,6 +29,8 @@ pub struct RecordingTarget {
     /// 找回时插在正文里以此开头的顶层块之后；段落没有稳定 id，只能按文字定位。为空或找不到时插到文末
     #[serde(default)]
     pub after_text: Option<String>,
+    #[serde(default)]
+    pub media_note: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -272,15 +274,19 @@ async fn store(
     {
         return Err("DATABASE_REPLACED: 录音所属资料库已变化，原件保留".into());
     }
-    let src = crate::resource_upload::store_owned_file(
-        app,
-        &paths.m4a,
-        &file_name_for(&sidecar.title),
-        RECORDING_MIME,
-        Some(scope.expected_database_name.clone()),
-        collaboration,
-    )
-    .await?;
+    let src = if sidecar.target.media_note {
+        crate::library_resources::import_owned_file(app, scope.clone(), &paths.m4a).await?
+    } else {
+        crate::resource_upload::store_owned_file(
+            app,
+            &paths.m4a,
+            &file_name_for(&sidecar.title),
+            RECORDING_MIME,
+            Some(scope.expected_database_name.clone()),
+            collaboration,
+        )
+        .await?
+    };
     check_active_scope(app, &sidecar.target.document, scope)?;
     sidecar.src = Some(src.clone());
     sidecar.duration_ms = Some(duration_ms);
@@ -754,6 +760,7 @@ mod tests {
                 target: RecordingTarget {
                     document: target,
                     after_text: None,
+                    media_note: false,
                 },
                 title: "未确认录音".into(),
                 started_at: 0,

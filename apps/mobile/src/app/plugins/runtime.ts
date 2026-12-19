@@ -39,6 +39,11 @@ import { isSkillPackageManifest, validateMobilePackageManifest } from "@tau/plug
 import type { MobilePluginAI } from "./ai";
 import { createMobilePluginChat } from "./ai-chat";
 import type { MobileAiSkillPackage } from "./ai-skills";
+import {
+  MobileAudioRegistry,
+  MobileVideoRegistry,
+  readMobileMediaPluginConfig,
+} from "./media-providers";
 
 export type MobileActionTarget = { kind: "card" | "article" | "document"; id: string };
 
@@ -92,6 +97,12 @@ export class MobilePluginRuntime {
   readonly asr = new ASRProviderRegistry();
   readonly tts = new RendererTTSRegistry();
   readonly images = new ImageProviderRegistry();
+  readonly video = new MobileVideoRegistry(pluginId =>
+    readMobileMediaPluginConfig(pluginId, "video")
+  );
+  readonly audio = new MobileAudioRegistry(pluginId =>
+    readMobileMediaPluginConfig(pluginId, "audio")
+  );
   websocket?: (task?: ProviderTask) => PluginWebSocket;
   fetch?: (
     input: RequestInfo | URL,
@@ -268,6 +279,8 @@ export class MobilePluginRuntime {
         },
       },
       sync: this.sync,
+      video: this.video,
+      audio: this.audio,
       ...(MOBILE_AI_ENABLED
         ? {
             asr: this.asr,
@@ -393,7 +406,9 @@ export class MobilePluginRuntime {
             definition.target !== "upload" &&
             definition.target !== "asr" &&
             definition.target !== "tts" &&
-            definition.target !== "images"
+            definition.target !== "images" &&
+            definition.target !== "video" &&
+            definition.target !== "audio"
           )
             throw new Error("当前移动宿主尚未提供此领域设置");
           const id = `${context.pluginId}:${definition.id}`;
