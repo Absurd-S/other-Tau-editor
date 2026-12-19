@@ -1,3 +1,4 @@
+extern "C" int tau_pending_pages(sqlite3*, unsigned, unsigned char*, size_t);
 extern "C" int tau_image_pages(sqlite3*, unsigned, unsigned char*, size_t);
 
 namespace TauSync {
@@ -218,6 +219,15 @@ NODE_METHOD(Database::JS_tauSync) {
 	REQUIRE_DATABASE_NOT_BUSY(db->GetState());
 	REQUIRE_DATABASE_NO_ITERATORS_UNLESS_UNSAFE(db->GetState());
 	std::string action = command.Utf8Value();
+	if (action == "sameFile") {
+		int moved = 0;
+		const int status = sqlite3_file_control(db->db_handle, "main", SQLITE_FCNTL_HAS_MOVED, &moved);
+#ifdef _WIN32
+		// The Windows VFS holds an open file handle without FILE_SHARE_DELETE.
+		if (status == SQLITE_NOTFOUND) return Napi::Boolean::New(env, true);
+#endif
+		return Napi::Boolean::New(env, status == SQLITE_OK && !moved);
+	}
 	if (action == "memory") {
 		auto result = Napi::Object::New(env);
 		auto measure = [&](const char* key, int counter) {
@@ -261,6 +271,11 @@ NODE_METHOD(Database::JS_tauSync) {
 		auto result = info[1].As<Napi::Function>().Call({});
 		TauSnapshot::pending = nullptr;
 		return result;
+	}
+	if (action == "pendingPages") {
+		if (!info[1].IsBuffer() || !info[2].IsNumber()) return ThrowTypeError(env, "Expected page buffer and page size");
+		auto output = info[1].As<Napi::Buffer<unsigned char>>();
+		return Napi::Number::New(env, tau_pending_pages(db->db_handle, info[2].As<Napi::Number>().Uint32Value(), output.Data(), output.Length()));
 	}
 	if (action == "imagePages") {
 		if (!info[1].IsBuffer() || !info[2].IsNumber()) return ThrowTypeError(env, "Expected image buffer and first page");

@@ -2,7 +2,8 @@ import Database from "better-sqlite3";
 import { observeReplicaConnection } from "../../services/replica-memory";
 import { replicaImageDigest, verifiedReplicaImage, type VerificationHost } from "./verified-image";
 import { createRequire } from "node:module";
-import { basename, dirname, join } from "node:path";
+import { basename } from "node:path";
+import { nativeCommand, nativeHandle } from "./native-connection";
 import { createHash, randomUUID } from "node:crypto";
 import { ReplicaDriver as SharedReplicaDriver } from "@tau/database-replication/driver";
 import { replicaDiagnosticError } from "@tau/database-replication/diagnostics";
@@ -15,21 +16,13 @@ export interface ReplicaDriverOptions {
 }
 
 const require = createRequire(typeof __filename === "string" ? __filename : import.meta.url);
-const { cppdb } = require(
-  join(dirname(require.resolve("better-sqlite3/package.json")), "lib/util.js")
-) as { cppdb: symbol };
 
-function nativeHandle(database: Database.Database): object {
-  const handle: unknown = Reflect.get(database, cppdb);
-  if (!handle || typeof handle !== "object") throw new Error("同步数据库句柄不可用");
-  return handle;
+export function pendingReplicaPages(db: Database.Database, buffer: Buffer, pageSize: number) {
+  return nativeCommand(db, "pendingPages", buffer, pageSize) as number;
 }
 
-function nativeCommand(database: Database.Database, name: string, ...args: unknown[]): unknown {
-  const handle = nativeHandle(database);
-  const command: unknown = Reflect.get(handle, "tauSync");
-  if (typeof command !== "function") throw new Error("同步原生端口未启用");
-  return Reflect.apply(command, handle, [name, ...args]);
+function readReplicaPages(db: Database.Database, buffer: Buffer, firstPage: number) {
+  nativeCommand(db, "imagePages", buffer, firstPage);
 }
 
 export function readReplicaImageDigest(
@@ -45,7 +38,7 @@ export function readReplicaImageDigest(
       throw new Error("REPLICA_PLAN_STALE");
     return replicaImageDigest(input, (buffer, firstPage) => {
       check();
-      nativeCommand(db, "imagePages", buffer, firstPage);
+      readReplicaPages(db, buffer, firstPage);
     });
   })();
 }

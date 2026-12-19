@@ -33,3 +33,43 @@ int tau_image_pages(sqlite3 *db, unsigned first, unsigned char *out, size_t leng
   sqlite3_mutex_leave(db->mutex);
   return rc;
 }
+
+// Inspect a small WAL transaction before COMMIT. Spilled frames and vacuum
+// can change the final image independently of the remaining dirty list.
+int tau_pending_pages(sqlite3 *db, unsigned size, unsigned char *out, size_t length){
+  int count = 0;
+#ifndef SQLITE_OMIT_WAL
+  sqlite3_mutex_enter(db->mutex);
+  Btree *tree = db->aDb[0].pBt;
+  if( tree && !db->autoCommit && sqlite3BtreeTxnState(tree)==SQLITE_TXN_WRITE ){
+    sqlite3BtreeEnter(tree);
+    Pager *pager = sqlite3BtreePager(tree);
+    Wal *wal = pager->pWal;
+    if( wal && wal->writeLock && wal->hdr.mxFrame==walIndexHdr(wal)->mxFrame
+     && pager->eState==PAGER_WRITER_CACHEMOD && size==(unsigned)sqlite3BtreeGetPageSize(tree)
+     && !IfNotOmitAV(tree->pBt->bDoTruncate)
+     && !IfNotOmitAV(tree->pBt->autoVacuum && !tree->pBt->incrVacuum)
+    ){
+      for(PgHdr *p=pager->pPCache->pDirty; p; p=p->pDirtyNext){
+        if( p->pgno>pager->dbSize || length<size+4 ){
+          count = 0;
+          break;
+        }
+        put32bits(out, p->pgno);
+        memcpy(out+4, p->pData, size);
+        if( p->pgno==1 ){
+          PgHdr copy = *p;
+          copy.pData = out+4;
+          pager_write_changecounter(&copy);
+        }
+        out += size+4;
+        length -= size+4;
+        count++;
+      }
+    }
+    sqlite3BtreeLeave(tree);
+  }
+  sqlite3_mutex_leave(db->mutex);
+#endif
+  return count;
+}
