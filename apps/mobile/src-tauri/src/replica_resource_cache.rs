@@ -1,7 +1,7 @@
 use crate::chunked_sync::Manifest;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -17,9 +17,64 @@ pub(crate) fn pins(root: &Path) -> Result<Pins, String> {
     Ok(uses.entry(root.to_owned()).or_default().clone())
 }
 
-pub(crate) fn touch(db: &Connection, id: &str) -> Result<(), String> {
-    db.execute("INSERT INTO replica_resource_cache SELECT ?1,CAST(unixepoch('subsec')*1000 AS INTEGER),0 WHERE EXISTS(SELECT 1 FROM replica_state) ON CONFLICT(blob_id)DO UPDATE SET last_access=excluded.last_access,evicted=0", [id]).map_err(|e| e.to_string())?;
-    Ok(())
+const MAX_RECENT: usize = 2048;
+type AccessTimes = BTreeMap<String, i64>;
+
+fn access_path(db: &Connection, root: &Path) -> Option<PathBuf> {
+    let generation: String = db.query_row(
+        "SELECT value FROM schema_meta WHERE key='local_generation' AND EXISTS(SELECT 1 FROM replica_state)",
+        [], |row| row.get(0)
+    ).ok()?;
+    let key = crate::chunked_sync::hash(generation.as_bytes());
+    Some(root.join(format!("access-{key}.json")))
+}
+
+// 访问时间只参与排序。丢失或损坏时沿用旧库的访问顺序，不能影响保护和淘汰资格。
+fn read_access(path: &Path) -> Option<AccessTimes> {
+    let info = fs::symlink_metadata(path).ok()?;
+    if !info.is_file() || info.len() > (MAX_RECENT * 96) as u64 {
+        return None;
+    }
+    let entries: AccessTimes = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    (entries.len() <= MAX_RECENT
+        && entries.iter().all(|(id, time)| {
+            *time >= 0
+                && id.len() == 64
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }))
+    .then_some(entries)
+}
+
+// 调用方持有资源目录的 pins 锁，独立缓存写入失败也不应阻塞打开已经核验的文件。
+pub(crate) fn touch(db: &Connection, root: &Path, id: &str) {
+    let Some(path) = access_path(db, root) else {
+        return;
+    };
+    if safe_root(root).is_err() {
+        return;
+    }
+    let mut recent = read_access(&path).unwrap_or_default();
+    recent.insert(id.to_owned(), chrono::Utc::now().timestamp_millis());
+    if recent.len() > MAX_RECENT {
+        if let Some(oldest) = recent
+            .iter()
+            .min_by_key(|(_, at)| **at)
+            .map(|(id, _)| id.clone())
+        {
+            recent.remove(&oldest);
+        }
+    }
+    let Ok(bytes) = serde_json::to_vec(&recent) else {
+        return;
+    };
+    let Ok(tmp) = crate::plugin_files::TemporaryFile::new_in(root) else {
+        return;
+    };
+    if fs::write(&tmp.path, bytes).is_ok() {
+        let _ = fs::rename(&tmp.path, path);
+    }
 }
 
 pub(crate) fn retention_pins(db: &Connection, pinned: &HashSet<String>) -> Result<Value, String> {
@@ -202,13 +257,30 @@ pub(crate) fn inventory(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
         Err(e) => return Err(e.to_string()),
     }
-    let mut statement = db.prepare("SELECT b.id,b.manifest FROM resource_local_files f JOIN resource_blobs b ON b.id=f.blob_id LEFT JOIN replica_resource_cache c ON c.blob_id=b.id ORDER BY COALESCE(c.last_access,0),b.id").map_err(|e| e.to_string())?;
+    let recent = access_path(db, root).and_then(|path| read_access(&path));
+    let mut statement = db
+        .prepare(
+            "WITH recent AS MATERIALIZED (SELECT key AS id,value AS time FROM json_each(?1))
+         SELECT b.id,b.manifest FROM resource_local_files f
+         JOIN resource_blobs b ON b.id=f.blob_id
+         LEFT JOIN replica_resource_cache c ON c.blob_id=b.id
+         LEFT JOIN recent ON recent.id=b.id
+         ORDER BY COALESCE(recent.time,c.last_access,0),b.id",
+        )
+        .map_err(|e| e.to_string())?;
     let rows = statement
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .query_map(
+            [recent
+                .as_ref()
+                .and_then(|values| serde_json::to_string(values).ok())],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
         .map_err(|e| e.to_string())?;
     // 其他库暂时不可读时暂停淘汰，仍允许当前库核对本机原件并继续传输。
     let Ok(libraries) = sharing_libraries(db, app_root, root) else {
-        return Ok(json!({"usedBytes":used,"candidates":[],"blobs":blobs,"chunks":chunks}));
+        return Ok(
+            json!({"usedBytes":used,"recent":recent,"candidates":[],"blobs":blobs,"chunks":chunks}),
+        );
     };
     let mut candidates = Vec::new();
     for row in rows {
@@ -224,7 +296,9 @@ pub(crate) fn inventory(
             break;
         }
     }
-    Ok(json!({"usedBytes": used, "candidates": candidates, "blobs": blobs, "chunks": chunks}))
+    Ok(
+        json!({"usedBytes": used, "recent": recent, "candidates": candidates, "blobs": blobs, "chunks": chunks}),
+    )
 }
 
 pub(crate) fn evict(
@@ -254,13 +328,20 @@ pub(crate) fn evict(
         return Ok(0);
     }
     safe_root(root)?;
-    let tx = db.transaction().map_err(|e| e.to_string())?;
-    tx.execute("INSERT INTO replica_resource_cache VALUES(?1,0,1) ON CONFLICT(blob_id)DO UPDATE SET evicted=1", [&manifest.root_hash]).map_err(|e| e.to_string())?;
-    tx.execute(
-        "DELETE FROM resource_local_files WHERE blob_id=?1",
-        [&manifest.root_hash],
-    )
-    .map_err(|e| e.to_string())?;
+    let mut tx = crate::database::capture::transaction(db).map_err(|e| e.to_string())?;
+    // 盘点后缺件可能已由前台撤销路径，此时不能再把它标为主动淘汰。
+    let removed = tx
+        .execute(
+            "DELETE FROM resource_local_files WHERE blob_id=?1",
+            [&manifest.root_hash],
+        )
+        .map_err(|e| e.to_string())?;
+    if removed == 0 {
+        tx.rollback().map_err(|e| e.to_string())?;
+        return Ok(0);
+    }
+    tx.set_resource_evicted(&manifest.root_hash, true)
+        .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     let paths = std::iter::once(crate::replica_resource_files::file_path(root, manifest)).chain(
         manifest

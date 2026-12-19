@@ -21,6 +21,7 @@ pub enum ResourceAction {
     Archive,
     ArchiveLegacy,
     Resolve,
+    ResolveSession,
     ReadChunk,
     ReadSyncInput,
     ReadSyncState,
@@ -386,6 +387,33 @@ pub(crate) fn remember(
     })
 }
 
+pub(crate) fn remember_resolution(
+    db: &mut Connection,
+    request: &ResourceRequest,
+    source: &str,
+    manifest: &Manifest,
+    root: &Path,
+    pinned: &mut std::collections::HashSet<String>,
+) -> Result<PathBuf, String> {
+    let path = files::file_path(root, manifest);
+    remember(db, &request.scope, source, manifest, &path, false)?;
+    if !request.background {
+        pinned.insert(manifest.root_hash.clone());
+        // 自动恢复也保护在用文件，只有用户打开才改变清理顺序。
+        if matches!(request.action, ResourceAction::Resolve) {
+            crate::replica_resource_cache::touch(db, root, &manifest.root_hash);
+        }
+    }
+    Ok(path)
+}
+
+pub(crate) fn forget_missing(db: &Connection, id: &str) -> Result<(), String> {
+    let tx = crate::database::capture::transaction(db).map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM resource_local_files WHERE blob_id=?1", [id])
+        .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
 pub(crate) fn remember_checked(
     db: &Connection,
     scope_value: &ResourceScope,
@@ -395,7 +423,7 @@ pub(crate) fn remember_checked(
     importing: bool,
     check: impl FnOnce(&Connection) -> Result<(), String>,
 ) -> Result<(), String> {
-    let tx =
+    let mut tx =
         crate::database::capture::transaction_with_behavior(db, TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
     if scope(&tx, scope_value)? != source {
@@ -433,11 +461,8 @@ pub(crate) fn remember_checked(
     }
     tx.execute("INSERT INTO resource_local_files(blob_id,file_path)VALUES(?1,?2) ON CONFLICT(blob_id)DO UPDATE SET file_path=excluded.file_path WHERE file_path<>excluded.file_path",params![manifest.root_hash,path.to_string_lossy()]).map_err(|e|e.to_string())?;
     // 缺省LRU行等价于未访问且未淘汰，资源确认无需为每份原件补写元数据。
-    tx.execute(
-        "UPDATE replica_resource_cache SET evicted=0 WHERE blob_id=?1 AND evicted<>0",
-        [&manifest.root_hash],
-    )
-    .map_err(|e| e.to_string())?;
+    tx.set_resource_evicted(&manifest.root_hash, false)
+        .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -774,30 +799,18 @@ fn process_resource(
     };
     let mut execute = |request: &ResourceRequest| -> Result<Value, String> {
         match request.action {
-            ResourceAction::Resolve => {
+            ResourceAction::Resolve | ResourceAction::ResolveSession => {
                 if !restore_local(&app_root, &root, &manifest, &check)? {
                     check()?;
                     with_active(app, &request.scope, &source, token, |db| {
-                        db.execute(
-                            "DELETE FROM resource_local_files WHERE blob_id=?1",
-                            [&manifest.root_hash],
-                        )
-                        .map_err(|e| e.to_string())?;
-                        Ok(())
+                        forget_missing(db, &manifest.root_hash)
                     })?;
                     return Ok(Value::Null);
                 }
-                let path = files::file_path(&root, &manifest);
                 check()?;
-                with_active(app, &request.scope, &source, token, |db| {
-                    remember(db, &request.scope, &source, &manifest, &path, false)
+                let path = with_active(app, &request.scope, &source, token, |db| {
+                    remember_resolution(db, request, &source, &manifest, &root, &mut pinned)
                 })?;
-                if !request.background {
-                    pinned.insert(manifest.root_hash.clone());
-                    with_active(app, &request.scope, &source, token, |db| {
-                        crate::replica_resource_cache::touch(db, &manifest.root_hash)
-                    })?;
-                }
                 Ok(json!(path.to_string_lossy()))
             }
             ResourceAction::EvictCache => {

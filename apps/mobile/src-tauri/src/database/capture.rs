@@ -489,6 +489,33 @@ impl Write for Parts<'_> {
 }
 
 impl CapturedTransaction<'_> {
+    // 只有这两条本机淘汰标记语句可与文件路径一起续证。触发器或其他元数据变化仍使证明失效。
+    pub(crate) fn set_resource_evicted(&mut self, id: &str, evicted: bool) -> rusqlite::Result<()> {
+        let isolated: bool = self.transaction.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND tbl_name='replica_resource_cache' COLLATE NOCASE)
+             AND NOT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE type='trigger' AND tbl_name='replica_resource_cache' COLLATE NOCASE)",
+            [], |row| row.get(0),
+        )?;
+        let mut metadata = self
+            .capture
+            .as_mut()
+            .map(|capture| &mut capture.metadata)
+            .filter(|session| isolated && session.is_enabled());
+        if let Some(session) = metadata.as_deref_mut() {
+            session.set_enabled(false);
+        }
+        let sql = if evicted {
+            "INSERT INTO main.replica_resource_cache VALUES(?1,0,1) ON CONFLICT(blob_id) DO UPDATE SET evicted=1 WHERE evicted<>1"
+        } else {
+            "UPDATE main.replica_resource_cache SET evicted=0 WHERE blob_id=?1 AND evicted<>0"
+        };
+        let result = self.transaction.execute(sql, [id]);
+        if let Some(session) = metadata {
+            session.set_enabled(true);
+        }
+        result.map(|_| ())
+    }
+
     pub fn commit(self) -> rusqlite::Result<()> {
         let Self {
             database,

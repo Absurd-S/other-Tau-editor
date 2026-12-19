@@ -4,6 +4,7 @@ import {
   REPLICA_RESOURCE_PAGE_LIMIT,
   replicaResourcePageBudget,
   replicaResourcePageSql,
+  resourcePrefetchPage,
   replicaResourcePrefetchSql,
   readReplicaResourceInventory,
   ReplicaResourceDownloads,
@@ -131,6 +132,7 @@ export class MobileReplicaResources {
   private async request<T>(
     action:
       | "resolve"
+      | "resolveSession"
       | "readChunk"
       | "readSyncInput"
       | "readSyncState"
@@ -365,7 +367,8 @@ export class MobileReplicaResources {
     requested: true | "session"
   ): Promise<string | undefined> {
     const id = resourceReferenceId(reference);
-    const ready = await this.request<unknown>("resolve", id, undefined, undefined, true);
+    const action = requested === "session" ? "resolveSession" : "resolve";
+    const ready = await this.request<unknown>(action, id, undefined, undefined, true);
     if (typeof ready === "string") return ready;
     if (ready !== null) throw new Error("RESOURCE_INVALID");
     const raw = (
@@ -383,7 +386,7 @@ export class MobileReplicaResources {
       if (!(error instanceof ReplicaResourcePrefetchYield)) throw error;
       if (!(await this.downloads.download(id, download, requested))) return;
     }
-    const path = await this.request<unknown>("resolve", id, undefined, undefined, true);
+    const path = await this.request<unknown>(action, id, undefined, undefined, true);
     if (typeof path !== "string") throw new Error("RESOURCE_INVALID");
     return path;
   }
@@ -480,6 +483,7 @@ export class MobileReplicaResources {
     limit = REPLICA_RESOURCE_PAGE_LIMIT,
     context?: ReplicaResourceSyncContext
   ): Promise<ResourceProgress> {
+    const started = performance.now();
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > REPLICA_RESOURCE_PAGE_LIMIT)
       throw new Error("RESOURCE_INVALID: 资源同步分页超过预算");
     this.check();
@@ -502,6 +506,13 @@ export class MobileReplicaResources {
       refreshed = true;
     };
     await refresh();
+    const local = JSON.stringify([this.scope.database, this.scope.configuration.generation]);
+    const restored = this.objects.restorePublished(context, local);
+    const restoredCount = restored?.size ?? 0;
+    if (restored) {
+      this.resetPublication();
+      this.published = restored;
+    }
     const page = await this.uploads.page(
       limit,
       context,
@@ -526,6 +537,7 @@ export class MobileReplicaResources {
     };
     let proofs: ResourceProofs | undefined;
     let confirmed = 0;
+    let verifyMs = 0;
     if (rows.length && this.provider.proveObjects && !context?.shouldYield?.()) {
       const parts: ChunkManifest["chunks"][number][] = [];
       for (const row of rows) {
@@ -541,7 +553,9 @@ export class MobileReplicaResources {
           continue;
         }
       }
-      const verify = await this.objects.prepareProofs(parts, this.check);
+      const verifying = performance.now();
+      const verify = parts.length ? await this.objects.prepareProofs(parts, this.check) : undefined;
+      if (parts.length) verifyMs = Math.round(performance.now() - verifying);
       if (verify)
         proofs = (name, bytes) => {
           if (!verify(name, bytes)) return false;
@@ -578,12 +592,16 @@ export class MobileReplicaResources {
         this.failures.set(id, error instanceof Error ? error.message : String(error));
       }
     }
-    if (proofs)
+    if (proofs || restoredCount)
       this.diagnostics.emit("resource", "summary", {
         tables: ["resource_blobs"],
         count: examined,
+        scopeCount: restoredCount,
         checkedScopes: confirmed,
+        verifyMs,
+        durationMs: Math.round(performance.now() - started),
       });
+    this.objects.savePublished(context, local, this.published);
     const outstanding = page.queue.candidates;
     const pending = outstanding.size;
     const failed = [...this.failures]
@@ -603,16 +621,17 @@ export class MobileReplicaResources {
       allowed()
     ) {
       const check = this.downloads.prefetchCheck(this.check, allowed, () => withinBudget(examined));
-      const candidates = await this.endpoint.rows(
-        replicaResourcePageSql(
-          limit,
-          fact,
-          replicaResourcePrefetchSql(
-            this.objects.markedHashes(),
-            await this.factSql("resource_blobs.id", { requireReference: true })
-          ),
-          true
-        )
+      const candidates = await resourcePrefetchPage(
+        limit,
+        fact,
+        replicaResourcePrefetchSql(
+          this.objects.markedHashes(),
+          await this.factSql("resource_blobs.id", { requireReference: true })
+        ),
+        page.queue.recent,
+        sql => this.endpoint.rows(sql),
+        () =>
+          allowed() && !this.downloads.active && !context?.shouldYield?.() && withinBudget(examined)
       );
       let usedBytes = page.queue.usedBytes;
       for (const row of candidates) {

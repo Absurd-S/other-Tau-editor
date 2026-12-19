@@ -1,3 +1,4 @@
+import { Buffer } from "./bytes";
 import { replicaResourceLabel } from "./resource-facts";
 import { isLargeResourceFile } from "@tau/shared/sync-large-files";
 import { resourceReferenceId } from "@tau/db-schema/replication";
@@ -13,14 +14,28 @@ export function replicaResourcePageBudget() {
   return (examined: number) => examined === 0 || performance.now() < deadline;
 }
 
+type AccessTimes = Record<string, number>;
+
+export function resourceAccessTimes(value: unknown): AccessTimes {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const pairs = Object.entries(value);
+  return pairs.length <= 2048 &&
+    pairs.every(
+      ([id, time]) => /^[a-f0-9]{64}$/.test(id) && Number.isSafeInteger(time) && time >= 0
+    )
+    ? Object.fromEntries(pairs)
+    : {};
+}
+
 export interface ReplicaResourceInventory {
+  readonly recent?: AccessTimes;
   readonly usedBytes: number;
   readonly blobs: readonly string[];
   readonly chunks: readonly string[];
 }
 export function readReplicaResourceInventory(value: unknown): ReplicaResourceInventory {
   if (!value || typeof value !== "object") throw new Error("RESOURCE_CACHE_INVALID");
-  const { usedBytes, blobs, chunks } = value as Record<string, unknown>;
+  const { recent, usedBytes, blobs, chunks } = value as Record<string, unknown>;
   if (
     !Number.isSafeInteger(usedBytes) ||
     Number(usedBytes) < 0 ||
@@ -31,7 +46,12 @@ export function readReplicaResourceInventory(value: unknown): ReplicaResourceInv
     )
   )
     throw new Error("RESOURCE_CACHE_INVALID");
-  return { usedBytes: Number(usedBytes), blobs: blobs as string[], chunks: chunks as string[] };
+  return {
+    recent: resourceAccessTimes(recent),
+    usedBytes: Number(usedBytes),
+    blobs: blobs as string[],
+    chunks: chunks as string[],
+  };
 }
 
 export interface ReplicaUploadPolicy {
@@ -47,6 +67,7 @@ export interface PendingLargeUpload {
 }
 
 interface UploadQueue {
+  recent?: AccessTimes;
   candidates: Map<string, number>;
   usedBytes: number;
   reserved: Set<string>;
@@ -159,6 +180,7 @@ export class ReplicaResourceUploads {
         candidates,
         reserved: new Set(),
         usedBytes: files.usedBytes,
+        recent: files.recent,
         transfer: this.progress.page(candidates, context?.onProgress),
       };
       if (drain) generation.set(drain, queue);
@@ -273,27 +295,80 @@ export function replicaResourcePageSql(
   limit: number,
   fact: string,
   where: string | readonly string[],
-  prefetch = false
+  recent?: AccessTimes
 ): string {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > REPLICA_RESOURCE_PAGE_LIMIT)
     throw new Error("RESOURCE_INVALID: 资源同步分页超过预算");
   const keyed = typeof where !== "string";
+  const times = recent && JSON.stringify(recent).replaceAll("'", "''");
   const order = keyed
     ? "page.key"
-    : prefetch
-      ? "COALESCE(c.last_access,0) DESC,resource_blobs.rowid DESC"
+    : times
+      ? "COALESCE(access.value,c.last_access,0) DESC,resource_blobs.rowid DESC"
       : "resource_blobs.rowid";
   const source = keyed
     ? `json_each('${JSON.stringify(where).replaceAll("'", "''")}') page CROSS JOIN resource_blobs ON resource_blobs.id=page.value`
     : "resource_blobs";
-  return `WITH candidates AS MATERIALIZED(
+  return `WITH ${times ? `access AS MATERIALIZED (SELECT key,value FROM json_each('${times}')),` : ""} candidates AS MATERIALIZED(
     SELECT resource_blobs.id,COALESCE(length(CAST(manifest AS BLOB)),0)+256 AS bytes,
       ROW_NUMBER()OVER(ORDER BY ${order})AS position FROM ${source}
     LEFT JOIN replica_resource_cache c ON c.blob_id=resource_blobs.id
+    ${times ? "LEFT JOIN access ON access.key=resource_blobs.id" : ""}
     WHERE (${fact}) AND (${keyed ? "1" : where}) ORDER BY ${order} LIMIT ${limit}
   ),bounded AS(SELECT id,position,SUM(bytes)OVER(ORDER BY position)AS bytes FROM candidates)
   SELECT b.id,b.manifest FROM bounded JOIN resource_blobs b ON b.id=bounded.id
   WHERE bytes<=${4 * 1024 * 1024} OR position=1 ORDER BY position`;
+}
+
+// 先在合格候选中取最近访问的前一页，避免把整份访问记录塞进移动端的查询消息。
+export async function resourcePrefetchPage(
+  limit: number,
+  fact: string,
+  where: string,
+  recent: AccessTimes | undefined,
+  query: (sql: string) => Promise<Record<string, unknown>[]>,
+  canContinue: () => boolean = () => true
+) {
+  const times = resourceAccessTimes(recent);
+  let selected = times;
+  const ids = Object.keys(times);
+  // GC 条件和历史标记也占用端口预算。无法容纳完整条件时跳过可选预取。
+  const budget = 64 * 1024;
+  const page = (entries: AccessTimes) => replicaResourcePageSql(limit, fact, where, entries);
+  if (Buffer.byteLength(page({})) > budget) return [];
+  if (ids.length > 256 || Buffer.byteLength(page(times)) > budget) {
+    ids.sort((a, b) => times[b]! - times[a]!);
+    const eligible: { id: string; row: bigint }[] = [];
+    const filter = (batch: string[]) =>
+      `SELECT resource_blobs.id,CAST(resource_blobs.rowid AS TEXT) AS position FROM resource_blobs
+        LEFT JOIN replica_resource_cache c ON c.blob_id=resource_blobs.id
+        WHERE resource_blobs.id IN (SELECT value FROM json_each('${JSON.stringify(batch)}'))
+          AND (${fact}) AND (${where})`;
+    const bytesPerId = Buffer.byteLength(JSON.stringify(ids[0] ?? "")) + 1;
+    const capacity = Math.min(
+      256,
+      Math.floor((budget - Buffer.byteLength(filter([]))) / bytesPerId)
+    );
+    if (capacity < 1) return [];
+    for (let offset = 0; offset < ids.length; offset += capacity) {
+      if (offset >= 16 * capacity || !canContinue()) return [];
+      const batch = ids.slice(offset, offset + capacity);
+      const rows = await query(filter(batch));
+      for (const { id, position } of rows) {
+        if (typeof id !== "string" || typeof position !== "string" || !Object.hasOwn(times, id))
+          throw new Error("RESOURCE_INVALID");
+        eligible.push({ id, row: BigInt(position) });
+      }
+      const next = ids[offset + batch.length];
+      if (eligible.length >= limit && next && times[batch.at(-1)!] !== times[next]) break;
+    }
+    eligible.sort(
+      (a, b) => times[b.id]! - times[a.id]! || (a.row > b.row ? -1 : a.row < b.row ? 1 : 0)
+    );
+    selected = Object.fromEntries(eligible.slice(0, limit).map(({ id }) => [id, times[id]]));
+  }
+  const sql = page(selected);
+  return canContinue() && Buffer.byteLength(sql) <= budget ? query(sql) : [];
 }
 
 export function replicaResourcePrefetchSql(marked: readonly string[], referenced: string): string {

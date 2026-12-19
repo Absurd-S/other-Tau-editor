@@ -1501,27 +1501,18 @@ fn native_capture_ports() {
                 let mut execute = |request: &ResourceRequest| -> Result<serde_json::Value, String> {
                     library_resources::scope(&db, &request.scope)?;
                     match request.action {
-                        ResourceAction::Resolve => {
-                            if !request.background {
-                                pinned.insert(manifest.root_hash.clone());
-                                crate::replica_resource_cache::touch(&db, &manifest.root_hash)?;
-                            }
+                        ResourceAction::Resolve | ResourceAction::ResolveSession => {
                             if !crate::replica_resource_files::assemble(&root, &manifest, &check)? {
-                                db.execute(
-                                    "DELETE FROM resource_local_files WHERE blob_id=?1",
-                                    [&manifest.root_hash],
-                                )
-                                .map_err(|e| e.to_string())?;
+                                library_resources::forget_missing(&db, &manifest.root_hash)?;
                                 return Ok(serde_json::Value::Null);
                             }
-                            let file = crate::replica_resource_files::file_path(&root, &manifest);
-                            library_resources::remember(
+                            let file = library_resources::remember_resolution(
                                 &mut db,
-                                &request.scope,
+                                request,
                                 &source,
                                 &manifest,
-                                &file,
-                                false,
+                                &root,
+                                &mut pinned,
                             )?;
                             if input["crashAfter"] == true {
                                 std::process::exit(96);

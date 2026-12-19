@@ -5,6 +5,8 @@ import {
   REPLICA_RESOURCE_PAGE_LIMIT,
   replicaResourcePageBudget,
   replicaResourcePageSql,
+  resourceAccessTimes,
+  resourcePrefetchPage,
   replicaResourcePrefetchSql,
   ReplicaResourceDownloads,
   ReplicaResourceUploads,
@@ -54,6 +56,8 @@ const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest(
 type Check = () => void;
 interface CacheUse {
   readonly pinned: Set<string>;
+  recent?: Promise<Record<string, number>>;
+  saving?: Promise<void>;
   active: number;
   eviction?: Promise<number>;
 }
@@ -77,7 +81,8 @@ export class ReplicaResourceFiles {
   private readonly root?: string;
   private readonly objects?: ReplicaResourceObjects;
   private referencesPrepared = false;
-  private readonly published = new Set<string>();
+  private published = new Set<string>();
+  private publicationTarget?: string;
   private readonly uploads: ReplicaResourceUploads;
   get pendingLargeUploads() {
     return this.uploads.pendingLargeUploads;
@@ -159,15 +164,52 @@ export class ReplicaResourceFiles {
   private filePath(id: string) {
     return join(this.directory, "blobs", `${id}.bin`);
   }
-  private async refreshObjects(check: Check) {
+  private accessPath() {
+    const { source, epoch, actor } = this.store.configuration!;
+    const scope = digest(Buffer.from(JSON.stringify([this.db.name, source, epoch, actor])));
+    return join(this.directory, `.tau-access-${scope}.json`);
+  }
+  private async recentAccess(): Promise<Record<string, number>> {
+    if (!this.store.configuration) return {};
+    return (this.cacheUse.recent ??= (async () => {
+      const path = this.accessPath();
+      const info = await lstat(path);
+      if (!info.isFile() || info.size > 2048 * 96) return {};
+      return resourceAccessTimes(JSON.parse(await readFile(path, "utf8")));
+    })().catch(() => ({})));
+  }
+  private async touch(id: string, check: Check) {
+    if (!this.store.configuration) return;
+    const recent = await this.recentAccess();
+    this.checked(check);
+    recent[id] = Date.now();
+    const ids = Object.keys(recent);
+    if (ids.length > 2048) {
+      const oldest = ids.reduce((a, b) => (recent[a]! <= recent[b]! ? a : b));
+      delete recent[oldest];
+    }
+    // 只影响本机清理顺序。缓存写入失败不改变文件保护和已核验的读取结果。
+    const save = async () =>
+      this.atomic(this.accessPath(), Buffer.from(JSON.stringify(recent)), check);
+    this.cacheUse.saving = (this.cacheUse.saving ?? Promise.resolve())
+      .then(save)
+      .catch(() => undefined);
+    await this.cacheUse.saving;
+    this.checked(check);
+  }
+  private async refreshObjects(check: Check, noRemoteCollection = false) {
     if (!this.objects) throw new Error("资源尚未登记同步来源，原文件保留");
-    if (await this.objects.refresh(check)) {
-      this.published.clear();
+    const changed = await this.objects.refresh(check, noRemoteCollection);
+    if (changed || this.publicationTarget !== this.provider?.targetIdentity) {
+      this.publicationTarget = this.provider?.targetIdentity;
+      this.published = new Set();
       this.uploads.reset();
       this.failures.clear();
     }
   }
-  private rememberPublished(hash: string) {
+  private rememberPublished(hash: string, publication: Set<string>) {
+    if (publication !== this.published || this.publicationTarget !== this.provider?.targetIdentity)
+      return;
     this.published.add(hash);
     if (this.published.size > 4096) {
       const oldest = this.published.values().next().value;
@@ -520,17 +562,7 @@ export class ReplicaResourceFiles {
       this.checked(check);
       await this.remember(manifest, check);
       if (foreground) {
-        const ready = this.store.prepareWrite?.();
-        if (ready) await ready;
-        this.checked(check);
-        if (this.store.configuration)
-          this.store.write(db =>
-            db
-              .prepare(
-                "INSERT INTO replica_resource_cache VALUES(?,?,0) ON CONFLICT(blob_id)DO UPDATE SET last_access=excluded.last_access,evicted=0"
-              )
-              .run(id, Date.now())
-          );
+        if (foreground === true) await this.touch(id, check);
         this.cacheUse.pinned.add(id);
       }
       return this.filePath(id);
@@ -646,11 +678,17 @@ export class ReplicaResourceFiles {
     }
     await this.directories(check);
     const ready = await this.resolve(reference, check, false);
+    const publication = this.published;
     const read = objects.fileReader(requested === true, () => this.checked(check));
     let offset = 0;
     for (const part of manifest.chunks) {
       this.checked(check);
       if (upload && shouldYield?.()) return false;
+      if (ready && this.published.has(objects.name(part.sha256))) {
+        upload?.confirmed(part.size);
+        offset += part.size;
+        continue;
+      }
       let bytes = await this.chunk(part.sha256, part.size, check);
       if (!bytes && ready) {
         const local = await readLocalFileSlice(ready, offset, part.size);
@@ -676,7 +714,7 @@ export class ReplicaResourceFiles {
             });
           }
           this.checked(check);
-          if (published.available) this.rememberPublished(published.name);
+          if (published.available) this.rememberPublished(published.name, publication);
         }
         upload?.confirmed(part.size, uploaded);
       } else {
@@ -702,7 +740,7 @@ export class ReplicaResourceFiles {
           bytes: bytes.length,
           eventHash: part.sha256,
         });
-        if (published.available) this.rememberPublished(published.name);
+        if (published.available) this.rememberPublished(published.name, publication);
       }
       offset += part.size;
     }
@@ -738,13 +776,17 @@ export class ReplicaResourceFiles {
           );
           const candidates: { id: string; manifest: string }[] = [];
           if (usedBytes > this.quotaBytes) {
+            const recent = await this.recentAccess();
+            this.checked(check);
             const oldest = this.db
-              .prepare(`SELECT f.blob_id AS id FROM resource_local_files f
+              .prepare(`WITH recent AS MATERIALIZED (SELECT key,value FROM json_each(?))
+              SELECT f.blob_id AS id FROM resource_local_files f
               LEFT JOIN replica_resource_cache c ON c.blob_id=f.blob_id
-              ORDER BY COALESCE(c.last_access,0),f.blob_id`)
+              LEFT JOIN recent ON recent.key=f.blob_id
+              ORDER BY COALESCE(recent.value,c.last_access,0),f.blob_id`)
               .pluck();
             const read = this.db.prepare("SELECT manifest FROM resource_blobs WHERE id=?").pluck();
-            for (const id of oldest.iterate() as Iterable<string>) {
+            for (const id of oldest.iterate(JSON.stringify(recent)) as Iterable<string>) {
               if (this.cacheUse.pinned.has(id)) continue;
               const manifest = read.get(id) as string | undefined;
               if (manifest === undefined) continue;
@@ -771,12 +813,15 @@ export class ReplicaResourceFiles {
               return 0;
             const manifest = this.manifest(id);
             if (!manifest || isUnavailableResource(manifest)) return 0;
-            this.store.write(db => {
+            const evicted = this.store.write(db => {
+              if (!db.prepare("DELETE FROM resource_local_files WHERE blob_id=?").run(id).changes)
+                return false;
               db.prepare(
                 "INSERT INTO replica_resource_cache VALUES(?,0,1) ON CONFLICT(blob_id)DO UPDATE SET evicted=1"
               ).run(id);
-              db.prepare("DELETE FROM resource_local_files WHERE blob_id=?").run(id);
+              return true;
             });
+            if (!evicted) return 0;
             let freed = 0;
             for (const path of [
               this.filePath(id),
@@ -848,6 +893,7 @@ export class ReplicaResourceFiles {
     limit = REPLICA_RESOURCE_PAGE_LIMIT,
     context?: ReplicaResourceSyncContext
   ): Promise<ReplicaResourceProgress> {
+    const started = performance.now();
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > REPLICA_RESOURCE_PAGE_LIMIT)
       throw new Error("资源同步分页超过预算");
     this.checked(check);
@@ -868,11 +914,18 @@ export class ReplicaResourceFiles {
     let refreshed = false;
     const refresh = async () => {
       if (refreshed) return;
-      await this.refreshObjects(check);
+      await this.refreshObjects(check, context?.noRemoteCollection);
       refreshed = true;
     };
     // 路径见证先刷新，避免旧发布回执使本机原件漏传到退役后的新名字。
     await refresh();
+    const restored = this.objects?.restorePublished(context, this.directory);
+    const restoredCount = restored?.size ?? 0;
+    if (restored) {
+      this.published = restored;
+      this.uploads.reset();
+      this.failures.clear();
+    }
     const page = await this.uploads.page(
       limit,
       context,
@@ -932,6 +985,14 @@ export class ReplicaResourceFiles {
       const stopped = results.find(result => result.status === "rejected");
       if (stopped?.status === "rejected") throw stopped.reason;
     }
+    if (examined || restoredCount)
+      this.store.diagnostics?.emit("resource", "summary", {
+        tables: ["resource_blobs"],
+        count: examined,
+        scopeCount: restoredCount,
+        durationMs: Math.round(performance.now() - started),
+      });
+    this.objects?.savePublished(context, this.directory, this.published);
     const outstanding = page.queue.candidates;
     const pending = outstanding.size;
     const failed = [...this.failures]
@@ -956,21 +1017,26 @@ export class ReplicaResourceFiles {
         () => withinBudget(examined)
       );
       if (!this.objects) throw new Error("资源尚未登记同步来源，原文件保留");
-      const candidates = this.db
-        .prepare(
-          replicaResourcePageSql(
-            limit,
-            fact,
-            replicaResourcePrefetchSql(
-              this.objects.markedHashes(),
-              replicaResourceFactSql(this.db, "resource_blobs.id", { requireReference: true })
-            ),
-            true
-          )
-        )
-        .all() as { id: string }[];
+      const candidates = await resourcePrefetchPage(
+        limit,
+        fact,
+        replicaResourcePrefetchSql(
+          this.objects.markedHashes(),
+          replicaResourceFactSql(this.db, "resource_blobs.id", { requireReference: true })
+        ),
+        await this.recentAccess(),
+        async sql => {
+          await yieldTask();
+          this.checked(check);
+          if (!allowed() || this.downloads.active || context?.shouldYield?.()) return [];
+          return this.db.prepare(sql).all() as Record<string, unknown>[];
+        },
+        () =>
+          allowed() && !this.downloads.active && !context?.shouldYield?.() && withinBudget(examined)
+      );
       let usedBytes = page.queue.usedBytes;
       for (const { id } of candidates) {
+        if (typeof id !== "string") throw new Error("RESOURCE_INVALID");
         try {
           prefetchCheck();
           const manifest = this.manifest(id);

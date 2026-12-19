@@ -127,6 +127,26 @@ fn cache_eviction_preserves_pins_and_commit_failure_then_keeps_manifest_for_refe
     );
     db.execute_batch("DROP TRIGGER cache_commit_failure")
         .unwrap();
+    library_resources::forget_missing(&db, &manifest.root_hash).unwrap();
+    assert_eq!(
+        cache::evict(
+            &mut db,
+            &directory.0,
+            &root,
+            &manifest,
+            &HashSet::new(),
+            &check
+        )
+        .unwrap(),
+        0
+    );
+    assert!(verify(&root, &manifest, &check).unwrap());
+    assert!(!db
+        .prepare("SELECT 1 FROM replica_resource_cache WHERE evicted=1")
+        .unwrap()
+        .exists([])
+        .unwrap());
+    library_resources::remember(&mut db, &scope, "library", &manifest, &input, false).unwrap();
     assert_eq!(
         cache::evict(
             &mut db,
@@ -205,7 +225,26 @@ fn background_resource_receipt_keeps_capture_tail_and_preserves_access_and_evict
         .unwrap();
     let before = crate::database::replica_commit::token(&db).unwrap();
     let actual = file_path(&root, &manifest);
-    library_resources::remember(&mut db, &scope, "library", &manifest, &actual, false).unwrap();
+    // iPhone 自动恢复对话图片时，额外的访问时间写入曾导致整库重放。
+    let mut request = library_resources::ResourceRequest {
+        scope: scope.clone(),
+        action: library_resources::ResourceAction::ResolveSession,
+        reference: format!("tau-resource:{}", manifest.root_hash),
+        chunk: None,
+        bytes: None,
+        background: false,
+    };
+    let mut pinned = std::collections::HashSet::new();
+    library_resources::remember_resolution(
+        &mut db,
+        &request,
+        "library",
+        &manifest,
+        &root,
+        &mut pinned,
+    )
+    .unwrap();
+    assert!(pinned.contains(&manifest.root_hash));
     let after = crate::database::replica_commit::token(&db).unwrap();
     let batch: i64 = db
         .query_row("SELECT max(id) FROM replica_capture_batches", [], |row| {
@@ -225,26 +264,87 @@ fn background_resource_receipt_keeps_capture_tail_and_preserves_access_and_evict
         crate::replica_resource_cache::inventory(&db, &root, &Default::default(), &directory.0)
             .unwrap();
     assert_eq!(inventory["candidates"][0]["id"], manifest.root_hash);
-    crate::replica_resource_cache::touch(&db, &manifest.root_hash).unwrap();
-    let accessed: i64 = db
-        .query_row(
-            "SELECT last_access FROM replica_resource_cache",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(accessed > 0);
-    db.execute("UPDATE replica_resource_cache SET evicted=1", [])
-        .unwrap();
+    let other = directory.0.join("resources/other");
+    fs::write(&other, b"recent in legacy database").unwrap();
+    let second = import(&root, &other, &check).unwrap();
+    library_resources::remember(&mut db, &scope, "library", &second, &other, true).unwrap();
+    db.execute(
+        "INSERT INTO replica_resource_cache VALUES(?1,123,0)",
+        [&second.root_hash],
+    )
+    .unwrap();
+    let coldest = |db: &Connection| {
+        crate::replica_resource_cache::inventory(db, &root, &Default::default(), &directory.0)
+            .unwrap()["candidates"][0]["id"]
+            .clone()
+    };
+    assert_eq!(coldest(&db), manifest.root_hash);
+    let before_open = crate::database::replica_commit::token(&db).unwrap();
+    request.action = library_resources::ResourceAction::Resolve;
+    library_resources::remember_resolution(
+        &mut db,
+        &request,
+        "library",
+        &manifest,
+        &root,
+        &mut pinned,
+    )
+    .unwrap();
+    assert_eq!(
+        crate::database::replica_commit::token(&db).unwrap(),
+        before_open
+    );
+    assert_eq!(coldest(&db), second.root_hash);
+    let access = fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.file_name().to_string_lossy().starts_with("access-"))
+        .unwrap()
+        .path();
+    fs::write(&access, b"{").unwrap();
+    assert_eq!(coldest(&db), manifest.root_hash);
+    fs::remove_file(access).unwrap();
+    assert_eq!(coldest(&db), manifest.root_hash);
+    // 实际淘汰和重新下载各有一笔路径变化，都必须续接此前的核验。
+    db.execute(
+        "INSERT INTO replica_resource_cache VALUES(?1,123,0)",
+        [&manifest.root_hash],
+    )
+    .unwrap();
+    let before_eviction = crate::database::replica_commit::token(&db).unwrap();
+    crate::replica_resource_cache::evict(
+        &mut db,
+        &directory.0,
+        &root,
+        &manifest,
+        &Default::default(),
+        &check,
+    )
+    .unwrap();
+    let after_eviction = crate::database::replica_commit::token(&db).unwrap();
+    assert_eq!(
+        crate::database::capture::continuation_batches(&before_eviction, &after_eviction)
+            .unwrap()
+            .len(),
+        1
+    );
+    import(&root, &input, &check).unwrap();
     library_resources::remember(&mut db, &scope, "library", &manifest, &actual, false).unwrap();
+    let after_restore = crate::database::replica_commit::token(&db).unwrap();
+    assert_eq!(
+        crate::database::capture::continuation_batches(&before_eviction, &after_restore)
+            .unwrap()
+            .len(),
+        2
+    );
     assert_eq!(
         db.query_row(
-            "SELECT last_access,evicted FROM replica_resource_cache",
-            [],
+            "SELECT last_access,evicted FROM replica_resource_cache WHERE blob_id=?1",
+            [&manifest.root_hash],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
         )
         .unwrap(),
-        (accessed, 0)
+        (123, 0)
     );
     db.execute_batch("CREATE TEMP TRIGGER reject_receipt_write BEFORE INSERT ON resource_local_files BEGIN SELECT RAISE(ABORT,'unexpected resource receipt write');END").unwrap();
     let before = crate::database::replica_commit::token(&db).unwrap();
@@ -1125,6 +1225,7 @@ fn native_resource_ports() {
             use crate::library_resources::{ResourceAction, ResourceRequest};
             let action = match input["action"].as_str().unwrap() {
                 "resolve" => ResourceAction::Resolve,
+                "resolveSession" => ResourceAction::ResolveSession,
                 "read" => ResourceAction::ReadChunk,
                 "install" => ResourceAction::InstallChunk,
                 "quarantineChunk" => ResourceAction::QuarantineChunk,
@@ -1143,17 +1244,18 @@ fn native_resource_ports() {
             let mut execute = |request: &ResourceRequest| -> Result<serde_json::Value, String> {
                 library_resources::scope(&db, &request.scope)?;
                 match request.action {
-                    ResourceAction::Resolve => {
-                        if !request.background {
-                            pinned.insert(manifest.root_hash.clone());
-                            crate::replica_resource_cache::touch(&db, &manifest.root_hash)?;
-                        }
+                    ResourceAction::Resolve | ResourceAction::ResolveSession => {
                         if !assemble(&root, &manifest, &check)? {
+                            library_resources::forget_missing(&db, &manifest.root_hash)?;
                             return Ok(serde_json::Value::Null);
                         }
-                        let path = file_path(&root, &manifest);
-                        library_resources::remember(
-                            &mut db, &scope, "library", &manifest, &path, false,
+                        let path = library_resources::remember_resolution(
+                            &mut db,
+                            request,
+                            "library",
+                            &manifest,
+                            &root,
+                            &mut pinned,
                         )?;
                         Ok(json!(path.to_string_lossy()))
                     }

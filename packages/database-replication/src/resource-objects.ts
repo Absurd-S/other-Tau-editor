@@ -5,7 +5,11 @@ import {
   type ReplicaResourceLifecycle,
   type VerifiedReplicaResourceGcMark,
 } from "./resource-gc-lifecycle";
-import { ReplicaProviderSessionChanged, type ReplicaObjectProvider } from "./transport";
+import {
+  ReplicaProviderSessionChanged,
+  type ReplicaObjectProvider,
+  type ReplicaResourceSyncContext,
+} from "./transport";
 import { createHash } from "./crypto";
 import { Buffer } from "./bytes";
 import type { ReplicaLocalResourceGcPlan } from "./resource-gc-fence";
@@ -23,6 +27,8 @@ const invalid = (): never => {
 /** 原字节从已知来源取回，写入只用当前名字；远端缺失旧标记不能撤销本会话的退役见证。 */
 export class ReplicaResourceObjects {
   private lifecycle: ReplicaResourceLifecycle | undefined;
+  private publication?: ReplicaResourceSyncContext["publication"];
+  private publicationScope?: string;
   constructor(
     private readonly scope: { readonly source: string; readonly epoch: string },
     private readonly provider: ReplicaObjectProvider,
@@ -52,6 +58,49 @@ export class ReplicaResourceObjects {
   }
   name(sha256: string): string {
     return this.current().object(sha256);
+  }
+  private scopeDigest(target: string, local: string) {
+    return bytesHash(Buffer.from(JSON.stringify([target, local, this.current().digest])));
+  }
+  // 只恢复目标中已确认的不可变对象，本机文件是否可读仍须由各端独立核对。
+  restorePublished(context: ReplicaResourceSyncContext | undefined, local: string) {
+    if (!context || context.continuation) return;
+    const next = context.publication;
+    if (next === this.publication && !next) return;
+    const scope = next && this.scopeDigest(next.target, local);
+    if (next === this.publication && scope === this.publicationScope) return;
+    this.publication = next;
+    this.publicationScope = scope;
+    if (
+      !next?.receipt ||
+      next.target !== this.provider.targetIdentity ||
+      this.provider.isCurrent?.() === false ||
+      next.receipt.scope !== scope
+    )
+      return new Set<string>();
+    return new Set(next.receipt.chunks.map(hash => this.name(hash)));
+  }
+  savePublished(
+    context: ReplicaResourceSyncContext | undefined,
+    local: string,
+    published: ReadonlySet<string>
+  ) {
+    const current = context?.publication;
+    if (
+      !current ||
+      current !== this.publication ||
+      current.target !== this.provider.targetIdentity ||
+      this.provider.isCurrent?.() === false ||
+      !this.publicationScope ||
+      this.scopeDigest(current.target, local) !== this.publicationScope
+    )
+      return;
+    const chunks: string[] = [];
+    for (const name of published) {
+      const hash = name.slice(-68, -4);
+      if (/^[a-f0-9]{64}$/.test(hash) && name === this.name(hash)) chunks.push(hash);
+    }
+    current.receipt = chunks.length ? { scope: this.publicationScope, chunks } : undefined;
   }
   marked(sha256: string): boolean {
     return (

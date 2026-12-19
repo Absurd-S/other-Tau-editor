@@ -3,6 +3,8 @@ import type { ReplicaSyncProgress } from "@tau/database-replication/progress";
 import { ReplicaResourceObjects } from "@tau/database-replication/resource-objects";
 import {
   type ReplicaUploadPolicy,
+  resourcePrefetchPage,
+  replicaResourcePrefetchSql,
   ReplicaResourceDownloads,
   ReplicaResourceUploads,
 } from "@tau/database-replication/resource-sync-page";
@@ -255,6 +257,7 @@ async function fixture(
   gets.length = 0;
   return {
     resources,
+    provider,
     inventoryReads: () => inventoryReads,
     target,
     references,
@@ -279,6 +282,74 @@ async function fixture(
     },
   };
 }
+
+it.each(["desktop", "mobile"] as const)(
+  "%s 重开只复核有变更的云端分片，目录重建后补回丢失的原件",
+  async backend => {
+    // 真机每次重开都为同一批已发布分片重新请求证明。
+    const f = await fixture(backend);
+    const bytes = [Buffer.from("first local file"), Buffer.from("second local file")];
+    for (const [index, item] of bytes.entries()) await f.importLocal(String(index), item);
+    const names = bytes.map(
+      item => libraryObjectRoot("library", "epoch") + "resources/chunks/" + hash(item) + ".bin"
+    );
+    const changes: string[] = [];
+    let deleted = false;
+    const provider: ReplicaObjectProvider = {
+      ...f.provider,
+      targetIdentity: "verified-library",
+      async index(_scope, receipt, prefixes) {
+        const baseline = !receipt || deleted;
+        const rebuild = deleted ? ("deleted" as const) : undefined;
+        deleted = false;
+        return {
+          binding: "a".repeat(64),
+          cursor: String(changes.length),
+          baseline,
+          rebuild,
+          names: baseline
+            ? [...f.objects.keys()].filter(name =>
+                prefixes?.some(prefix => name.startsWith(prefix))
+              )
+            : changes.slice(Number(receipt.cursor)),
+        };
+      },
+    };
+    Object.assign(f.provider, provider);
+    const open = () => {
+      const files =
+        f.resources instanceof MobileReplicaResources
+          ? f.resources
+          : new ReplicaResourceFiles(f.target, f.cache, provider);
+      if (files instanceof MobileReplicaResources) files.resetPublication();
+      const sync = new AutomaticReplicaSync(f.target, provider, 1, undefined, (check, context) =>
+        files instanceof MobileReplicaResources
+          ? files.sync(undefined, context)
+          : files.sync(check, undefined, context)
+      );
+      cleanup.push(() => sync.stop());
+      return sync;
+    };
+    const initial = open();
+    await initial.syncNow();
+    await initial.stop();
+    for (const [index, name] of names.entries()) expect(f.objects.get(name)).toEqual(bytes[index]);
+    f.transfers.length = 0;
+    const cold = open();
+    await cold.syncNow();
+    expect(f.transfers).toEqual([]);
+    changes.push(names[0]);
+    await cold.syncNow();
+    expect(f.transfers).toEqual([{ kind: "get", name: names[0] }]);
+    f.objects.delete(names[1]);
+    deleted = true;
+    await cold.syncNow();
+    expect(f.objects.get(names[1])).toEqual(bytes[1]);
+    expect(f.transfers.filter(item => item.kind === "put")).toEqual([
+      { kind: "put", name: names[1] },
+    ]);
+  }
+);
 
 it("同页附件仅复用本轮匹配的证明，坏片回读失败也不覆盖原件", async () => {
   const first = Buffer.from("first");
@@ -613,6 +684,76 @@ it.each(["desktop", "mobile"] as const)(
     expect(f.gets).toEqual(remoteChunkNames[1]);
   },
   60000
+);
+
+// 大量回收标记曾与访问时间一起撑爆移动端查询预算，不能通过去掉回收条件来缩短查询。
+it("预取在端口预算内保留回收过滤，并为新收件让行", async () => {
+  const db = new Database(":memory:");
+  try {
+    db.exec(schema);
+    const keys = Array.from({ length: 2048 }, (_, i) => hash(Buffer.from(String(i))));
+    const times = Object.fromEntries(keys.map((key, i) => [key, i + 1]));
+    const blocked = keys.at(-1)!;
+    const eligible = keys.at(-2)!;
+    const insert = db.prepare("INSERT INTO resource_blobs VALUES(?,?)");
+    for (const key of [blocked, eligible])
+      insert.run(key, JSON.stringify({ rootHash: key, chunks: [{ sha256: key }] }));
+    const where = replicaResourcePrefetchSql(keys.slice(-1).concat(keys.slice(0, 767)), "0");
+    const query = async (sql: string) => {
+      if (Buffer.byteLength(sql) > 64 * 1024) throw new Error("REPLICA_QUERY_INVALID");
+      return db.prepare(sql).all() as Record<string, unknown>[];
+    };
+    expect((await resourcePrefetchPage(1, "1", where, times, query)).map(r => r.id)).toEqual([
+      eligible,
+    ]);
+    let interrupted = false;
+    expect(
+      await resourcePrefetchPage(
+        1,
+        "1",
+        where,
+        times,
+        async sql => {
+          const rows = await query(sql);
+          interrupted = true;
+          return rows;
+        },
+        () => !interrupted
+      )
+    ).toEqual([]);
+    expect(interrupted).toBe(true);
+  } finally {
+    db.close();
+  }
+});
+
+// 最近访问改存本机缓存后，预取仍按旧列排序会在空间不足时漏掉用户刚打开的附件。
+it.each(["desktop", "mobile"] as const)(
+  "%s 手动访问不改主库，缺失后优先预取最近访问项",
+  async backend => {
+    const f = await fixture(backend, 3, 100, 300);
+    const reference = required(f.references[0]);
+    const id = resourceReferenceId(reference);
+    const file = required(await f.resources.resolve(reference));
+    const stamp = () => [
+      f.db.pragma("data_version", { simple: true }),
+      f.db.prepare("SELECT total_changes()").pluck().get(),
+    ];
+    const before = stamp();
+    await f.resources.resolve(reference);
+    expect(stamp()).toEqual(before);
+    rmSync(file);
+    const manifest = JSON.parse(
+      f.db.prepare("SELECT manifest FROM resource_blobs WHERE id=?").pluck().get(id) as string
+    );
+    rmSync(join(f.cache, "chunks", manifest.chunks[0].sha256 + ".part"), { force: true });
+    f.db.prepare("DELETE FROM resource_local_files WHERE blob_id=?").run(id);
+    f.gets.length = 0;
+    f.resources.configure("idle-prefetch");
+    expect(await f.sync()).toMatchObject({ pending: 0, failed: [] });
+    expect(f.gets[0]).toContain(manifest.chunks[0].sha256);
+    expect(readFileSync(file)).toEqual(f.originals[0]);
+  }
 );
 
 it.each(["desktop", "mobile"] as const)(
