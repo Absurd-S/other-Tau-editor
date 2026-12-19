@@ -92,7 +92,8 @@ async function createWorkerClient(
   }),
   onProgress: ReplicaProgressListener | undefined = mode === "upgrade"
     ? reportUpgradeProgress
-    : undefined
+    : undefined,
+  waitForContent?: () => Promise<boolean>
 ) {
   check();
   if (signal?.aborted) throw new Error("REPLICA_CLOSED: 规划工作线程已取消");
@@ -664,10 +665,21 @@ async function createWorkerClient(
         const trackCommit =
           data.command === "replica_changeset_transfer" &&
           Reflect.get(incoming, "command") === "commit";
-        const value = await trackLibraryRequest(
-          transport<unknown>(data.command, { payload }),
-          data.command
-        );
+        const invokeRequest = () =>
+          trackLibraryRequest(transport<unknown>(data.command, { payload }), data.command);
+        let value = await invokeRequest();
+        if (
+          data.command === "replica_capture_observe" &&
+          value &&
+          typeof value === "object" &&
+          Reflect.get(value, "pending") === true &&
+          waitForContent &&
+          (await waitForContent())
+        ) {
+          // 等待期间原生水位已经可能变化。只使用重新读取的队列和水位，后续仍由原生提交复核。
+          active();
+          value = await invokeRequest();
+        }
         if (data.command === "replica_capture_observe" && value && typeof value === "object") {
           if (Reflect.get(value, "pending") === true) {
             const remaining: unknown = Reflect.get(value, "pendingBatches");
@@ -837,7 +849,8 @@ export async function createMobileReplicaWorker(
     epoch: scope.configuration.epoch,
     actor: scope.configuration.actor,
   }),
-  onProgress?: ReplicaProgressListener
+  onProgress?: ReplicaProgressListener,
+  waitForContent?: () => Promise<boolean>
 ) {
   const client = await createWorkerClient(
     "open",
@@ -848,7 +861,8 @@ export async function createMobileReplicaWorker(
     signal,
     checkpointProvider,
     diagnostics,
-    onProgress
+    onProgress,
+    waitForContent
   );
   const { request, close, active, listeners } = client;
   try {

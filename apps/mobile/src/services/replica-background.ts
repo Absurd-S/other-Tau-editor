@@ -338,21 +338,27 @@ export function startMobileReplicaBackground(
         stopWaiting?.();
         stopWaiting = undefined;
       };
-      const wake = () => {
+      const wake = (preparedSince?: number) => {
         clearWake();
-        if (!lease.closed && owner === currentOwner) host.localCommitted();
+        if (!lease.closed && owner === currentOwner) host.localCommitted(preparedSince);
       };
       const captured = () => {
         if (lease.closed || owner !== currentOwner) return;
         if (!preparation || !isMobileForeground() || host.status.phase === "syncing") return wake();
         if (wakeTimer !== undefined) return;
+        const since = Date.now();
         // 原生提交事件可能先于正文保存回执。让正文和紧随其后的历史、资源一起进入捕获。
         wakeTimer = setTimeout(() => {
           const work = preparation();
           if (!work?.subscribe || !work.pending()) return wake();
-          wakeTimer = setTimeout(wake, 2000);
+          host.preparingLocalCommit();
+          // 连续编辑仍在生成清单时给当前任务一次收尾机会，缺件或失败不延长等待。
+          wakeTimer = setTimeout(() => {
+            if (work.running?.()) wakeTimer = setTimeout(wake, 2000);
+            else wake();
+          }, 2000);
           stopWaiting = work.subscribe(() => {
-            if (!work.pending()) wake();
+            if (!work.pending()) wake(since);
           });
         }, 32);
       };

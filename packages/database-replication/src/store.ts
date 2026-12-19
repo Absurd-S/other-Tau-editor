@@ -3810,6 +3810,16 @@ export class ReplicaStore {
     return this.state().next_sequence.toString();
   }
   async preparePeerHorizon(only?: "records"): Promise<void> {
+    if (!only) return this.readPeerHorizon();
+    try {
+      await this.readPeerHorizon(only);
+    } catch (error) {
+      // 仅设备声明的只读选择与本机写入相撞时，放弃旧结果，按当前连接重读一次，避免整轮网络退避。
+      if (!(error instanceof Error && error.message === "REPLICA_PLAN_STALE")) throw error;
+      await this.readPeerHorizon(only);
+    }
+  }
+  private async readPeerHorizon(only?: "records"): Promise<void> {
     const planner = this.#incrementalPlanner;
     if (!this.#backgroundVerification || !planner?.horizon) return;
     this.assertActive();

@@ -322,7 +322,7 @@ it("同代升级复用已接纳清单，缺索引时只补原包，不重发已�
   }
 });
 
-it.each(["会话内重试", "重启后续传", "临时目录追赶"])(
+it.each(["会话内重试", "重启后续传", "临时目录追赶", "归档中本机编辑"])(
   "%s 先收普通增量，拒绝损坏的缓存页且不重发归档事件",
   async mode => {
     const left = new ReplicaDriver(),
@@ -349,6 +349,15 @@ it.each(["会话内重试", "重启后续传", "临时目录追赶"])(
     const cache = resolve(directory, "pages");
     const reopen = mode === "重启后续传";
     const indexed = mode === "临时目录追赶";
+    const editing = mode === "归档中本机编辑";
+    let localName: string | undefined;
+    let resumedPage: string | undefined;
+    if (editing)
+      Object.assign(b, {
+        async settleLocal() {
+          return { pending: b.localPending(), sequence: b.localSequence(), backlog: b.backlog() };
+        },
+      });
     let concurrent: string | undefined;
     let baseline: Set<string> | undefined;
     let notify: (() => void) | undefined;
@@ -404,8 +413,16 @@ it.each(["会话内重试", "重启后续传", "临时目录追赶"])(
                 concurrent = sender.eventsRoot + bytesHash(frame) + ".bin";
                 provider.values.set(concurrent, frame);
               }
-              notify?.();
+              // iPhone 在归档中收到本机写入通知后，曾等到整批归档读完才发送正文。
+              if (editing && !localName) {
+                b.write(db => db.exec("INSERT INTO entries(title)VALUES('local')"));
+                const frame = b.frames().at(-1);
+                if (!frame) throw new Error("未生成本机事件");
+                localName = sender.eventsRoot + bytesHash(frame) + ".bin";
+              } else notify?.();
             }
+            if (editing && name === resumedPage)
+              expect(localName && provider.values.has(localName)).toBe(true);
             return provider.get(name);
           },
         },
@@ -457,6 +474,7 @@ it.each(["会话内重试", "重启后续传", "临时目录追赶"])(
       const lastBytes = provider.values.get(lastName);
       if (!lastBytes) throw new Error("缺少末页");
       if (!reopen) wakeOn = pageName(pages[1].hash);
+      if (editing) resumedPage = pageName(pages[4].hash);
       provider.values.set(lastName, lastBytes.slice(1));
       await expect(receiver.start()).rejects.toThrow("REPLICA_ROLLUP_INVALID");
       expect(b.rollupReceipt()).toBeUndefined();
@@ -505,7 +523,9 @@ it.each(["会话内重试", "重启后续传", "临时目录追赶"])(
         expect(reads).toContain(pageName(part.hash));
       expect(reads).toContain(name);
       expect(reads.indexOf(lastName)).toBeGreaterThan(reads.indexOf(name));
-      expect(provider.puts.filter(key => key.includes("/events/"))).toEqual([]);
+      expect(provider.puts.filter(key => key.includes("/events/"))).toEqual(
+        editing ? [localName] : []
+      );
       if (indexed) {
         // 冷重开时目录没有变化就不再取归档，但新的清单仍必须被发现并接纳。
         await receiver.stop();

@@ -36,6 +36,7 @@ import type { WorkerReplicaOptions } from "./replica-worker/protocol";
 type MobileReplicaProvider = ReplicaObjectProvider & { close?(): Promise<void> };
 export interface ReplicaContentPreparation {
   pending(): boolean;
+  running?(): boolean;
   subscribe?(listener: () => void): () => void;
   flush(check: () => void): Promise<void>;
 }
@@ -423,9 +424,56 @@ export class MobileReplicaHost {
       else this.publishLocalPending(pendingLocal);
     } else await this.session?.sync.refreshPending();
   }
-  localCommitted(): void {
+  // 收件检查也会触发原生捕获。正文和清单之间抢走半批会让下一次提交失去连续的核验依据。
+  private async waitForContent(signal: AbortSignal): Promise<boolean> {
+    if (
+      !this.session ||
+      this.background ||
+      !this.wanted ||
+      !isMobileForeground() ||
+      this.state.phase !== "syncing" ||
+      signal.aborted
+    )
+      return false;
+    const work = this.registration.preparation?.();
+    if (!work?.subscribe) return false;
+    // 原生通知可能略早于保存回执，先让正文准备队列收到本次修改。
+    if (!work.pending()) await new Promise<void>(resolve => setTimeout(resolve, 32));
+    if (
+      signal.aborted ||
+      this.background ||
+      work !== this.registration.preparation?.() ||
+      !work.pending()
+    )
+      return false;
+    await new Promise<void>(resolve => {
+      const done = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", done);
+        unsubscribe?.();
+        resolve();
+      };
+      const timer = setTimeout(done, 1200);
+      signal.addEventListener("abort", done, { once: true });
+      const unsubscribe = work.subscribe?.(() => {
+        if (!work.pending()) done();
+      });
+    });
+    return true;
+  }
+  preparingLocalCommit(): void {
+    if (!this.closed && !this.background && this.wanted)
+      void this.session?.sync.preparingLocalCommit().catch(() => undefined);
+  }
+  localCommitted(preparedSince?: number): void {
     this.check();
-    if (this.session) this.session.sync.localCommitted();
+    const { pendingLocal, scope } = this.registration;
+    if (this.session)
+      this.session.sync.localCommitted(
+        preparedSince !== undefined && pendingLocal
+          ? { since: preparedSince, pending: () => pendingLocal(scope) }
+          : undefined
+      );
     else this.publishLocalPending(true);
   }
   async syncNow(approved: readonly string[] = []): Promise<void> {
@@ -669,7 +717,8 @@ export class MobileReplicaHost {
             // 本机捕获也可能在设备检查中触发整库核验，保留当前轮次和已观测的状态。
             if (this.state.phase === "syncing" && progress.stage === "verifying-facts")
               this.publish({ ...this.state, quietCheck: undefined, progress });
-          }
+          },
+          () => this.waitForContent(controller.signal)
         );
         check();
         await this.registration.ready?.();

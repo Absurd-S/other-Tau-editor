@@ -414,8 +414,9 @@ export class LocalContentPreparation {
           this.replay.calculate
         );
       let result = await prepare();
-      // 连续保存可能超过一页。已有进展时再取一页，避免同一篇正文等到下一轮。
-      if (!result.prepared && recent && !this.changedIds.has(id) && trace.resources?.versions) {
+      // 连续编辑的清单与正文一起交给同步，换头、缺件或达到本轮预算时让出。
+      for (let page = 1; page < 4 && recent && !result.prepared; page++) {
+        if (this.changedIds.has(id) || !trace.resources?.versions) break;
         check();
         result = await prepare();
       }

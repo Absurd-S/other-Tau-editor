@@ -143,6 +143,7 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
     // 系统唤醒不触发 visibilitychange，直接接续当前库已知的正文任务。
     preparation.current = {
       pending: () => !!(earlyChanges.size || worker?.hasChanges || preparingChanges),
+      running: () => preparingChanges,
       subscribe(listener) {
         listeners.add(listener);
         return () => {

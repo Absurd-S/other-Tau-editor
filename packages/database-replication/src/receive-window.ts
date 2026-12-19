@@ -14,7 +14,10 @@ export async function* receiveWindow<T>(
 ) {
   const pending = new Map<number, Promise<Result>>();
   // 上一批还未结束的只读请求仍占一个最大帧预算。
-  const capacity = outstandingRead ? 3 : 4;
+  const base = outstandingRead ? 3 : 4;
+  const backlog = batch && !outstandingRead && records.length >= 2 * intakeLimit;
+  let capacity = base;
+  let smallReads = 0;
   let next = 0,
     active = 0,
     reserved = 0,
@@ -32,6 +35,7 @@ export async function* receiveWindow<T>(
       if (record === undefined) throw new Error("复制接收窗口缺失对象");
       active++;
       reserved += frameLimit;
+      const started = Date.now();
       const request = Promise.resolve()
         .then(() => {
           check();
@@ -39,6 +43,17 @@ export async function* receiveWindow<T>(
         })
         .then(frame => {
           reserved += frame.byteLength - frameLimit;
+          // 大包或慢响应后，先回到常规并发再重新采样。在途请求仍按最大帧预留。
+          if (backlog) {
+            if (frame.byteLength > 64 * 1024 || Date.now() - started >= 2000) {
+              smallReads = 0;
+              capacity = base;
+            } else if (active <= capacity) {
+              smallReads++;
+              if (smallReads === 4) capacity = 8;
+              if (smallReads === 12) capacity = 12;
+            }
+          }
           return { frame };
         })
         .catch((error: unknown) => {

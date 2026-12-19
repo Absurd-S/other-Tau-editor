@@ -11,6 +11,7 @@ export interface ReplicaTransferReceipt extends ReplicaIndexCursor {
   readonly frameCursor: string;
   readonly maintenance: boolean;
   readonly archive?: { readonly id: string; readonly names: string; readonly collection: boolean };
+  readonly resources?: { readonly scope: string; readonly chunks: readonly string[] };
 }
 
 export interface ReplicaIndex {
@@ -25,10 +26,15 @@ export interface ReplicaIndex {
 
 const digest = (input: unknown) => createHash("sha256").update(canonicalJson(input)).digest("hex");
 
-export function sealTransferReceipt({ archive, ...value }: ReplicaTransferReceipt) {
+export function sealTransferReceipt({ archive, resources, ...value }: ReplicaTransferReceipt) {
   const hash = digest(value);
-  // 旧客户端仍能读取原游标。附加摘要失效只需重新检查归档目录。
-  return archive ? { value, hash, archive, archiveHash: digest([hash, archive]) } : { value, hash };
+  // 独立封存可丢弃的证明，任何一项损坏都不影响原游标和其他证明。
+  return {
+    value,
+    hash,
+    ...(archive && { archive, archiveHash: digest([hash, archive]) }),
+    ...(resources && { resources, resourceHash: digest([hash, resources]) }),
+  };
 }
 
 export function readTransferReceipt(input: unknown): ReplicaTransferReceipt | undefined {
@@ -47,9 +53,26 @@ export function readTransferReceipt(input: unknown): ReplicaTransferReceipt | un
     typeof maintenance !== "boolean"
   )
     return;
-  const receipt = { binding, cursor, frameCursor, maintenance };
+  const receipt: ReplicaTransferReceipt = { binding, cursor, frameCursor, maintenance };
   const hash = digest(receipt);
   if (hash !== Reflect.get(input, "hash")) return;
+  let resources: ReplicaTransferReceipt["resources"];
+  const saved: unknown = Reflect.get(input, "resources");
+  if (saved && typeof saved === "object") {
+    const { scope, chunks } = saved as Record<string, unknown>;
+    if (
+      typeof scope === "string" &&
+      /^[a-f0-9]{64}$/.test(scope) &&
+      Array.isArray(chunks) &&
+      chunks.length > 0 &&
+      chunks.length <= 4096 &&
+      chunks.every(chunk => typeof chunk === "string" && /^[a-f0-9]{64}$/.test(chunk)) &&
+      new Set(chunks).size === chunks.length &&
+      digest([hash, { scope, chunks }]) === Reflect.get(input, "resourceHash")
+    )
+      resources = { scope, chunks };
+  }
+  const restored = resources ? { ...receipt, resources } : receipt;
   const archive: unknown = Reflect.get(input, "archive");
   if (maintenance && archive && typeof archive === "object") {
     const { id, names, collection } = archive as Record<string, unknown>;
@@ -61,7 +84,7 @@ export function readTransferReceipt(input: unknown): ReplicaTransferReceipt | un
       typeof collection === "boolean" &&
       digest([hash, { id, names, collection }]) === Reflect.get(input, "archiveHash")
     )
-      return { ...receipt, archive: { id, names, collection } };
+      return { ...restored, archive: { id, names, collection } };
   }
-  return receipt;
+  return restored;
 }

@@ -170,38 +170,43 @@ it.each([false, true])(
   }
 );
 
-it("乱序下载时损坏的包不会越过校验，修复后已接收的前缀无需重取", async () => {
-  const f = await setup();
-  await f.sync.syncNow();
-  for (const title of ["one", "two", "three", "four", "five", "six"])
-    f.source.write(db => db.prepare("INSERT INTO folders(title) VALUES(?)").run(title));
-  f.remote();
-  const names = [...f.objects.keys()].filter(name => name.startsWith(f.sync.eventsRoot)).sort();
-  const [first, , damaged] = names;
-  if (!first || !damaged) throw new Error("发布的远端输入不足");
-  const original = f.objects.get(damaged);
-  if (!original) throw new Error("待校验的原包缺失");
-  f.objects.set(damaged, new Uint8Array([0]));
-  let release!: () => void;
-  const wait = new Promise<void>(resolve => {
-    release = resolve;
-  });
-  const get = f.provider.get.bind(f.provider);
-  f.provider.get = async name => {
-    if (name === first) await wait;
-    if (name === damaged) release();
-    return get(name);
-  };
-  await expect(f.sync.syncNow()).rejects.toThrow("REPLICA_OBJECT_HASH_MISMATCH");
-  expect(f.visible()).toEqual([]);
-  f.objects.set(damaged, original);
-  f.provider.get = async name => {
-    if (name === first) throw new Error("已保存的前缀被重新下载");
-    return get(name);
-  };
-  await f.sync.syncNow();
-  expect(f.visible()).toEqual(["five", "four", "one", "six", "three", "two"]);
-});
+it.each([6, 64])(
+  "乱序下载 %i 份时损坏的包不会越过校验，修复后已接收的前缀无需重取",
+  async count => {
+    const f = await setup();
+    await f.sync.syncNow();
+    const titles = Array.from({ length: count }, (_, i) => `offline-${i}`);
+    for (const title of titles)
+      f.source.write(db => db.prepare("INSERT INTO folders(title) VALUES(?)").run(title));
+    f.remote();
+    const names = [...f.objects.keys()].filter(name => name.startsWith(f.sync.eventsRoot)).sort();
+    const first = names[0];
+    const damaged = names[Math.floor(count / 3)];
+    if (!first || !damaged) throw new Error("发布的远端输入不足");
+    const original = f.objects.get(damaged);
+    if (!original) throw new Error("待校验的原包缺失");
+    f.objects.set(damaged, new Uint8Array([0]));
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    const get = f.provider.get.bind(f.provider);
+    f.provider.get = async name => {
+      if (name === first) await wait;
+      if (name === damaged) release();
+      return get(name);
+    };
+    await expect(f.sync.syncNow()).rejects.toThrow("REPLICA_OBJECT_HASH_MISMATCH");
+    expect(f.visible()).toEqual([]);
+    f.objects.set(damaged, original);
+    f.provider.get = async name => {
+      if (name === first) throw new Error("已保存的前缀被重新下载");
+      return get(name);
+    };
+    await f.sync.syncNow();
+    expect(f.visible()).toEqual(titles.sort());
+  }
+);
 
 async function interruptedReplay() {
   const f = await setup();
@@ -868,6 +873,54 @@ it("推送原件可提前读取，但本机检查完成前不接纳，损坏时�
   expect(f.visible()).toEqual(["arrived"]);
 });
 
+it("已确认的正文准备与目录读取可并行，原生转换完成前不发件", async () => {
+  const f = await setup();
+  f.state("connected");
+  await f.sync.syncNow();
+  const before = new Set(f.objects.keys());
+  const release = Promise.withResolvers<void>();
+  let listed = false;
+  let queued = true;
+  let converting = false;
+  f.provider.index = async () => {
+    listed = true;
+    return undefined;
+  };
+  Object.assign(f.target, {
+    // 手机工作线程串行处理命令，排在转换之后的标记也会等待同一回执。
+    async setDiagnosticRound() {
+      if (converting) await release.promise;
+    },
+    async prepareLocal() {
+      if (!queued) return;
+      converting = true;
+      await release.promise;
+      converting = false;
+      queued = false;
+      f.target.write(db => db.exec("INSERT INTO folders(title)VALUES('ready')"));
+    },
+    async settleLocal() {
+      await release.promise;
+      return { pending: queued, sequence: f.target.localSequence(), backlog: f.target.backlog() };
+    },
+  });
+  try {
+    const since = Date.now();
+    await vi.advanceTimersByTimeAsync(1000);
+    f.sync.localCommitted({ since, pending: async () => queued });
+    await vi.waitFor(() => expect(listed).toBe(true));
+    expect(converting).toBe(true);
+    expect(new Set(f.objects.keys())).toEqual(before);
+  } finally {
+    release.resolve();
+  }
+  await vi.waitFor(() => expect(f.sync.status.phase).toBe("idle"));
+  const frame = f.target.frames().at(-1);
+  if (!frame) throw new Error("没有已发布的正文");
+  const sent = f.objects.get(`${f.sync.eventsRoot}${bytesHash(frame)}.bin`);
+  expect(sent && Buffer.from(sent)).toEqual(Buffer.from(frame));
+});
+
 it("目录请求未返回时先整理本机捕获，发布仍等待远端检查", async () => {
   const f = await setup();
   const listing = Promise.withResolvers<void>();
@@ -941,7 +994,7 @@ it("目录返回后显示本机整理，持续写入时保留原件并退避，�
   expect(saved && Buffer.from(saved)).toEqual(Buffer.from(frame));
 });
 
-it.each(["开始前", "进行中"])(
+it.each(["开始前", "进行中", "增量同步中"])(
   "离线追赶设备声明%s追加句号，对端在积压清空前就能应用修改",
   async timing => {
     const f = await setup();
@@ -949,12 +1002,28 @@ it.each(["开始前", "进行中"])(
     await f.sync.syncNow();
     const { source, epoch, actor } = f.source.configuration;
     const root = libraryObjectRoot(source, epoch) + "peers/" + bytesHash(Buffer.from(actor)) + "/";
+    // iPhone 在设备回读被编辑打断后，每轮都重列数千个对象，正文只能排在目录后面。
+    let baselines = 0;
+    if (timing === "增量同步中") {
+      f.provider.index = async (_scope, cursor) => {
+        if (!cursor) baselines++;
+        const keys = [...f.objects.keys()];
+        return {
+          binding: "a".repeat(64),
+          baseline: !cursor,
+          names: cursor
+            ? keys.slice(Number(cursor.cursor))
+            : keys.filter(name => name.startsWith(f.sync.eventsRoot)),
+          cursor: String(keys.length),
+        };
+      };
+    }
     const template = decodeReplicaPeerRecord(
       f.source.preparePeerWatermark({ schemaRevision: 1, now: 1 })
     );
     // Android 事故日志在截止时已连续收取 119 条声明，期间本机编辑一直没有发出。
     const remaining = new Set<string>();
-    for (let sequence = 1; sequence <= 119; sequence++) {
+    const addPeer = (sequence: number) => {
       const bytes = encodeReplicaPeerRecord({
         ...template,
         sequence: String(sequence),
@@ -963,7 +1032,8 @@ it.each(["开始前", "进行中"])(
       const name = root + bytesHash(bytes) + ".json";
       f.objects.set(name, bytes);
       remaining.add(name);
-    }
+    };
+    for (let sequence = 1; sequence <= 119; sequence++) addPeer(sequence);
     const entered = Promise.withResolvers<void>();
     const released = Promise.withResolvers<void>();
     const get = f.provider.get.bind(f.provider);
@@ -1002,6 +1072,7 @@ it.each(["开始前", "进行中"])(
             throw new Error("未进入设备补收");
           }),
         ]);
+        if (timing === "增量同步中") addPeer(120);
         edit();
       } finally {
         released.resolve();
@@ -1010,11 +1081,97 @@ it.each(["开始前", "进行中"])(
     }
     expect(visibleDuringCatchup).toBe("正文。");
     expect(remaining.size).toBe(0);
+    if (timing === "增量同步中") expect(baselines).toBe(1);
     expect(f.target.peerView().devices.find(device => device.actor === actor)?.state).toBe(
       "active"
     );
   }
 );
+
+it("其他设备的进度回读挂起时先发本机修改，回读完成后才接纳该设备", async () => {
+  const f = await setup();
+  const names: string[] = [];
+  Object.assign(f.provider, { targetIdentity: "storage-A" });
+  f.provider.index = async (_scope, cursor) => ({
+    binding: "a".repeat(64),
+    baseline: !cursor,
+    names: names.slice(Number(cursor?.cursor ?? 0)),
+    cursor: String(names.length),
+  });
+  f.state("connected");
+  await f.sync.syncNow();
+  const { actor, source, epoch } = f.source.configuration;
+  const record = f.source.preparePeerWatermark({ schemaRevision: 1, now: 1 });
+  const name =
+    libraryObjectRoot(source, epoch) +
+    "peers/" +
+    bytesHash(Buffer.from(actor)) +
+    "/" +
+    bytesHash(record) +
+    ".json";
+  const reading = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  const get = f.provider.get.bind(f.provider);
+  f.provider.get = async key => {
+    if (key !== name) return get(key);
+    reading.resolve();
+    await release.promise;
+    return record;
+  };
+  names.push(name);
+  try {
+    f.changed();
+    await vi.advanceTimersByTimeAsync(50);
+    await reading.promise;
+    f.target.write(db => db.exec("INSERT INTO folders(title)VALUES('priority')"));
+    const frame = f.target.frames().at(-1);
+    if (!frame) throw new Error("本机编辑缺少发件原件");
+    await vi.advanceTimersByTimeAsync(300);
+    const sent = f.objects.get(f.sync.eventsRoot + bytesHash(frame) + ".bin");
+    expect(sent && Buffer.from(sent)).toEqual(Buffer.from(frame));
+    expect(f.sync.status.peers?.devices.some(d => d.actor === actor)).toBe(false);
+  } finally {
+    release.resolve();
+  }
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(f.sync.status.peers?.devices.some(d => d.actor === actor && d.state === "active")).toBe(
+    true
+  );
+});
+
+it("连续收发先送达两次修改，等空闲才确认最后的设备进度，之前不能授权回收", async () => {
+  const f = await setup();
+  f.provider.index = async (_scope, cursor) => ({
+    binding: "a".repeat(64),
+    baseline: !cursor,
+    names: [],
+    cursor: "initial",
+  });
+  f.state("connected");
+  await f.sync.syncNow();
+  const own = () => f.sync.status.peers?.devices.find(device => device.current)?.watermark;
+  const initial = own();
+  if (!initial) throw new Error("缺少初始设备水位");
+  // 手机在第一笔上传后的设备回读阻塞第二笔正文，且每次中间确认都会触发对端检查。
+  for (const title of ["first", "second"]) {
+    f.target.write(db => db.prepare("INSERT INTO folders(title)VALUES(?)").run(title));
+    await vi.advanceTimersByTimeAsync(200);
+    const frame = f.target.frames().at(-1);
+    if (!frame) throw new Error("本机编辑缺少发件原件");
+    const saved = f.objects.get(f.sync.eventsRoot + bytesHash(frame) + ".bin");
+    if (!saved) throw new Error("编辑被上一轮设备确认阻塞");
+    await f.source.receive(Buffer.from(saved));
+    f.source.reconcile();
+    expect(
+      f.source.driver.db.prepare("SELECT title FROM folders WHERE title=?").pluck().get(title)
+    ).toBe(title);
+    expect(own()).toEqual(initial);
+    expect(f.sync.status.peers?.verified).toBe(false);
+  }
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(own()?.applied[f.target.configuration.actor]).toBe(f.target.localSequence());
+  expect(f.sync.status.peers?.verified).toBe(true);
+});
 
 it("连续写入合并且后续提交不会推迟首笔发布，关闭总闸不建立监听且手动同步仍可完整发布", async () => {
   const f = await setup();

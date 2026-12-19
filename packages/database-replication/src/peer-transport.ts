@@ -26,6 +26,12 @@ export class ReplicaPeerChannel {
   private healthy = true;
   private ownUnconfirmed = false;
   private currentDigest?: string;
+  private pendingTarget?: string;
+  private readonly pendingReads = new Map<string, Promise<Uint8Array | undefined>>();
+  resetReads(): void {
+    this.pendingReads.clear();
+    this.pendingTarget = undefined;
+  }
   constructor(
     private readonly endpoint: ReplicaEndpoint & ReplicaPeerEndpoint,
     private readonly provider: ReplicaObjectProvider,
@@ -65,7 +71,11 @@ export class ReplicaPeerChannel {
     return { ...view, verified: view.verified && this.healthy };
   }
 
-  private async receive(names: readonly string[], interrupted?: () => boolean | void) {
+  private async receive(
+    names: readonly string[],
+    interrupted?: () => boolean | void,
+    wake?: Promise<void>
+  ) {
     for (let offset = 0; offset < names.length; offset += 128) {
       if (interrupted?.()) return false;
       const batch = names.slice(offset, offset + 128).map(name => ({
@@ -101,9 +111,22 @@ export class ReplicaPeerChannel {
       for (let i = 0; i < missing.length; i += 8) {
         if (interrupted?.()) return false;
         const window = missing.slice(i, i + 8);
-        const downloads = await Promise.allSettled(
-          window.map(async ({ name }) => this.provider.getListed?.(name) ?? this.provider.get(name))
+        // 只让其他设备的只读请求让行。重新列举仍命中同一目标和摘要时复用，接纳、确认与游标均留在当前轮次内。
+        const target = wake && this.provider.targetIdentity;
+        if (!target || this.pendingTarget !== target) this.resetReads();
+        this.pendingTarget = target;
+        const read = async (name: string) =>
+          this.provider.getListed?.(name) ?? this.provider.get(name);
+        const loading = Promise.allSettled(
+          window.map(({ name }) => {
+            const task = this.pendingReads.get(name) ?? read(name);
+            if (target && this.pendingReads.size < 8) this.pendingReads.set(name, task);
+            return task;
+          })
         );
+        const downloads = await (wake ? Promise.race([loading, wake]) : loading);
+        if (!downloads) return false;
+        for (const { name } of window) this.pendingReads.delete(name);
         const incoming = [];
         for (const [index, result] of downloads.entries()) {
           if (result.status === "rejected") throw result.reason;
@@ -151,7 +174,7 @@ export class ReplicaPeerChannel {
     publishedSequence: string;
     canPublish: boolean;
     complete: boolean;
-    finish?: () => Promise<{ complete: boolean } | undefined>;
+    finish?: (wake?: Promise<void>) => Promise<{ complete: boolean } | undefined>;
   }> {
     this.healthy = true;
     this.ownUnconfirmed = false;
@@ -177,12 +200,13 @@ export class ReplicaPeerChannel {
         return {
           ...position,
           complete: false,
-          finish: async () => {
+          finish: async wake => {
             this.healthy = true;
             if (
               !(await this.receive(
                 names.filter(name => !name.startsWith(own)),
-                deferOthers
+                deferOthers,
+                wake
               ))
             ) {
               this.healthy = false;
