@@ -13,7 +13,11 @@ import type { ReplicaProjectorFactory } from "../projections";
 import type { ReplicaStoreOptions } from "../store";
 import { calendarRecordProjection } from "./calendar-record-projection";
 import { flashcardReplicaProjection } from "./flashcard-projection";
-import { contentObservationTables, createContentPublicationPolicy } from "./content-publication";
+import {
+  contentCaptureGroupEnds,
+  contentObservationTables,
+  createContentPublicationPolicy,
+} from "./content-publication";
 import { chatSessionReplicaProjection } from "./chat-session-projection";
 import replicaVersion from "@tau/db-schema/schema/replication-version.json";
 import { mainReplicaRootContributor, type MainReplicaRootPorts } from "./retention-roots";
@@ -47,6 +51,7 @@ export function mainReplicaStoreOptions(
   ReplicaStoreOptions,
   | "projector"
   | "publicationPolicy"
+  | "captureGroupEnds"
   | "localScope"
   | "protocolEpoch"
   | "compatibleReadEpochs"
@@ -212,6 +217,7 @@ export function mainReplicaStoreOptions(
           prepareApply: prepareReplicaHistoryGcApply,
           deferApply: deferReplicaHistoryGcApply,
           readAdmission: readReplicaHistoryGcAdmission,
+          captureGroupEnds: contentCaptureGroupEnds,
           publicationPolicy: createContentPublicationPolicy(
             ports.readContentCheckpoint,
             localScope

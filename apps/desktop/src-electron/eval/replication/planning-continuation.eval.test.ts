@@ -6,6 +6,7 @@ import { requireMainReplicationPolicies } from "@tau/db-schema/main-replication"
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { rememberMainReplicaProfile } from "@tau/database-replication/main/profile-material";
 import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
+import { contentCaptureGroupEnds } from "@tau/database-replication/main/content-publication";
 import { previewMobileRepairSnapshot } from "../../../../mobile/src/services/replica-worker/repair";
 import { mobileReplicaCodecs } from "../../../../mobile/src/services/replica-codecs";
 import { mobileContentReplicaProjection } from "../../../../mobile/src/services/replica-content-projection";
@@ -307,6 +308,7 @@ async function fixture(
     openSnapshot?: PlannedReplicaAccess["createDriver"];
     policies?: Record<string, TablePolicy>;
     publicationPolicy?: ReplicaStoreOptions["publicationPolicy"];
+    captureGroupEnds?: ReplicaStoreOptions["captureGroupEnds"];
     codecs?: ReplicaCodecs;
     createDriver?: (image: Uint8Array) => SharedReplicaDriver;
   } = {}
@@ -476,6 +478,7 @@ async function fixture(
     storeOptions: {
       pageSession,
       publicationPolicy: rules.publicationPolicy,
+      captureGroupEnds: rules.captureGroupEnds,
       onBootstrapProgress: rules.captureProgress,
     },
     configuration: scope,
@@ -724,6 +727,89 @@ it("规划端物理见证分页保持原检查点字节，来源增量后续读�
   for await (const page of source.pages) rows.push(...page);
   expect(canonicalJson({ ...source.header, rows })).toBe(original);
 });
+
+// 手机连续保存曾为每次改时和每份资源清单单独发件。合并时不能丢历史，不能跨正文。
+it.each(["同篇", "同篇分次归档", "清单交错", "跨篇", "含附件", "缺清单"])(
+  "正文连续捕获在%s时保留全部原件及接收边界",
+  async kind => {
+    const runtime = await WasmReplicaRuntime.create();
+    owned.push(() => runtime.closePlanningFiles());
+    const f = await fixture(
+      64,
+      driver =>
+        driver.db.exec(`
+    CREATE TABLE contents(id INTEGER PRIMARY KEY AUTOINCREMENT,update_time INTEGER NOT NULL);
+    CREATE TABLE content_documents(content_id INTEGER PRIMARY KEY REFERENCES contents(id),document_id TEXT NOT NULL);
+    CREATE TABLE content_document_states(content_id INTEGER PRIMARY KEY REFERENCES content_documents(content_id),state TEXT NOT NULL);
+    CREATE TABLE content_history_versions(id TEXT PRIMARY KEY NOT NULL,document_id TEXT NOT NULL,state TEXT NOT NULL);
+    CREATE TABLE content_history_resources(version_id TEXT PRIMARY KEY NOT NULL,data TEXT NOT NULL);
+    INSERT INTO contents VALUES(1,1),(2,1);
+    INSERT INTO content_documents VALUES(1,'a'),(2,'b');
+    INSERT INTO content_document_states VALUES(1,'initial');
+  `),
+      {
+        policies: {
+          contents: {},
+          content_documents: {},
+          content_document_states: {},
+          content_history_versions: {},
+          content_history_resources: {},
+        },
+        createDriver: image => runtime.open(image),
+        captureGroupEnds: contentCaptureGroupEnds,
+      }
+    );
+    f.write("UPDATE contents SET update_time=2 WHERE id=1");
+    const multiple = kind === "同篇分次归档" || kind === "清单交错";
+    const earlierManifest = `INSERT INTO content_history_resources VALUES('v0','{"resources":[],"unresolved":[]}')`;
+    if (multiple) {
+      f.write(
+        "UPDATE content_document_states SET state='earlier' WHERE content_id=1;INSERT INTO content_history_versions VALUES('v0','a','earlier')"
+      );
+      if (kind !== "清单交错") f.write(earlierManifest);
+    }
+    f.write(`UPDATE contents SET update_time=3 WHERE id=${kind === "跨篇" ? 2 : 1}`);
+    f.write(
+      "UPDATE content_document_states SET state='final' WHERE content_id=1;INSERT INTO content_history_versions VALUES('v1','a','first'),('v2','a','final')"
+    );
+    f.write(
+      `INSERT INTO content_history_resources VALUES('v1','{"resources":[],"unresolved":[]}')`
+    );
+    if (kind === "清单交错") f.write(earlierManifest);
+    if (kind !== "缺清单")
+      f.write(
+        `INSERT INTO content_history_resources VALUES('v2','{"resources":${kind === "含附件" ? '["blob"]' : "[]"},"unresolved":[]}')`
+      );
+    await f.endpoint.prepareLocal();
+    const frames = await f.endpoint.frames();
+    if (kind === "同篇") expect(frames).toHaveLength(1);
+    else if (multiple) expect(frames).toHaveLength(2);
+    else expect(frames.length).toBeGreaterThan(1);
+    const remote = await f.peer("desktop");
+    for (const frame of frames) await remote.receive(frame);
+    remote.reconcile();
+    expect(
+      remote.driver.db
+        .prepare("SELECT state FROM content_history_versions ORDER BY id")
+        .pluck()
+        .all()
+    ).toEqual(multiple ? ["earlier", "first", "final"] : ["first", "final"]);
+    if (multiple)
+      expect(
+        remote.driver.db
+          .prepare("SELECT version_id FROM content_history_resources ORDER BY version_id")
+          .pluck()
+          .all()
+      ).toEqual(["v0", "v1", "v2"]);
+    expect(
+      remote.driver.db.prepare("SELECT state FROM content_document_states").pluck().get()
+    ).toBe("final");
+    expect(
+      remote.driver.db.prepare("SELECT update_time FROM contents ORDER BY id").pluck().all()
+    ).toEqual(kind === "跨篇" ? [2n, 3n] : [3n, 1n]);
+    await f.replay();
+  }
+);
 
 // 真机首批只有本机路径回执，却在消费前重放六十万条无关事实。
 it.each(["Node", "WASM"] as const)(

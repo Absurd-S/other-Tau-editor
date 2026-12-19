@@ -720,6 +720,37 @@ export class CapturedSourcePlanner {
       let localOnly = !prepared;
       let total = 0;
       let slice = Date.now();
+      // 只尝试合并完整的小队列。原件和回执保留各自的顺序，接收副本仍按原件接续。
+      const groupEnds = this.options.storeOptions?.captureGroupEnds;
+      const compact =
+        !prepared &&
+        groupEnds &&
+        !observed.nextPage &&
+        !raw.length &&
+        batches.length > 1 &&
+        batches.length <= Math.min(this.#limit, 64) &&
+        batches.reduce((sum, batch) => sum + batch.length, 0) <= Math.min(this.#budget, 256 * 1024);
+      const candidates = compact ? batches.map(batch => readBytes(driver, batch)) : undefined;
+      let combined = false;
+      if (candidates && groupEnds) {
+        const changes = candidates.map(bytes => driver.inspect(bytes));
+        const ends = groupEnds(driver.db, store.profile, changes);
+        if (
+          ends?.at(-1) === candidates.length &&
+          ends.every((end, i) => Number.isSafeInteger(end) && end > (ends[i - 1] ?? 0))
+        ) {
+          await store.preparePageFacts(this.options.storeOptions?.onBootstrapProgress);
+          this.check();
+          let start = 0;
+          for (const end of ends) {
+            store.applyCaptured(candidates.slice(start, end));
+            start = end;
+          }
+          for (const rows of changes) for (const change of rows) touched.add(change.table);
+          combined = true;
+          localOnly = false;
+        }
+      }
       for (let index = 0; !prepared && index < batches.length; index++) {
         const batch = batches[index];
         if (!batch) throw new Error("原生捕获批次缺失");
@@ -735,8 +766,8 @@ export class CapturedSourcePlanner {
           this.check();
           slice = Date.now();
         }
-        const bytes = readBytes(driver, batch);
-        if (!replayLocalCapture(store, bytes, this.options.policies, touched)) {
+        const bytes = candidates?.[index] ?? readBytes(driver, batch);
+        if (!combined && !replayLocalCapture(store, bytes, this.options.policies, touched)) {
           localOnly = false;
           await store.preparePageFacts(this.options.storeOptions?.onBootstrapProgress);
           this.check();

@@ -3,6 +3,7 @@ import type { ReplicaLocalScope, ReplicaCodecs } from "@tau/db-schema/replicatio
 import type Database from "better-sqlite3";
 import { readSqlValue, sqlValue, type ReplicationProfile } from "@tau/db-schema/replication";
 import type { ReplicaPublicationPolicy } from "../publication-queue";
+import type { CapturedRow } from "../driver";
 import {
   publicationSnapshot,
   referencedPublicationScopes,
@@ -84,6 +85,119 @@ export const contentObservationTables = [
   "document_history_entries",
   "document_history_payloads",
 ] as const;
+
+// 只折叠同一篇已存在正文的修改时间和投影。历史与清单必须是逐条新增的完整原件。
+export function contentCaptureGroupEnds(
+  database: Database.Database,
+  profile: ReplicationProfile,
+  batches: readonly (readonly CapturedRow[])[]
+): readonly number[] | undefined {
+  const catalog = profile.definition?.catalog;
+  if (!catalog || batches.reduce((n, rows) => n + rows.length, 0) > 256) return;
+  let owner: bigint | undefined;
+  let document: string | undefined;
+  let checkpoint: number | undefined;
+  const versions = new Set<string>();
+  const manifests = new Set<string>();
+  const ends: number[] = [];
+  for (const [index, changes] of batches.entries()) {
+    if (!changes.length) return;
+    for (const change of changes) {
+      if (change.retained) return;
+      const { table, operation, newValues, oldValues } = change;
+      const columns = catalog.find(item => item.name === table)?.columns;
+      if (!columns || columns.length !== newValues.length) return;
+      const values = operation === "insert" ? newValues : oldValues;
+      const value = (name: string) => values[columns.findIndex(column => column.name === name)];
+      const updatedOnly = (...names: string[]) =>
+        operation === "update" &&
+        newValues.every((v, i) => v === undefined || names.includes(columns[i]!.name));
+      if (table === "content_history_versions") {
+        const id = value("id"),
+          doc = value("document_id");
+        if (
+          operation !== "insert" ||
+          typeof id !== "string" ||
+          typeof doc !== "string" ||
+          (document !== undefined && document !== doc) ||
+          versions.has(id)
+        )
+          return;
+        document = doc;
+        versions.add(id);
+        continue;
+      }
+      if (table === "content_history_resources") {
+        const id = value("version_id"),
+          data = value("data");
+        if (
+          operation !== "insert" ||
+          typeof id !== "string" ||
+          typeof data !== "string" ||
+          !versions.has(id) ||
+          manifests.has(id)
+        )
+          return;
+        try {
+          const parsed: unknown = JSON.parse(data);
+          if (
+            !parsed ||
+            typeof parsed !== "object" ||
+            !("resources" in parsed) ||
+            !Array.isArray(parsed.resources) ||
+            parsed.resources.length ||
+            !("unresolved" in parsed) ||
+            !Array.isArray(parsed.unresolved) ||
+            parsed.unresolved.length
+          )
+            return;
+        } catch {
+          return;
+        }
+        manifests.add(id);
+        continue;
+      }
+      switch (table) {
+        case "contents":
+          if (!updatedOnly("content", "count", "update_time")) return;
+          break;
+        case "content_documents":
+          if (!updatedOnly("revision", "contract_ids", "format_version")) return;
+          break;
+        case "content_document_intents":
+          if (operation === "update" || value("kind") !== "snapshot") return;
+          break;
+        case "content_document_states":
+          if (operation !== "update" || checkpoint === index) return;
+          // 后一版可能先于上一版的清单落库。保留两个状态的顺序，清单在整批内对账。
+          if (checkpoint !== undefined) ends.push(index);
+          checkpoint = index;
+          break;
+        case "content_document_history_receipts":
+        case "content_document_cache_receipts":
+          if (operation === "delete") return;
+          break;
+        default:
+          return;
+      }
+      const id = value(table === "contents" ? "id" : "content_id");
+      if (typeof id !== "bigint" || (owner !== undefined && owner !== id)) return;
+      owner = id;
+    }
+    if (checkpoint !== undefined && versions.size && versions.size === manifests.size) {
+      ends.push(index + 1);
+      checkpoint = undefined;
+      versions.clear();
+      manifests.clear();
+    }
+  }
+  if (!owner || !document || ends.at(-1) !== batches.length) return;
+  const stored = database
+    .prepare("SELECT document_id FROM content_documents WHERE content_id=?")
+    .pluck()
+    .get(owner);
+  return stored === document ? ends : undefined;
+}
 
 // 先排除没有本机历史的正文，再按文档做差集，避免每条编辑都解析全部版本。
 export const pendingContentHistorySql = `(EXISTS(

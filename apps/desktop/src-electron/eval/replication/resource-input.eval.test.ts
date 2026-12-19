@@ -1512,6 +1512,62 @@ it(
   resourcePressure ? 180000 : undefined
 );
 
+it("关闭会话后的纯正文连写在后台归档前即可逐版回放，再次准备不改变历史或清单", async () => {
+  const side = await peer(pathFor("closed-body-history"), "left", noNetwork);
+  host.directory = side.directory;
+  const { paragraph } = await contracts();
+  const content = (text: string) => [
+    {
+      type: "paragraph" as const,
+      collabId: "paragraph",
+      tauContract: paragraph.id,
+      children: [{ type: "formatted" as const, text }],
+    },
+  ];
+  const { contentId } = await executeDatabaseCommand(
+    side.db,
+    CardTable.getListenEvents()["create-card"],
+    side.db,
+    {
+      content: content("开始"),
+      contracts: { [paragraph.id]: paragraph.contract },
+      count: 2,
+      tags: [],
+      isTop: false,
+    }
+  );
+  await prepareAndClose(side, contentId);
+  const { documentId } = stored(side, contentId);
+  const entries = () =>
+    side.db
+      .prepare(`SELECT v.sequence,v.id,r.data FROM content_history_versions v
+      JOIN content_history_resources r ON v.id=r.version_id
+      WHERE v.document_id=? AND json_extract(v.metadata,'$.kind')='edit' ORDER BY v.sequence`)
+      .all(documentId) as { sequence: number; id: string; data: string }[];
+  const edits = ["第一次", "第二次", "第三次"];
+  for (const text of edits) {
+    const current = stored(side, contentId);
+    await ContentTable.writeContent(side.db, contentId, {
+      content: content(text),
+      contracts: current.contracts,
+      expectedRevision: current.revision,
+    });
+  }
+  const saved = entries();
+  const versions = saved.map(({ id, sequence }) => {
+    new HistoryResourceSets(side.db).verify(id);
+    const doc = new LibraryHistory(side.db).replay(documentId, sequence);
+    try {
+      return readNodeDocument(doc).content[0]?.children?.[0]?.text;
+    } finally {
+      doc.destroy();
+    }
+  });
+  expect(versions).toEqual(edits);
+  await prepareAndClose(side, contentId);
+  expect(entries()).toEqual(saved);
+});
+
 it("正式新建和关闭正文后的替换在提交前保全附件，覆盖同路径并重开后三端历史仍读到各版原件", async () => {
   const path = pathFor("resource-input-runtime"),
     relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });

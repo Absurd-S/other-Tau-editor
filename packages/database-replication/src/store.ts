@@ -444,6 +444,12 @@ export interface ReplicaStoreOptions {
   /** 只允许行键和已声明引用能确定影响范围的写入。 */
   readonly replayByRow?: (event: ReplicaEvent) => boolean;
   readonly eventWindow?: false | EventWindowLimits;
+  /** 返回同一队列内每组原生批次的结束位置（不含）。无法证明可共同发布时逐笔转换。 */
+  readonly captureGroupEnds?: (
+    database: Database.Database,
+    profile: ReplicationProfile,
+    batches: readonly (readonly CapturedRow[])[]
+  ) => readonly number[] | undefined;
   readonly publicationPolicy?: (
     database: Database.Database,
     profile: ReplicationProfile,
@@ -2134,8 +2140,15 @@ export class ReplicaStore {
   }
 
   /** 原生捕获只提交元数据，远端事实必须留给包含物理变更的接收提交。 */
-  applyCaptured(bytes: Uint8Array): void {
-    this.writeTransaction(() => this.driver.applyCaptured(bytes), undefined, true);
+  applyCaptured(bytes: Uint8Array | readonly Uint8Array[]): void {
+    this.writeTransaction(
+      () => {
+        if (isReplicaBytes(bytes)) this.driver.applyCaptured(bytes);
+        else for (const batch of bytes) this.driver.applyCaptured(batch);
+      },
+      undefined,
+      true
+    );
   }
   private generateLocalEvent(
     changes: readonly CapturedRow[],
@@ -3286,26 +3299,31 @@ export class ReplicaStore {
     if (db.inTransaction) throw new Error("复制发布冲刷不能在业务事务内嵌套调用");
     if (!db.prepare("SELECT 1 FROM replica_publication_pending LIMIT 1").get())
       return { sealed: [], waiting: [], failed: [], pending: false, hasMore: false };
-    const stamp = this.driver.stamp(),
-      base = this.planningBase ?? queue,
-      revision = this.state().revision,
-      after = queue.cursor;
-    try {
-      const plan = await planner.publication(this, base, {
-        revision,
-        publication: { after, limit },
-      });
-      return this.installPublications(limit, {
-        plan,
-        current: () =>
-          (this.planningBase ?? queue) === base &&
-          this.driver.stamp() === stamp &&
-          queue.cursor === after &&
-          this.state().revision === revision,
-      });
-    } catch (error) {
-      if (!(error instanceof Error && error.message === "REPLICA_PLAN_STALE")) throw error;
-      return { sealed: [], waiting: [], failed: [], pending: true, hasMore: true };
+    for (let attempt = 0; ; attempt++) {
+      this.assertActive();
+      const stamp = this.driver.stamp(),
+        base = this.planningBase ?? queue,
+        revision = this.state().revision,
+        after = queue.cursor;
+      try {
+        const plan = await planner.publication(this, base, {
+          revision,
+          publication: { after, limit },
+        });
+        return this.installPublications(limit, {
+          plan,
+          current: () =>
+            (this.planningBase ?? queue) === base &&
+            this.driver.stamp() === stamp &&
+            queue.cursor === after &&
+            this.state().revision === revision,
+        });
+      } catch (error) {
+        if (!(error instanceof Error && error.message === "REPLICA_PLAN_STALE")) throw error;
+        // 正文准备可能恰在封存期间提交。本机仍持有核验依据时从新水位再算一次，缺件和持续写入仍留队。
+        if (attempt || queue.cursor !== after || this.#verifiedFactsStamp !== this.driver.stamp())
+          return { sealed: [], waiting: [], failed: [], pending: true, hasMore: true };
+      }
     }
   }
 
