@@ -251,9 +251,11 @@ export default class RandomWalkTable {
     ).run(ref.kind, ref.id, 0, now, now);
   }
 
-  /** 当天牌堆：已有则原样返回（过滤失效实体），否则用 stale 偏好抽一叠落库 */
+  /** 当天牌堆：按本机抽取范围读取，保留同步牌堆的原始条目与顺序 */
   static dailyDeck(db: Database.Database, rawParams: unknown): WalkDailyDeck {
-    const date = parseDate((rawParams as Partial<RandomWalkDailyDeckParams> | null)?.date);
+    const params = rawParams as Partial<RandomWalkDailyDeckParams> | null;
+    const date = parseDate(params?.date);
+    const kinds = parseKinds(params?.kinds);
     if (!date) throw new Error("漫步日期无效");
     return db.transaction(() => {
       const row = db.prepare("SELECT items,cursor FROM walk_daily_decks WHERE date=?").get(date) as
@@ -264,14 +266,14 @@ export default class RandomWalkTable {
         const items: WalkItem[] = [];
         let cursor = 0;
         for (const [index, entry] of entries.entries()) {
-          const item = this.resolveStoredEntry(db, entry);
+          const item = this.resolveStoredEntry(db, entry, kinds);
           if (!item) continue;
           if (index < row.cursor) cursor++;
           items.push(item);
         }
         return { date, items, cursor };
       }
-      const deck = this.buildDeck(db, date, []);
+      const deck = this.buildDeck(db, date, kinds, []);
       db.prepare(
         "INSERT INTO walk_daily_decks(date,items,cursor,create_time,update_time) VALUES (?,?,0,?,?)"
       ).run(date, JSON.stringify(deck.items.map(storedWalkEntry)), Date.now(), Date.now());
@@ -281,8 +283,10 @@ export default class RandomWalkTable {
 
   private static resolveStoredEntry(
     db: Database.Database,
-    entry: StoredWalkEntry
+    entry: StoredWalkEntry,
+    kinds: WalkRefKind[]
   ): WalkItem | null {
+    if (kinds.length && !kinds.includes(entry.ref.kind)) return null;
     const table = walkTargetTables[entry.ref.kind as keyof typeof walkTargetTables];
     if (!table) return null;
     const times = db
@@ -304,6 +308,7 @@ export default class RandomWalkTable {
   static dailyAdvance(db: Database.Database, rawParams: unknown): void {
     const params = rawParams as Partial<RandomWalkDailyAdvanceParams> | null;
     const date = parseDate(params?.date);
+    const kinds = parseKinds(params?.kinds);
     const cursor = Number(params?.cursor);
     if (!date || !Number.isSafeInteger(cursor) || cursor < 0) throw new Error("漫步游标无效");
     db.transaction(() => {
@@ -312,10 +317,11 @@ export default class RandomWalkTable {
         | undefined;
       if (!row) return;
       const entries = parseStoredWalkEntries(row.items);
-      const visible = entries.flatMap((entry, index) =>
-        this.resolveStoredEntry(db, entry) ? [index] : []
+      const storedPositions = entries.flatMap((entry, index) =>
+        this.resolveStoredEntry(db, entry, kinds) ? [index + 1] : []
       );
-      const storedCursor = visible[cursor] ?? entries.length;
+      // 只推进到刚翻过的牌之后，后面隐藏的牌在重新勾选时仍可阅读。
+      const storedCursor = cursor === 0 ? 0 : (storedPositions[cursor - 1] ?? entries.length);
       db.prepare(`UPDATE walk_daily_decks SET cursor = ?, update_time = ? WHERE date = ?`).run(
         storedCursor,
         Date.now(),
@@ -326,7 +332,9 @@ export default class RandomWalkTable {
 
   /** 重新抽一叠：排除当天已出现过的，游标归零 */
   static dailyReroll(db: Database.Database, rawParams: unknown): WalkDailyDeck {
-    const date = parseDate((rawParams as Partial<RandomWalkDailyDeckParams> | null)?.date);
+    const params = rawParams as Partial<RandomWalkDailyDeckParams> | null;
+    const date = parseDate(params?.date);
+    const kinds = parseKinds(params?.kinds);
     if (!date) throw new Error("漫步日期无效");
     const previous = db.prepare(`SELECT items FROM walk_daily_decks WHERE date = ?`).get(date) as
       | { items: string }
@@ -334,7 +342,7 @@ export default class RandomWalkTable {
     const previousRefs = previous
       ? parseStoredWalkEntries(previous.items).map(item => item.ref)
       : [];
-    const deck = this.buildDeck(db, date, previousRefs);
+    const deck = this.buildDeck(db, date, kinds, previousRefs);
     db.prepare(
       `INSERT INTO walk_daily_decks (date, items, cursor, create_time, update_time)
        VALUES (?, ?, 0, ?, ?)
@@ -420,9 +428,14 @@ export default class RandomWalkTable {
   }
 
   /** 当天牌堆：那年今日优先占首位，其余 stale 偏好补足 */
-  private static buildDeck(db: Database.Database, date: string, exclude: WalkRef[]): WalkDailyDeck {
+  private static buildDeck(
+    db: Database.Database,
+    date: string,
+    kinds: WalkRefKind[],
+    exclude: WalkRef[]
+  ): WalkDailyDeck {
     const now = Date.now();
-    const candidates = this.loadCandidates(db, []);
+    const candidates = this.loadCandidates(db, kinds);
     const today = sampleWalk(candidates, 1, { bias: "on-this-day", now, today: date, exclude });
     const rest = sampleWalk(candidates, today.length ? DECK_SIZE - 1 : DECK_SIZE, {
       bias: "stale",

@@ -24,7 +24,7 @@ export function HomeWalkCard({ database, onOpenWalk }: HomeWalkCardProps) {
   const i18n = useMobileWalkI18n();
   const { t, locale } = i18n;
   const queryClient = useQueryClient();
-  const { date, deck, isLoading } = useTodayWalkDeck(database);
+  const { date, kinds, queryKey, deck, isLoading } = useTodayWalkDeck(database);
   const busy = useRef(false);
   const items = deck?.items ?? [];
   const total = items.length;
@@ -32,7 +32,6 @@ export function HomeWalkCard({ database, onOpenWalk }: HomeWalkCardProps) {
   const done = total > 0 && cursor >= total;
   const current = done ? null : (items[cursor] ?? null);
 
-  const queryKey = walkKeys.dailyDeck(database, date);
   const mutation = useMutation({
     networkMode: "always",
     scope: { id: JSON.stringify(queryKey) },
@@ -44,17 +43,17 @@ export function HomeWalkCard({ database, onOpenWalk }: HomeWalkCardProps) {
       snapshot: tauri.WalkDailyDeck;
     }) => {
       const day = snapshot.date;
-      const key = walkKeys.dailyDeck(library, day);
+      const key = walkKeys.dailyDeck(library, day, kinds);
       await queryClient.cancelQueries({ queryKey: key });
       if (day !== getTodayDateKey() || queryClient.getQueryData(key) !== snapshot)
         throw new Error("WALK_DECK_CHANGED");
       const target = snapshot.items[snapshot.cursor];
       let next: tauri.WalkDailyDeck;
       if (target) {
-        await tauri.randomWalkDailyAdvance(library, day, snapshot.cursor + 1, target.ref);
+        await tauri.randomWalkDailyAdvance(library, day, snapshot.cursor + 1, target.ref, kinds);
         next = { ...snapshot, cursor: snapshot.cursor + 1 };
       } else {
-        next = await tauri.randomWalkDailyReroll(library, day);
+        next = await tauri.randomWalkDailyReroll(library, day, kinds);
       }
       await queryClient.cancelQueries({ queryKey: key });
       queryClient.setQueryData(key, next);

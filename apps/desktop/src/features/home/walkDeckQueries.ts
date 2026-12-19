@@ -4,6 +4,8 @@
  * 乐观写回本缓存（setQueryData），落库走 daily-advance / daily-reroll。
  */
 
+import { useWalkKinds } from "@tau/shared/src/hooks/useWalkKinds";
+import { readWalkPrefs } from "@/features/walk/prefs";
 import useSettingStore from "@/stores/useSettingStore";
 import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
 import { useDatabaseQuery } from "@/hooks/useDatabaseQuery";
@@ -34,15 +36,18 @@ export function useTodayWalkDeck() {
   const { commands, connectionId } = useDatabaseCommands(walkCommands, databaseName);
   // 每次 render 重算当天日期：跨零点后 key 变化，自然切到新一天的牌
   const date = dateStr(Date.now());
-  const key = databaseQueryKey([...walkDeckKey(date), databaseName], connectionId);
+  const kinds = useWalkKinds(readWalkPrefs);
+  const key = databaseQueryKey([...walkDeckKey(date), databaseName, kinds], connectionId);
   const query = useDatabaseQuery(
     walkCommands,
     { databaseName, connectionId },
     {
       queryKey: key,
-      queryFn: bound => bound.getRandomWalkDailyDeck({ date }),
+      // 不同范围共用同一份翻牌进度，切回旧范围时重新读库。
+      gcTime: 0,
+      queryFn: bound => bound.getRandomWalkDailyDeck({ date, kinds }),
       refetchOnWindowFocus: true,
     }
   );
-  return { date, key, commands, deck: query.data ?? null, loading: query.isPending };
+  return { date, kinds, key, commands, deck: query.data ?? null, loading: query.isPending };
 }

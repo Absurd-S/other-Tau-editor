@@ -121,6 +121,13 @@ fn is_valid_kind(kind: &str) -> bool {
     KINDS.contains(&kind)
 }
 
+fn validate_kinds(kinds: &[String]) -> Result<(), String> {
+    if kinds.iter().any(|kind| !is_valid_kind(kind)) {
+        return Err("WALK_KIND_INVALID".into());
+    }
+    Ok(())
+}
+
 fn parse_walk_ref(kind: &str, id: i64) -> Result<WalkRef, String> {
     if !is_valid_kind(kind) || !(1..=MAX_SAFE_INTEGER).contains(&id) {
         return Err("漫步实体地址无效".to_string());
@@ -807,13 +814,39 @@ fn stored_deck(
     Ok(Some((entries, cursor)))
 }
 
+// 读取和翻牌共用同一组原始位置，本机过滤不改写同步牌堆。
+fn visible_entries(
+    conn: &Connection,
+    entries: &[StoredWalkEntry],
+    kinds: &[String],
+    now: i64,
+) -> Result<Vec<(usize, WalkItem)>, String> {
+    let mut visible = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if !kinds.is_empty() && !kinds.contains(&entry.item_ref.kind) {
+            continue;
+        }
+        if let Some(item) = resolve_item(
+            conn,
+            &entry.item_ref,
+            Some(entry.reason.clone()),
+            Projection::Preview,
+            now,
+        )? {
+            visible.push((index, item));
+        }
+    }
+    Ok(visible)
+}
+
 fn build_deck(
     conn: &Connection,
     date: &str,
     exclude: &[WalkRef],
     now: i64,
+    kinds: &[String],
 ) -> Result<WalkDailyDeck, String> {
-    let candidates = load_candidates(conn, &[], true)?;
+    let candidates = load_candidates(conn, kinds, true)?;
     let mut samples = sample_walk_with_rng(
         &candidates,
         1,
@@ -863,42 +896,22 @@ fn daily_deck_in_conn(
     date: &str,
     now: i64,
     reroll: bool,
+    kinds: &[String],
 ) -> Result<WalkDailyDeck, String> {
-    let deck = match stored_deck(conn, date)? {
-        Some((entries, raw_cursor)) if !reroll => {
-            let mut deck = WalkDailyDeck {
+    validate_kinds(kinds)?;
+    let mut exclude = Vec::new();
+    if let Some((entries, raw_cursor)) = stored_deck(conn, date)? {
+        if !reroll {
+            let visible = visible_entries(conn, &entries, kinds, now)?;
+            return Ok(WalkDailyDeck {
                 date: date.to_string(),
-                items: Vec::new(),
-                cursor: 0,
-            };
-            for (idx, entry) in entries.iter().enumerate() {
-                if let Some(item) = resolve_item(
-                    conn,
-                    &entry.item_ref,
-                    Some(entry.reason.clone()),
-                    Projection::Preview,
-                    now,
-                )? {
-                    if (idx as i64) < raw_cursor {
-                        deck.cursor += 1;
-                    }
-                    deck.items.push(item);
-                }
-            }
-            if deck.items.len() == entries.len() {
-                return Ok(deck);
-            }
-            deck
+                cursor: visible.partition_point(|(index, _)| *index < raw_cursor as usize) as i64,
+                items: visible.into_iter().map(|(_, item)| item).collect(),
+            });
         }
-        previous => {
-            let exclude: Vec<_> = previous
-                .into_iter()
-                .flat_map(|(entries, _)| entries)
-                .map(|entry| entry.item_ref)
-                .collect();
-            build_deck(conn, date, &exclude, now)?
-        }
-    };
+        exclude = entries.into_iter().map(|entry| entry.item_ref).collect();
+    }
+    let deck = build_deck(conn, date, &exclude, now, kinds)?;
     let encoded =
         serde_json::to_string(&to_stored_entries(&deck.items)).map_err(|e| e.to_string())?;
     conn.execute(
@@ -1026,12 +1039,14 @@ pub struct RandomWalkNeighborsPayload {
 #[serde(rename_all = "camelCase")]
 pub struct RandomWalkDatePayload {
     pub date: String,
+    pub kinds: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RandomWalkAdvancePayload {
     pub date: String,
+    pub kinds: Vec<String>,
     pub cursor: i64,
     pub expected: WalkRef,
 }
@@ -1063,7 +1078,7 @@ pub async fn random_walk_daily_deck(
 ) -> Result<WalkDailyDeck, String> {
     let date = parse_date(&payload.date)?;
     with_walk_database(app, context, TransactionBehavior::Immediate, move |conn| {
-        daily_deck_in_conn(conn, &date, now_ms(), false)
+        daily_deck_in_conn(conn, &date, now_ms(), false, &payload.kinds)
     })
     .await
 }
@@ -1076,7 +1091,7 @@ pub async fn random_walk_daily_reroll(
 ) -> Result<WalkDailyDeck, String> {
     let date = parse_date(&payload.date)?;
     with_walk_database(app, context, TransactionBehavior::Immediate, move |conn| {
-        daily_deck_in_conn(conn, &date, now_ms(), true)
+        daily_deck_in_conn(conn, &date, now_ms(), true, &payload.kinds)
     })
     .await
 }
@@ -1091,17 +1106,23 @@ fn advance_in_conn(
     if !(1..=entries.len() as i64).contains(&payload.cursor) {
         return Err("WALK_CURSOR_INVALID".into());
     }
-    if entries[(payload.cursor - 1) as usize].item_ref != payload.expected {
+    validate_kinds(&payload.kinds)?;
+    let visible = visible_entries(conn, &entries, &payload.kinds, now)?;
+    let (index, item) = visible
+        .get((payload.cursor - 1) as usize)
+        .ok_or("WALK_CURSOR_INVALID")?;
+    if item.item_ref != payload.expected {
         return Err("WALK_DECK_CHANGED".into());
     }
-    if payload.cursor > cursor + 1 {
+    let visible_cursor = visible.partition_point(|(index, _)| *index < cursor as usize) as i64;
+    if payload.cursor > visible_cursor + 1 {
         return Err("WALK_CURSOR_INVALID".into());
     }
-    if payload.cursor > cursor {
+    if payload.cursor > visible_cursor {
         mark_seen_in_conn(conn, &payload.expected, Some(&date), now)?;
         conn.execute(
             "UPDATE walk_daily_decks SET cursor=?1,update_time=?2 WHERE date=?3",
-            params![payload.cursor, now, date],
+            params![index + 1, now, date],
         )
         .map_err(sql_error)?;
     }
@@ -1127,9 +1148,7 @@ pub async fn random_walk_pick(
     payload: RandomWalkPickPayload,
 ) -> Result<Option<WalkItem>, String> {
     let bias = parse_bias(&payload.bias)?;
-    if payload.kinds.iter().any(|k| !is_valid_kind(k)) {
-        return Err("WALK_KIND_INVALID".into());
-    }
+    validate_kinds(&payload.kinds)?;
     for item in &payload.exclude {
         parse_walk_ref(&item.kind, item.id)?;
     }
@@ -1301,9 +1320,13 @@ mod tests {
         .unwrap();
         conn.execute_batch("INSERT INTO contents(id,content,count,create_time,update_time) VALUES(11,'broken',31,1,1);
             INSERT INTO articles(id,title,content_id,create_time,update_time) VALUES(2,'x',11,1,1)").unwrap();
-        assert!(daily_deck_in_conn(&conn, date, 2, false).is_err());
+        assert!(daily_deck_in_conn(&conn, date, 2, false, &["card".into()])
+            .unwrap()
+            .items
+            .is_empty());
+        assert!(daily_deck_in_conn(&conn, date, 2, false, &[]).is_err());
         conn.execute_batch("DROP TABLE articles").unwrap();
-        assert!(daily_deck_in_conn(&conn, date, 3, false).is_err());
+        assert!(daily_deck_in_conn(&conn, date, 3, false, &[]).is_err());
         let saved: (String, i64) = conn
             .query_row("SELECT items,cursor FROM walk_daily_decks", [], |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -1327,7 +1350,7 @@ mod tests {
             INSERT INTO pdf_annotations(id,create_time,update_time,pdf_id,page_num,annotation_payload,notes,type)
             VALUES(1,1,1,1,3,'{"custom":{"text":42},"contents":"1234567890123456789012345678"}','[{"note":[{"children":[{"text":"你好"}]}]},{"note":[{"children":[{"text":"忽略"}]}]}]','margin'),
             (2,1,1,1,3,'{}','[{"other":"123456789012345678901234567890"}]',NULL)"#).unwrap();
-        let deck = daily_deck_in_conn(&conn, "2026-12-12", 2, false).unwrap();
+        let deck = daily_deck_in_conn(&conn, "2026-12-12", 2, false, &[]).unwrap();
         assert_eq!(deck.items.len(), 1);
         let item = &deck.items[0];
         assert_eq!(
@@ -1344,6 +1367,54 @@ mod tests {
     }
 
     #[test]
+    fn daily_range_filters_draws_and_advances_across_hidden_entries() {
+        let conn = setup_walk_db();
+        let now = 1_765_500_000_000i64;
+        let date = format_local_date(now);
+        let kinds = vec!["card".to_string()];
+        conn.execute_batch(
+            "INSERT INTO contents(id,create_time,update_time,count) VALUES(1,1,1,40),(2,1,1,40);
+             INSERT INTO cards(id,create_time,update_time,content_id) VALUES(1,1,1,1);
+             INSERT INTO diary_entries(id,type,date,create_time,update_time) VALUES(1,'daily','2024-12-12',1,1);
+             INSERT INTO diary_segments(id,diary_id,content_id,create_time,update_time) VALUES(1,1,2,1,1);"
+        ).unwrap();
+        let first = daily_deck_in_conn(&conn, &date, now, false, &kinds).unwrap();
+        assert_eq!(
+            first
+                .items
+                .iter()
+                .map(|item| item.item_ref.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["card"]
+        );
+        assert!(daily_deck_in_conn(&conn, &date, now, true, &kinds)
+            .unwrap()
+            .items
+            .is_empty());
+
+        let stored = r#"[{"ref":{"kind":"diary-moment","id":1},"reason":{"type":"random"}},
+                          {"ref":{"kind":"card","id":1},"reason":{"type":"random"}}]"#;
+        conn.execute("UPDATE walk_daily_decks SET items=?1", [stored])
+            .unwrap();
+        let deck = daily_deck_in_conn(&conn, &date, now, false, &kinds).unwrap();
+        assert_eq!(deck.items.len(), 1);
+        assert_eq!(deck.items[0].item_ref.kind, "card");
+        let request = || RandomWalkAdvancePayload {
+            date: date.clone(),
+            kinds: kinds.clone(),
+            cursor: 1,
+            expected: deck.items[0].item_ref.clone(),
+        };
+        advance_in_conn(&conn, request(), now).unwrap();
+        advance_in_conn(&conn, request(), now).unwrap();
+        let filtered = daily_deck_in_conn(&conn, &date, now, false, &kinds).unwrap();
+        assert_eq!(filtered.cursor, 1);
+        let full = daily_deck_in_conn(&conn, &date, now, false, &[]).unwrap();
+        assert_eq!(full.items[0].item_ref.kind, "diary-moment");
+        assert_eq!(full.cursor, 2);
+    }
+
+    #[test]
     fn advance_is_idempotent_and_reroll_excludes_previous_deck() {
         let conn = setup_walk_db();
         conn.execute_batch(r#"INSERT INTO contents(id,create_time,update_time,count,content) VALUES(1,1,1,31,NULL);
@@ -1352,12 +1423,13 @@ mod tests {
             INSERT INTO cards(id,create_time,update_time,content_id) VALUES(1,1,1,1)"#).unwrap();
         let now = 1_765_500_000_000i64;
         let date = format_local_date(now);
-        let deck = daily_deck_in_conn(&conn, &date, now, false).unwrap();
+        let deck = daily_deck_in_conn(&conn, &date, now, false, &[]).unwrap();
         assert_eq!(deck.items[0].title, "旧标题");
         assert_eq!(deck.items[0].first_line, "正文");
         let target = deck.items[0].item_ref.clone();
         let request = || RandomWalkAdvancePayload {
             date: date.clone(),
+            kinds: vec![],
             cursor: 1,
             expected: target.clone(),
         };
@@ -1376,12 +1448,12 @@ mod tests {
             [],
         )
         .unwrap();
-        let replaced = daily_deck_in_conn(&conn, &date, now + 3, true).unwrap();
+        let replaced = daily_deck_in_conn(&conn, &date, now + 3, true, &[]).unwrap();
         assert_eq!(replaced.items[0].item_ref.id, 2);
         assert!(advance_in_conn(&conn, request(), now + 4).is_err());
         assert_eq!(stored_deck(&conn, &date).unwrap().unwrap().1, 0);
         conn.execute("DELETE FROM cards WHERE id=1", []).unwrap();
-        assert!(daily_deck_in_conn(&conn, &date, now + 5, true)
+        assert!(daily_deck_in_conn(&conn, &date, now + 5, true, &[])
             .unwrap()
             .items
             .is_empty());
@@ -1460,7 +1532,7 @@ mod tests {
             [now],
         )
         .unwrap();
-        let deck = daily_deck_in_conn(&conn, "2026-12-12", now, false).unwrap();
+        let deck = daily_deck_in_conn(&conn, "2026-12-12", now, false, &[]).unwrap();
         assert_eq!(deck.items.len(), 1);
         assert_eq!(deck.items[0].item_ref.kind, "article");
         assert_eq!(deck.items[0].item_ref.id, 2);

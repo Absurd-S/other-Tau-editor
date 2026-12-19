@@ -3613,21 +3613,22 @@ async function invokeWalk<T>(database: string, command: string, payload: object)
   return result;
 }
 
-export function randomWalkDailyDeck(database: string, date: string) {
-  return invokeWalk<WalkDailyDeck>(database, "random_walk_daily_deck", { date });
+export function randomWalkDailyDeck(database: string, date: string, kinds: WalkRefKind[]) {
+  return invokeWalk<WalkDailyDeck>(database, "random_walk_daily_deck", { date, kinds });
 }
 
 export function randomWalkDailyAdvance(
   database: string,
   date: string,
   cursor: number,
-  expected: WalkRef
+  expected: WalkRef,
+  kinds: WalkRefKind[]
 ) {
-  return invokeWalk<void>(database, "random_walk_daily_advance", { date, cursor, expected });
+  return invokeWalk<void>(database, "random_walk_daily_advance", { date, cursor, expected, kinds });
 }
 
-export function randomWalkDailyReroll(database: string, date: string) {
-  return invokeWalk<WalkDailyDeck>(database, "random_walk_daily_reroll", { date });
+export function randomWalkDailyReroll(database: string, date: string, kinds: WalkRefKind[]) {
+  return invokeWalk<WalkDailyDeck>(database, "random_walk_daily_reroll", { date, kinds });
 }
 
 export function randomWalkPick(

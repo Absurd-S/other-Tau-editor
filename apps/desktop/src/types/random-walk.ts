@@ -50,6 +50,7 @@ export interface RandomWalkPickParams {
 export interface RandomWalkDailyDeckParams {
   /** 本地日期 YYYY-MM-DD */
   date: string;
+  kinds: WalkRefKind[];
 }
 
 /** 岔路关系：双链 / 语义相近 / 同标签 */
@@ -72,8 +73,7 @@ export interface RandomWalkSameTagParams {
   limit?: number;
 }
 
-export interface RandomWalkDailyAdvanceParams {
-  date: string;
+export interface RandomWalkDailyAdvanceParams extends RandomWalkDailyDeckParams {
   cursor: number;
 }
 

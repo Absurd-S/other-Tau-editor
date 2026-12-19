@@ -1,3 +1,5 @@
+import { useWalkKinds } from "@tau/shared/src/hooks/useWalkKinds";
+import { loadWalkPrefs } from "./prefs";
 import { useSyncExternalStore } from "react";
 import {
   databaseReplacementState,
@@ -15,8 +17,15 @@ export function useWalkLibrary() {
 
 export const walkKeys = {
   all: (database: string) => ["walk", database] as const,
-  dailyDeck: (database: string, date: string) =>
-    ["walk", database, databaseReplacementState(database).version, "daily-deck", date] as const,
+  dailyDeck: (database: string, date: string, kinds: tauri.WalkRefKind[]) =>
+    [
+      "walk",
+      database,
+      databaseReplacementState(database).version,
+      "daily-deck",
+      date,
+      kinds,
+    ] as const,
   neighbors: (database: string, ref: WalkRef) =>
     [
       "walk",
@@ -32,14 +41,18 @@ export function useTodayWalkDeck(database: string) {
   const replacement = useWalkLibrary();
   useLocalDay();
   const date = getTodayDateKey();
+  const kinds = useWalkKinds(loadWalkPrefs);
+  const queryKey = walkKeys.dailyDeck(database, date, kinds);
   const query = useQuery({
-    queryKey: walkKeys.dailyDeck(database, date),
+    queryKey,
+    // 不同范围共用同一份翻牌进度，切回旧范围时重新读库。
+    gcTime: 0,
     enabled: Boolean(database && !replacement.active),
     networkMode: "always",
     staleTime: 60_000,
-    queryFn: () => tauri.randomWalkDailyDeck(database, date),
+    queryFn: () => tauri.randomWalkDailyDeck(database, date, kinds),
   });
-  return { date, deck: query.data ?? null, isLoading: query.isPending };
+  return { date, kinds, queryKey, deck: query.data ?? null, isLoading: query.isPending };
 }
 
 export function useWalkNeighbors(database: string, ref: WalkRef | null) {

@@ -66,7 +66,7 @@ export function WalkDeckPanel() {
   const number = new Intl.NumberFormat(locale);
   const { navigator } = usePage();
   const queryClient = useQueryClient();
-  const { date, deck, loading, key, commands } = useTodayWalkDeck();
+  const { date, kinds, deck, loading, key, commands } = useTodayWalkDeck();
   const [advancing, setAdvancing] = useState(false);
   const [rerolling, setRerolling] = useState(false);
   const [mutedKeys, setMutedKeys] = useState<ReadonlySet<string>>(new Set());
@@ -92,7 +92,7 @@ export function WalkDeckPanel() {
   const commitAdvance = (next: number) => {
     setAdvancing(false);
     queryClient.setQueryData<WalkDailyDeck>(key, old => (old ? { ...old, cursor: next } : old));
-    void commands.advanceRandomWalkDailyDeck({ date, cursor: next }).catch(() => undefined);
+    void commands.advanceRandomWalkDailyDeck({ date, kinds, cursor: next }).catch(() => undefined);
   };
 
   const goNext = () => {
@@ -125,7 +125,7 @@ export function WalkDeckPanel() {
     if (rerolling) return;
     setRerolling(true);
     try {
-      const next = await commands.rerollRandomWalkDailyDeck({ date });
+      const next = await commands.rerollRandomWalkDailyDeck({ date, kinds });
       queryClient.setQueryData(key, next);
       setMutedKeys(new Set());
     } catch {

@@ -1,3 +1,4 @@
+import { notifyWalkPrefsChanged } from "@tau/shared/src/hooks/useWalkKinds";
 import type { WalkBias, WalkRefKind } from "../../services/tauri";
 
 export const ALL_WALK_KINDS: readonly WalkRefKind[] = [
@@ -48,6 +49,7 @@ export function loadWalkPrefs(): WalkPrefs {
 export function saveWalkPrefs(prefs: WalkPrefs): void {
   if (typeof window === "undefined") return;
   window.localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+  notifyWalkPrefsChanged();
 }
 
 export function walkRefKey(ref: { kind: WalkRefKind; id: number }): string {

@@ -1,4 +1,6 @@
 import { act } from "react";
+import { rememberDatabaseConnection } from "@/services/command-context";
+import useSettingStore from "@/stores/useSettingStore";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -34,6 +36,7 @@ vi.mock("@/components/ContentEditor", () => ({
 }));
 
 import { WalkDeckPanel } from "../views/WalkDeckPanel";
+import { readWalkPrefs, saveWalkPrefs } from "@/features/walk/prefs";
 
 const item = (id: number, title: string): WalkItem => ({
   ref: { kind: "card", id },
@@ -82,6 +85,10 @@ const findButton = (text: string) =>
   [...document.querySelectorAll("button")].find(b => b.textContent?.includes(text));
 
 beforeEach(() => {
+  rememberDatabaseConnection({
+    databaseName: useSettingStore.getState().setting.database.active,
+    connectionId: "walk-test",
+  });
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -99,6 +106,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   act(() => root.unmount());
+  window.localStorage.removeItem("walk:prefs");
   container.remove();
   document.body.innerHTML = "";
 });
@@ -126,7 +134,11 @@ describe("WalkDeckPanel", () => {
 
     await click(findButton("下一张"));
     await waitFor(() => (document.body.textContent ?? "").includes("2 / 5"));
-    expect(mocks.advance).toHaveBeenCalledWith({ date: expect.any(String), cursor: 1 });
+    expect(mocks.advance).toHaveBeenCalledWith({
+      date: expect.any(String),
+      kinds: readWalkPrefs().kinds,
+      cursor: 1,
+    });
     expect(mocks.markSeen).toHaveBeenLastCalledWith(ITEMS[1].ref);
     expect(document.body.textContent ?? "").toContain("旧卡 2");
     expect(document.querySelector('[data-content-id="2"]')).not.toBeNull();
@@ -157,6 +169,45 @@ describe("WalkDeckPanel", () => {
     mocks.reroll.mockResolvedValue(deck(0));
     await click(findButton("再抽 5 张"));
     await waitFor(() => (document.body.textContent ?? "").includes("1 / 5"));
-    expect(mocks.reroll).toHaveBeenCalledWith({ date: expect.any(String) });
+    expect(mocks.reroll).toHaveBeenCalledWith({
+      date: expect.any(String),
+      kinds: readWalkPrefs().kinds,
+    });
+  });
+
+  it("首页保持挂载时，取消日记立即切换到新范围且迟到的旧请求不覆盖新牌", async () => {
+    vi.useFakeTimers();
+    let finish!: (value: WalkDailyDeck) => void;
+    mocks.dailyDeck.mockReturnValueOnce(
+      new Promise(resolve => {
+        finish = resolve;
+      })
+    );
+    try {
+      render();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(mocks.dailyDeck).toHaveBeenCalled();
+      mocks.dailyDeck.mockResolvedValue(deck(1));
+      act(() => saveWalkPrefs({ kinds: ["card"], bias: "stale" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(mocks.markSeen).toHaveBeenCalledWith(ITEMS[1].ref);
+      expect(mocks.dailyDeck).toHaveBeenLastCalledWith({
+        date: expect.any(String),
+        kinds: ["card"],
+      });
+      await act(async () => {
+        finish(deck(0));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(document.querySelector('[data-content-id="2"]')).not.toBeNull();
+      expect(document.querySelector('[data-content-id="1"]')).toBeNull();
+      expect(mocks.markSeen).not.toHaveBeenCalledWith(ITEMS[0].ref);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -363,6 +363,37 @@ describe("RandomWalkTable 今日牌堆", () => {
     expect(deck.items.slice(1).every(item => item.reason.type === "stale")).toBe(true);
   });
 
+  it("取消日记后，首次抽取、重抽和次日抽取都跳过日记", () => {
+    insertDiaryMoment("2025-10-13", LONG("去年今日的日记"));
+    const first = insertCard(LONG("第一张"));
+    const params = { date: TODAY, kinds: ["card"] };
+    expect(RandomWalkTable.dailyDeck(db, params).items.map(item => item.ref)).toEqual([
+      { kind: "card", id: first },
+    ]);
+    const second = insertCard(LONG("第二张"));
+    expect(RandomWalkTable.dailyReroll(db, params).items.map(item => item.ref)).toEqual([
+      { kind: "card", id: second },
+    ]);
+    const tomorrow = RandomWalkTable.dailyDeck(db, { ...params, date: "2026-10-14" });
+    expect(tomorrow.items.map(item => item.ref.kind)).toEqual(["card", "card"]);
+  });
+
+  it("隐藏已有日记后按剩余牌推进，重新勾选不丢牌也不重复已翻过的卡片", () => {
+    insertDiaryMoment("2025-10-13", LONG("去年今日的日记"));
+    seedPool(2);
+    const original = RandomWalkTable.dailyDeck(db, { date: TODAY });
+    const params = { date: TODAY, kinds: ["card"] };
+    const filtered = RandomWalkTable.dailyDeck(db, params);
+    expect(filtered.items.map(item => item.ref)).toEqual(
+      original.items.slice(1).map(item => item.ref)
+    );
+    RandomWalkTable.dailyAdvance(db, { ...params, cursor: 1 });
+    const restored = RandomWalkTable.dailyDeck(db, { date: TODAY });
+    expect(restored.items).toEqual(original.items);
+    expect(restored.items[restored.cursor].ref).toEqual(filtered.items[1].ref);
+    expect(RandomWalkTable.dailyDeck(db, params).cursor).toBe(1);
+  });
+
   it("reroll 换一叠不与当天已出现的重复，游标归零", () => {
     seedPool(20);
     const first = RandomWalkTable.dailyDeck(db, { date: TODAY });

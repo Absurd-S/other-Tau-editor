@@ -3,6 +3,7 @@
  * 「至少保留 1 种」由选择器 UI 守卫；这里只做解析校验，空 / 损坏的种类表回默认。
  */
 
+import { notifyWalkPrefsChanged } from "@tau/shared/src/hooks/useWalkKinds";
 import type { WalkBias, WalkRefKind } from "@/types";
 import { WALK_KIND_ORDER } from "./model";
 
@@ -41,6 +42,7 @@ export function readWalkPrefs(): WalkPrefs {
 export function saveWalkPrefs(prefs: WalkPrefs): void {
   try {
     window.localStorage.setItem(KEY, JSON.stringify(prefs));
+    notifyWalkPrefsChanged();
   } catch {
     // 存储不可用时静默跳过，偏好丢失不影响功能
   }

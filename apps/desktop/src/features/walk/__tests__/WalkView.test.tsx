@@ -1,6 +1,8 @@
 import { desktopLocaleSource } from "@/app/i18n/runtime";
 import { walkTranslator } from "../i18n";
 import { act } from "react";
+import { rememberDatabaseConnection } from "@/services/command-context";
+import useSettingStore from "@/stores/useSettingStore";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -139,6 +141,10 @@ const findButton = (text: string) =>
   [...document.querySelectorAll("button")].find(b => b.textContent?.includes(text));
 
 beforeEach(() => {
+  rememberDatabaseConnection({
+    databaseName: useSettingStore.getState().setting.database.active,
+    connectionId: "walk-test",
+  });
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
