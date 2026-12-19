@@ -5,6 +5,7 @@ import {
 } from "@tau/database-replication/main/session-log";
 import { readSessionLog } from "@tau/collaboration/replication";
 import { captureMediaSessionLogs } from "../../main/modules/database-replication/prepare-pdf-sources";
+import { SessionReceipts } from "../../main/modules/database-replication/session-receipts";
 import { createPatternCard } from "../../main/modules/pattern-card";
 import { executeInsightAction } from "../../main/modules/insight-actions";
 import Insights, { emptyResult } from "../../main/modules/tables/knowledge-ai-insights";
@@ -353,10 +354,13 @@ it.runIf(process.env.TAU_CHAT_SESSION_PRESSURE === "1")(
       }
     })();
     const cache = new Map<string, string>();
+    const reopen = () => new SessionReceipts(side.directory, "idle-session");
+    let receipts = reopen();
     const capture = () =>
       captureMediaSessionLogs(
         db,
         {
+          receipts,
           source: db
             .prepare("SELECT source_id FROM library_identity WHERE id=1")
             .pluck()
@@ -378,6 +382,17 @@ it.runIf(process.env.TAU_CHAT_SESSION_PRESSURE === "1")(
     const hot = measureReplicaWork(physical);
     expect((await capture()).prepared).toBe(0);
     expect(hot().sessionCaptureBytes).toBe(0);
+    // 进程退出后仅有磁盘摘要。先核实已落库的记录，再清空所有内存见证模拟重开。
+    cache.clear();
+    expect((await capture()).prepared).toBe(0);
+    receipts.flush();
+    cache.clear();
+    receipts = reopen();
+    const reopened = measureReplicaWork(physical);
+    expect((await capture()).prepared).toBe(0);
+    expect(reopened().sessionCaptureBytes).toBe(0);
+    cache.clear();
+    receipts = reopen();
     const text =
       header("session-128") +
       JSON.stringify({
@@ -391,7 +406,7 @@ it.runIf(process.env.TAU_CHAT_SESSION_PRESSURE === "1")(
     writeFileSync(join(directory, "replacement"), text);
     renameSync(join(directory, "replacement"), join(directory, "session-128.jsonl"));
     expect((await capture()).prepared).toBe(1);
-    expect(hot().sessionCaptureBytes).toBe(Buffer.byteLength(text));
+    expect(reopened().sessionCaptureBytes).toBe(Buffer.byteLength(text));
   },
   30000
 );
@@ -525,14 +540,18 @@ it("工具图片在原设备补回后跨端恢复，旧消息和后续分支保�
       },
     },
   });
+  const incoming = join(path, "late.png");
+  writeFileSync(incoming, Buffer.from("late resource"));
+  const late = await right.files.importFile(incoming);
   const lines = [
     header,
     tool("generate_image", null, local + "old.png"),
     tool("plugin", "generate_image", local + "new.png"),
+    tool("late", "plugin", late),
     {
       type: "message",
       id: "last",
-      parentId: "plugin",
+      parentId: "late",
       timestamp,
       message: { role: "user", content: "next" },
     },
@@ -544,6 +563,7 @@ it("工具图片在原设备补回后跨端恢复，旧消息和后续分支保�
     .toBuffer();
   writeFileSync(join(directory, "new.png"), bytes);
   const cache = new Map<string, string>();
+  let receipts = new SessionReceipts(left.directory, "tool-images");
   const capture = () =>
     captureMediaSessionLogs(
       db,
@@ -554,6 +574,7 @@ it("工具图片在原设备补回后跨端恢复，旧消息和后续分支保�
           .get() as string,
         directory,
         files: left.files,
+        receipts,
         check: () => undefined,
         localPath: ref => join(directory, ref.slice(local.length)),
         download: async () => {
@@ -590,6 +611,16 @@ it("工具图片在原设备补回后跨端恢复，旧消息和后续分支保�
   const oldBytes = await sharp(bytes).resize(3, 4).png().toBuffer();
   writeFileSync(join(directory, "old.png"), oldBytes);
   expect((await capture()).prepared).toBeGreaterThan(0);
+  // 图片目录不再变化，只有资源清单迟到。重开和同一进程的内存缓存都不能遮住补件。
+  cache.clear();
+  expect((await capture()).prepared).toBe(0);
+  receipts.flush();
+  receipts = new SessionReceipts(left.directory, "tool-images");
+  cache.clear();
+  expect((await capture()).prepared).toBe(0);
+  expect(await left.files.importFile(incoming)).toBe(late);
+  expect((await capture()).prepared).toBe(1);
+  expect((await capture()).prepared).toBe(0);
   for (const side of [left, right]) await side.sync.start();
   for (let pass = 0; pass < 3; pass++) for (const side of [left, right]) await side.sync.flush();
   const received = read(right);

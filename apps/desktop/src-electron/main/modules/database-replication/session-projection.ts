@@ -79,9 +79,13 @@ export async function verifySessionFile(
 ) {
   if (witness === "missing") return expected === undefined && sessionFileWitness(file) === witness;
   if (!expected) return false;
+  return (await sessionFileDigest(file, witness)) === expected;
+}
+
+export async function sessionFileDigest(file: string, witness: string) {
   const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
-    if (fileFingerprint(await handle.stat({ bigint: true })) !== witness) return false;
+    if (fileFingerprint(await handle.stat({ bigint: true })) !== witness) return;
     const hash = createHash("sha256");
     const buffer = Buffer.allocUnsafe(128 * 1024);
     for (;;) {
@@ -89,7 +93,7 @@ export async function verifySessionFile(
       if (!bytesRead) break;
       hash.update(buffer.subarray(0, bytesRead));
     }
-    return hash.digest("hex") === expected && sessionFileWitness(file) === witness;
+    if (sessionFileWitness(file) === witness) return hash.digest("hex");
   } finally {
     await handle.close();
   }

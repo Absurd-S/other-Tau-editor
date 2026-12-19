@@ -102,6 +102,7 @@ import {
   replicaDatabasePhysicalConnection,
 } from "./managed";
 import { ReplicaResourceFiles } from "./resource-files";
+import { SessionReceipts } from "./session-receipts";
 import { desktopIncrementalPlanner } from "./incremental-plan";
 import { app } from "electron";
 import {
@@ -809,6 +810,15 @@ export class DesktopReplicaHost {
       const sessionFiles = new Map<string, string>();
       const receivedSessions = new Map<string, string>();
       const captureSessions = profile.tables.some(table => table.name === "chat_session_records");
+      const sessionReceipts =
+        captureSessions && resources && process.type === "browser"
+          ? SessionReceipts.open(
+              app.getPath("userData"),
+              database,
+              registration.configuration.actor,
+              profile.hash
+            )
+          : undefined;
       const activeStore = store;
       let collection: ReplicaResourceGcChannel | undefined;
       let historyCollection: ReplicaFactGcChannel | undefined;
@@ -1002,6 +1012,7 @@ export class DesktopReplicaHost {
                         current,
                         {
                           ...preparation,
+                          receipts: sessionReceipts,
                           source: registration.configuration.source,
                           shouldYield: context.shouldYield,
                           deferChanged: id => deferred.add(id),
@@ -1015,6 +1026,7 @@ export class DesktopReplicaHost {
                         check: preparation.check,
                         source: registration.configuration.source,
                         cache: receivedSessions,
+                        receipts: sessionReceipts,
                         shouldYield: context.shouldYield,
                         read: reference =>
                           readSessionResource(resources, reference, preparation.check),
@@ -1033,10 +1045,12 @@ export class DesktopReplicaHost {
                       });
                     }, preparation.check);
                     if (restored) notifyProjection("chat_session");
+                    const stats = sessionReceipts?.flush();
                     const durationMs = Date.now() - started;
-                    if (durationMs >= 500)
+                    if (durationMs >= 500 || stats?.checkedScopes)
                       diagnostics.emit("resource", "summary", {
                         step: "session-files",
+                        ...stats,
                         durationMs,
                         pending: context.shouldYield?.() ? 1 : 0,
                       });

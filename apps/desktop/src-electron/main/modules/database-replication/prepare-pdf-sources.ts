@@ -27,6 +27,7 @@ import {
 } from "./session-projection";
 import { changedSessionInput, type SessionPrefix, type SessionRecordRow } from "./session-job";
 import { runSessionJob } from "./session-worker";
+import type { SessionReceipts } from "./session-receipts";
 import { mainReplicaMaterial } from "@tau/database-replication/main/registration";
 import pendingBookmarks from "@tau/db-schema/src/replication/pdf-bookmarks-pending.sql?raw";
 import annotationPage from "@tau/db-schema/src/replication/pdf-annotations-page.sql?raw";
@@ -53,7 +54,12 @@ function preparationCheck(db: Database.Database, source: string, scope: () => vo
   };
 }
 
-function sessionRecords(db: Database.Database, id: string, check: () => void) {
+function sessionRecords(
+  db: Database.Database,
+  id: string,
+  check: () => void,
+  observe?: (rows: SessionRecordRow[]) => void
+) {
   const page = db.prepare(
     "SELECT id,material FROM chat_session_records WHERE session_id=? AND id>? ORDER BY id LIMIT 32"
   );
@@ -64,7 +70,9 @@ function sessionRecords(db: Database.Database, id: string, check: () => void) {
       db.prepare("SELECT 1 FROM chat_session_records WHERE session_id=? AND id=''").get(id)
     )
       throw new Error("会话日志记录身份无效");
-    return page.all(id, cursor) as SessionRecordRow[];
+    const rows = page.all(id, cursor) as SessionRecordRow[];
+    observe?.(rows);
+    return rows;
   };
 }
 
@@ -90,6 +98,7 @@ export function captureMediaSessionLogs(
   input: Parameters<typeof prepareLegacyMediaSessionLogs>[1] & {
     readonly shouldYield?: () => boolean;
     readonly deferChanged?: (id: string) => void;
+    readonly receipts?: SessionReceipts;
   },
   cache: Map<string, string>,
   sessionIds?: ReadonlySet<string>
@@ -225,8 +234,15 @@ async function prepareMediaSessionLogs(
       const witness = fileFingerprint(observed);
       const stamp = fingerprint + ":" + witness;
       const cached = cache?.get(id);
+      const pending = stamp + ":manifests:";
       if (
         cached === stamp ||
+        (cached?.startsWith(pending) &&
+          !db
+            .prepare(
+              "SELECT 1 FROM json_each(?) m CROSS JOIN resource_blobs b ON b.id=m.value LIMIT 1"
+            )
+            .get(cached.slice(pending.length))) ||
         (cached?.startsWith(stamp + ":images:") &&
           cached === stamp + ":images:" + imageDirectoryStamp())
       ) {
@@ -243,6 +259,7 @@ async function prepareMediaSessionLogs(
       };
       const access = { ...input, check: current };
       let missingImages = false;
+      const missingManifests = new Set<string>();
       const physical = replicaDatabasePhysicalConnection(db);
       const revision = physical.prepare("SELECT total_changes()").safeIntegers(true).pluck();
       const version = () =>
@@ -259,7 +276,6 @@ async function prepareMediaSessionLogs(
           : undefined;
       let appending = !!prefix;
       let stable = true;
-      const pageRecords = sessionRecords(db, id, check);
       let historySize = 0;
       const resource = db.prepare("SELECT 1 FROM resource_blobs WHERE id=?");
       const verifyResources = (references: readonly string[]) => {
@@ -268,7 +284,25 @@ async function prepareMediaSessionLogs(
             throw new Error("会话原件或附件资源清单缺失，原文件保留");
       };
       try {
+        const receipt =
+          !sessionIds && historical && input.receipts
+            ? await input.receipts.inspect(
+                physical,
+                "capture",
+                id,
+                path,
+                witness,
+                fingerprint,
+                current
+              )
+            : undefined;
+        if (receipt?.hit) {
+          cache?.set(id, stamp);
+          after = id;
+          continue;
+        }
         replicaWork(physical).sessionCaptureBytes += Number(observed.size);
+        const pageRecords = sessionRecords(db, id, check, receipt?.observe);
         const result = await runSessionJob(
           { kind: "capture", id, path, witness, prefix },
           {
@@ -283,11 +317,11 @@ async function prepareMediaSessionLogs(
             toolImage: async reference => {
               current();
               if (reference.startsWith(RESOURCE_REFERENCE_PREFIX)) {
-                return db
-                  .prepare("SELECT 1 FROM resource_blobs WHERE id=?")
-                  .get(resourceReferenceId(reference))
-                  ? reference
-                  : undefined;
+                const blob = resourceReferenceId(reference);
+                if (resource.get(blob)) return reference;
+                // 清单可以独立于本机图片目录到达，目录时间不能作为缺件已解决的依据。
+                missingManifests.add(blob);
+                return;
               }
               const local = input.localPath(reference);
               if (!local || dirname(local) !== input.directory) return;
@@ -357,10 +391,24 @@ async function prepareMediaSessionLogs(
         );
         current();
         if (!result || !("prepared" in result)) throw new Error("REPLICA_SESSION_CAPTURE_INVALID");
-        if (cache && result.prefix && !missingImages && stable && generation === version())
+        if (
+          cache &&
+          result.prefix &&
+          !missingImages &&
+          !missingManifests.size &&
+          stable &&
+          generation === version()
+        )
           lastPrefix.set(cache, { id, db, version: generation, prefix: result.prefix });
+        receipt?.accept({
+          complete: !missingManifests.size && !missingImages && !result.prepared && !appending,
+          recheck: !stable || generation !== version(),
+        });
         prepared += result.prepared;
-        cache?.set(id, stamp + (missingImages ? ":images:" + imageDirectoryStamp() : ""));
+        if (missingManifests.size) {
+          if (missingImages || missingManifests.size > 128) cache?.delete(id);
+          else cache?.set(id, pending + JSON.stringify([...missingManifests]));
+        } else cache?.set(id, stamp + (missingImages ? ":images:" + imageDirectoryStamp() : ""));
       } catch (error) {
         // 活动会话并发追加只作废本轮候选。删除前保全及旧库准备仍必须成功。
         if (
@@ -396,6 +444,7 @@ export async function receiveMediaSessionLogs(
       check: () => void
     ) => Promise<boolean>;
     readonly cache: Map<string, string>;
+    readonly receipts?: SessionReceipts;
     readonly deferred?: ReadonlySet<string>;
     readonly shouldYield?: () => boolean;
   }
@@ -406,12 +455,13 @@ export async function receiveMediaSessionLogs(
     throw new Error("PDF会话接收需要原持久连接且不能持有业务写锁");
   const rows = db
     .prepare(
-      "SELECT id,session_file,cwd FROM chat_session WHERE scope IN ('pdf-chat','audio-note-chat','video-note-chat','main-chat','vibe-learning-chat','content-chat') ORDER BY id"
+      "SELECT id,session_file,cwd,message_count FROM chat_session WHERE scope IN ('pdf-chat','audio-note-chat','video-note-chat','main-chat','vibe-learning-chat','content-chat') ORDER BY id"
     )
     .all() as {
     id: string;
     session_file: string;
     cwd: string;
+    message_count: number | bigint;
   }[];
   let slice = performance.now();
   for (const row of rows) {
@@ -443,10 +493,28 @@ export async function receiveMediaSessionLogs(
       if (current?.session_file !== row.session_file || current.cwd !== row.cwd)
         throw new Error("PDF会话接收所属目录已变化，原文件保留");
     };
+    const receipt = await input.receipts?.inspect(
+      replicaDatabasePhysicalConnection(db),
+      "receive",
+      row.id,
+      path,
+      observed,
+      JSON.stringify([row.session_file, row.cwd, String(row.message_count)]),
+      check
+    );
+    if (receipt?.hit) {
+      if (
+        readCount.get(row.id) === count &&
+        db.pragma("data_version", { simple: true }) === version
+      ) {
+        input.cache.set(row.id, stamp(observed));
+        continue;
+      }
+    }
     const result = await runSessionJob(
       { kind: "receive", id: row.id, path, witness: observed, cwd: row.cwd },
       {
-        page: sessionRecords(db, row.id, check),
+        page: sessionRecords(db, row.id, check, receipt?.observe),
         read: async reference => {
           check();
           return input.read(reference);
@@ -492,6 +560,11 @@ export async function receiveMediaSessionLogs(
           "UPDATE chat_session SET message_count=? WHERE id=? AND message_count IS NOT ?"
         ).run(result.messages, row.id, result.messages);
       }
+      if (
+        !staged &&
+        (result.messages === undefined || result.messages === Number(row.message_count))
+      )
+        receipt?.accept({ complete: true });
       input.cache.set(row.id, stamp(installed));
     } finally {
       if (staged) discardSessionProjection(path, staged);
